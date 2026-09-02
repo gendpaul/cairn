@@ -59,6 +59,11 @@ def main():
     ap.add_argument("--host", default="0.0.0.0", help='bind address ("0.0.0.0" to accept remote joiners)')
     ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--peers", default="", help="comma-separated other seed URLs")
+    ap.add_argument("--stewards", default=None,
+                    help="comma-separated key NAMES from the keys file to run as stewards "
+                         "(default: all founding stewards). Use this to SPLIT keys across "
+                         "seeds — the same steward key must never run on two machines, or it "
+                         "will double-sign and be slashed.")
     ap.add_argument("--slot", type=float, default=None, help="override block slot seconds (defaults to genesis round_duration)")
     ap.add_argument("--grant-crn", type=float, default=2000.0, help="faucet grant per request")
     ap.add_argument("--no-faucet", action="store_true", help="don't run the faucet")
@@ -75,9 +80,17 @@ def main():
     round_duration = float(params.get("round_duration", 2.0))
     slot = args.slot if args.slot is not None else round_duration
 
-    # Founding-steward keys → this seed produces blocks and finalizes.
-    steward_keys = {v["address"]: v["priv"] for name, v in keys.items()
-                    if name.startswith(STEWARD_PREFIXES)}
+    # Founding-steward keys → this seed produces blocks and finalizes. With --stewards
+    # you pick a SUBSET by name so each key runs on exactly one seed (no double-signing).
+    if args.stewards:
+        want = {s.strip() for s in args.stewards.split(",") if s.strip()}
+        missing = want - set(keys)
+        if missing:
+            sys.exit(f"--stewards names not found in keys file: {sorted(missing)}")
+        steward_keys = {keys[n]["address"]: keys[n]["priv"] for n in want}
+    else:
+        steward_keys = {v["address"]: v["priv"] for name, v in keys.items()
+                        if name.startswith(STEWARD_PREFIXES)}
     # Faucet source = community pool.
     faucet = None
     if not args.no_faucet and FAUCET_NAME in keys:
