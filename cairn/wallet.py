@@ -7,7 +7,8 @@ Examples:
   python -m cairn.wallet new
   python -m cairn.wallet address <PRIVATE_KEY_HEX>
   python -m cairn.wallet balance <ADDRESS>
-  python -m cairn.wallet fund <ADDRESS> [AMOUNT_CRN]      (dev faucet — puts test CRN in a wallet)
+  python -m cairn.wallet fund   <ADDRESS> [AMOUNT_CRN]     (testnet faucet — puts test CRN in a wallet)
+  python -m cairn.wallet attest <ADDRESS>                  (testnet: gain personhood so a staked wallet becomes a steward)
   python -m cairn.wallet send   <PRIVATE_KEY> <TO> <AMOUNT_CRN> <FEE_CRN> <NONCE>
   python -m cairn.wallet stake  <PRIVATE_KEY> <AMOUNT_CRN> <FEE_CRN> <NONCE>   (become / grow a steward)
   python -m cairn.wallet unstake <PRIVATE_KEY> <AMOUNT_CRN> <FEE_CRN> <NONCE>  (begins unbonding)
@@ -95,12 +96,34 @@ def cmd_balance(addr: str):
 
 
 def cmd_fund(addr: str, amount_crn: str = "100"):
-    resp = _post("/api/faucet", {"address": addr, "amount_crn": float(amount_crn)})
+    # Networked testnet seeds expose /faucet (fixed grant); dev nodes expose
+    # /api/faucet (amount-specified). Try the networked one first, then fall back.
+    resp = None
+    try:
+        resp = _post("/faucet", {"address": addr})
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            resp = {"error": str(e)}
+    if not resp:
+        resp = _post("/api/faucet", {"address": addr, "amount_crn": float(amount_crn)})
     if resp.get("ok"):
-        print(f"faucet sent {amount_crn} CRN to {addr}")
-        print("(it will appear once the next block is produced — check `balance`)")
+        print(f"faucet granted {resp.get('granted_crn', amount_crn)} CRN to {addr}")
+        print("(appears once the next block is produced — check `balance`)")
+        if resp.get("next"):
+            print("next:", resp["next"])
     else:
         print("faucet error:", resp.get("info") or resp.get("error"))
+
+
+def cmd_attest(addr: str):
+    """Ask a testnet seed to attest this address (grant personhood) so that, once
+    staked, it becomes an active steward. Mainnet uses real proof-of-personhood."""
+    resp = _post("/attest", {"address": addr})
+    if resp.get("ok"):
+        print(f"attestations requested for {addr}: {resp.get('attestations_issued')} issued")
+        print("(personhood updates once mined — check `balance`; staked + attested = active steward)")
+    else:
+        print("attest error:", resp.get("error"))
 
 
 def _crn(x): return int(round(float(x) * PEBBLES_PER_CRN))
@@ -140,6 +163,8 @@ def main(argv: list[str]):
             cmd_balance(rest[0])
         elif cmd == "fund":
             cmd_fund(*rest[:2])
+        elif cmd == "attest":
+            cmd_attest(rest[0])
         elif cmd == "send":
             cmd_send(*rest[:5])
         elif cmd == "stake":

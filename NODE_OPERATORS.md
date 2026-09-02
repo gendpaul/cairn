@@ -58,11 +58,13 @@ python scripts/join.py --genesis genesis.json --peers http://SEED_IP:9000 --new
 This prints and saves a fresh steward address to `node_key.SECRET.json`. **Keep that
 file secret.**
 
-**b. Get CRN into that address.** On a test network there's a faucet; on mainnet you
-acquire CRN by receiving a transfer or earning it. Point the wallet at your node:
+**b. Get CRN into that address.** On a test network a seed runs a faucet; on mainnet you
+acquire CRN by receiving a transfer or earning it. Point the wallet at your node and, on
+a testnet, request a grant:
 
 ```bash
 export CAIRN_NODE=http://localhost:9000
+python -m cairn.wallet fund <YOUR_ADDRESS>      # testnet faucet grant
 python -m cairn.wallet balance <YOUR_ADDRESS>
 ```
 
@@ -79,8 +81,16 @@ replayed on another network.)
 **d. Get attested.** Anti-whale weighting only works if stewards are distinct real
 participants, so your address must be vouched for by the network's trusted attesters
 (a proof-of-personhood step). Until you have enough attestations your personhood — and
-therefore your block-building weight — is zero. How to request attestation depends on
-the network's attester set; see the community docs.
+therefore your block-building weight — is zero. On a **testnet**, the seed will attest
+you on request:
+
+```bash
+python -m cairn.wallet attest <YOUR_ADDRESS>
+```
+
+On **mainnet** this is a real proof-of-personhood step, not a node handing out
+attestations — how to request it depends on the network's attester set; see the
+community docs.
 
 Once staked **and** attested, your node begins producing blocks whenever the protocol
 elects you, and you earn the subsidy plus your share of the commons dividend. Your
@@ -92,6 +102,26 @@ anyone else.
 - Explorer: open `http://localhost:<port>` in a browser.
 - Health / height / finality: `curl http://localhost:<port>/health`
 - Your balance and stake: `python -m cairn.wallet balance <YOUR_ADDRESS>`
+
+## Running a public testnet seed
+
+If you're bootstrapping the network (or want to help others onboard), run a **seed**.
+One command starts a node that produces + finalizes blocks, hands out test CRN, and
+attests newcomers — everything a first-time joiner needs:
+
+```bash
+python scripts/run_seed.py --host 0.0.0.0 --port 9000
+```
+
+It reads `launch/genesis.json` and `launch/keys.SECRET.json` (from
+`scripts/make_genesis.py`) and holds the founding-steward, community-pool, and attester
+keys so a single box can run the whole testnet. Then publish `genesis.json` and tell
+people to `join.py --peers http://YOUR_PUBLIC_IP:9000`.
+
+> ⚠ **Testnet only.** A seed concentrates the founding, funding, and attester keys on one
+> machine — fine for a valueless testnet you bootstrap yourself, never for a network
+> securing real value. On mainnet these keys live on separate secured machines and
+> attestations come from a real proof-of-personhood source, not a node handing them out.
 
 ## 5. Leaving
 

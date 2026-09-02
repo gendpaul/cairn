@@ -118,6 +118,11 @@ def _post(url: str, payload: dict, timeout: float = 1.5, headers: dict | None = 
         return None
 
 
+def _looks_like_address(a) -> bool:
+    """Cheap sanity check for a Cairn address before a service tx spends on it."""
+    return isinstance(a, str) and a.startswith("crn1") and 8 <= len(a) <= 120
+
+
 def _get(url: str, timeout: float = 2.0) -> dict | None:
     ctx = _TLS_UNVERIFIED if url.startswith("https") else None
     try:
@@ -136,6 +141,10 @@ class HttpNode:
         self.peers: list[str] = list(config.get("peers", []))
         self.keys: dict[str, str] = dict(config.get("keys", {}))
         self.faucet = config.get("faucet")
+        # Trusted attester keys this node holds, to attest newcomers on request. Testnet
+        # onboarding convenience — a real network's attestations come from an external
+        # proof-of-personhood source, not a node handing them out. [{"pub","priv"}, ...]
+        self.attesters: list[dict] = list(config.get("attesters", []))
         self.finality = bool(config.get("finality", False))
         self._fin_nonces: dict[str, int] = {}
         self._last_voted = 0
@@ -169,6 +178,7 @@ class HttpNode:
         if ws:
             self.chain.weak_subjectivity = (int(ws["height"]), ws["hash"])
         self._faucet_nonce = 0
+        self._svc_nonces: dict[str, int] = {}   # pending nonces for faucet/attester service txs
         self._height_start = time.time()
         self._last_height = self.chain.height
 
@@ -274,7 +284,9 @@ class HttpNode:
 
     # ---- production loop (wall-clock leader rotation) --------------------
     def _maybe_faucet_tx(self) -> None:
-        if not self.faucet:
+        # Optional demo auto-drip: only runs when the faucet config names a fixed "to"
+        # recipient. On-demand faucets (serve_faucet) have no "to" and skip this.
+        if not self.faucet or "to" not in self.faucet:
             return
         with self.lock:
             bal = self.chain.state.balance_of(crypto.address_from_public_key(self.faucet["pub"]))
@@ -286,15 +298,72 @@ class HttpNode:
         self._faucet_nonce += 1
         self.on_tx(tx.to_dict())
 
+    # ---- testnet onboarding services (only active if configured) ---------
+    def _svc_nonce(self, addr: str) -> int:
+        """Next nonce for a service account (faucet/attester), accounting for txs it
+        has already issued this session that may not be mined yet."""
+        n = max(self.chain.state.nonce_of(addr), self._svc_nonces.get(addr, 0))
+        self._svc_nonces[addr] = n + 1
+        return n
+
+    def _issue(self, tx, priv: str) -> None:
+        tx.on_chain(self.network_id).sign(priv)
+        self.on_tx(tx.to_dict())
+
+    def serve_faucet(self, address: str) -> tuple[bool, dict]:
+        """Grant test CRN to `address` so a newcomer can meet the min stake. Testnet
+        only — funds come from the community pool key this node holds."""
+        if not self.faucet or "priv" not in self.faucet:
+            return False, {"error": "faucet not enabled on this node"}
+        if not _looks_like_address(address):
+            return False, {"error": "invalid address"}
+        grant = int(round(float(self.faucet.get("grant_crn", 2000)) * PEBBLES_PER_CRN))
+        fee = int(round(float(self.faucet.get("fee_crn", 0.5)) * PEBBLES_PER_CRN))
+        min_bal = int(round(float(self.faucet.get("min_balance_crn", 1000)) * PEBBLES_PER_CRN))
+        with self.lock:
+            src = crypto.address_from_public_key(self.faucet["pub"])
+            have = self.chain.state.balance_of(address)
+            if have >= min_bal:   # don't top up an already-funded address (drain guard)
+                return False, {"error": "address already funded above the faucet threshold",
+                               "balance_crn": have / PEBBLES_PER_CRN}
+            if self.chain.state.balance_of(src) < grant + fee:
+                return False, {"error": "faucet is dry"}
+            nonce = self._svc_nonce(src)
+            tx = txmod.new_transfer(self.faucet["pub"], address, grant, fee, nonce)
+            self._issue(tx, self.faucet["priv"])
+        return True, {"ok": True, "granted_crn": grant / PEBBLES_PER_CRN, "txid": tx.txid,
+                      "next": "stake it, then request /attest to gain personhood"}
+
+    def serve_attest(self, address: str) -> tuple[bool, dict]:
+        """Issue personhood attestations for `address` from this node's trusted attester
+        keys. Testnet stand-in for an external proof-of-personhood attestation."""
+        if not self.attesters:
+            return False, {"error": "this node holds no attester keys"}
+        if not _looks_like_address(address):
+            return False, {"error": "invalid address"}
+        issued = 0
+        with self.lock:
+            for a in self.attesters:
+                att = crypto.address_from_public_key(a["pub"])
+                nonce = self._svc_nonce(att)
+                tx = txmod.new_attest(a["pub"], address, 0, nonce)
+                self._issue(tx, a["priv"])
+                issued += 1
+        return True, {"ok": True, "attestations_issued": issued,
+                      "note": "personhood updates once these txs are mined"}
+
     def _producer_loop(self) -> None:
         ticks = 0
         while not self._stop:
             time.sleep(0.25)
             ticks += 1
-            if ticks % 20 == 0:
-                self._sync()             # periodic self-heal
-            if self.faucet and ticks % 12 == 0:
-                self._maybe_faucet_tx()
+            try:
+                if ticks % 20 == 0:
+                    self._sync()             # periodic self-heal
+                if self.faucet and ticks % 12 == 0:
+                    self._maybe_faucet_tx()
+            except Exception:
+                pass                          # a service hiccup must never halt production
 
             produced = None
             with self.lock:
@@ -364,7 +433,9 @@ class HttpNode:
                 "require_chain_id": self.chain.require_chain_id,
                 "justified_height": self.chain.state.justified_height,
                 "finalized_height": self.chain.finalized_height,
-                "finalized_hash": self.chain.finalized_hash}
+                "finalized_hash": self.chain.finalized_hash,
+                "faucet": bool(self.faucet and "priv" in self.faucet),  # testnet onboarding
+                "attest": bool(self.attesters)}
 
     # ---- server -----------------------------------------------------------
     def serve(self) -> None:
@@ -460,6 +531,12 @@ class HttpNode:
                     node.on_block(data); self._send(200, {"ok": True}); return
                 if self.path == "/tx":  # a client submitting a fresh tx
                     node.on_tx(data); self._send(200, {"ok": True}); return
+                if self.path == "/faucet":  # testnet: fund a newcomer so they can stake
+                    ok, resp = node.serve_faucet(data.get("address", ""))
+                    self._send(200 if ok else 400, resp); return
+                if self.path == "/attest":  # testnet: grant personhood to a newcomer
+                    ok, resp = node.serve_attest(data.get("address", ""))
+                    self._send(200 if ok else 400, resp); return
                 self._send(404, {"error": "not found"})
 
         server = ThreadingHTTPServer((self.host, self.port), Handler)
