@@ -1,0 +1,86 @@
+{
+  "network": "cairn-mainnet",
+  "network_id": "2a52d31af411df9ca91d9365b38cbe7dd1156a69354d6c916fbe1a3323562e98",
+  "genesis": {
+    "allocations": [
+      {
+        "address": "crn1850e19292faad68cd66fbd6ce461d5b6e4ddef64",
+        "balance": 300000000000000,
+        "stake": 66666666666668,
+        "pub": "a6dff144756fd7d27c3b94a2f1dfe002dccaaf3f3db7f13d38f7cd225b9a0ce8",
+        "vest_blocks": 25246080
+      },
+      {
+        "address": "crn1006d399a44b469dd133189360c8c08dc7981b62b",
+        "balance": 0,
+        "stake": 66666666666666,
+        "pub": "b82fe4633af47e2908fae5c42199bbbe0a3ebe70dfa72e944b2a8dd92daa7913",
+        "vest_blocks": 0
+      },
+      {
+        "address": "crn161fa51fef46b773e37a168c3c67469359ca404a5",
+        "balance": 0,
+        "stake": 66666666666666,
+        "pub": "7c4aea3ebae1a439c509c3d3592a039d68b8e7a0ba2d80348e1d0d232642621c",
+        "vest_blocks": 0
+      },
+      {
+        "address": "crn1a4e4c8e6c597cf26091fa279ce0f3796f220ffab",
+        "balance": 300000000000000,
+        "stake": 0,
+        "pub": "",
+        "vest_blocks": 0
+      },
+      {
+        "address": "crn153ecebf7daea9dda0958bd9a89781ea30c626f34",
+        "balance": 200000000000000,
+        "stake": 0,
+        "pub": "",
+        "vest_blocks": 0
+      }
+    ],
+    "trusted_attesters": [
+      "86df0789ecfe56c2445a68ca12c626093acb100c32f40f7548691caa1948e719",
+      "eb18c56fc160e1c783052963faa61deaf40c562c1c97f85fd7394508fe2269b2"
+    ]
+  },
+  "require_chain_id": true,
+  "params": {
+    "initial_subsidy": 500000000,
+    "halving_interval": 9000000,
+    "epoch_length": 120,
+    "unbonding_period": 60480,
+    "min_stake": 100000000000,
+    "round_duration": 5.0
+  },
+  "launch_params": {
+    "max_supply_crn": 100000000,
+    "initial_subsidy_crn": 5,
+    "halving_interval_blocks": 9000000,
+    "finality_epoch_blocks": 120,
+    "unbonding_period_blocks": 60480,
+    "min_steward_stake_crn": 1000,
+    "influence_cap_pct": 30,
+    "block_seconds": 5.0,
+    "require_chain_id": true
+  },
+  "vesting": {
+    "founder_grant_crn": 3000000,
+    "vest_blocks": 25246080,
+    "vest_years": 4.0
+  },
+  "roles": {
+    "founder": "crn1850e19292faad68cd66fbd6ce461d5b6e4ddef64",
+    "founding_stewards": [
+      "crn1850e19292faad68cd66fbd6ce461d5b6e4ddef64",
+      "crn1006d399a44b469dd133189360c8c08dc7981b62b",
+      "crn161fa51fef46b773e37a168c3c67469359ca404a5"
+    ],
+    "attesters": [
+      "crn1e1d99b4a2e626d1af747153e50baf1225691c977",
+      "crn15b50f80a1bc29164fb96c0b0cfc06306c8e6ab59"
+    ],
+    "community_pool": "crn1a4e4c8e6c597cf26091fa279ce0f3796f220ffab",
+    "treasury": "crn153ecebf7daea9dda0958bd9a89781ea30c626f34"
+  }
+}

@@ -1,6 +1,8 @@
 # ---- SECRETS — never publish ----
-# generated genesis + PRIVATE KEYS (keys.SECRET.json)
-launch/
+# Ignore everything generated under launch/ (private keys live here)...
+launch/*
+# ...except the PUBLIC genesis, which is meant to be published (its hash = network id).
+!launch/genesis.json
 keys.SECRET.json
 node_key.SECRET.json
 *.SECRET.*
@@ -16,6 +18,8 @@ tokenomics.html
 launch-posts.md
 # the pseudonymous publishing checklist (founder-ops)
 PUBLISHING.md
+# the go-live runbook (holds seed IPs / ops detail)
+LAUNCH_RUNBOOK.md
 
 # ---- Python ----
 __pycache__/
