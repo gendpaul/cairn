@@ -23,9 +23,10 @@ Config file (JSON):
     }
   }
 
-Liveness: the producer loop uses a wall clock. The round-0 leader has `slot_seconds`
-to produce; if it doesn't (offline), the round advances and a backup leader steps
-in. Occasional forks from network timing are resolved by fork choice (longest
+Liveness: the producer loop uses a wall clock, paced by the network's committed block
+time (`round_duration` in the genesis params). One block-time after the tip the round-0
+(primary) leader produces; if it's offline, each further block-time lets a backup leader
+step in. Occasional forks from network timing are resolved by fork choice (longest
 chain, fewest skipped rounds — see blockchain.chain_work / try_adopt).
 """
 
@@ -302,8 +303,15 @@ class HttpNode:
                 if h != self._last_height:
                     self._last_height = h
                     self._height_start = now
-                round_no = int((now - self._height_start) / self.slot)
-                leader = self.chain.next_leader(round_no)
+                # Pace production to the committed block time (round_duration): a block is
+                # due one block-time after the tip, when the round-0 (primary) leader may
+                # produce; each further block-time that elapses lets a backup leader step in
+                # if earlier ones are offline. Without this the primary produced on the very
+                # next loop tick (~0.25s), so blocks — and the whole emission/halving
+                # schedule — ran ~20x faster than the whitepaper's per-block-time design.
+                block_time = self.chain.state.params.round_duration
+                round_no = int((now - self._height_start) / block_time) - 1
+                leader = self.chain.next_leader(round_no) if round_no >= 0 else None
                 if leader in self.keys:
                     try:
                         produced = self.chain.produce_block(self.keys[leader], round_no)
