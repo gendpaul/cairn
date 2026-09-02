@@ -1,0 +1,3 @@
+# Cairn's only runtime dependency: real Ed25519 signatures.
+# Everything else (HTTP node, VRF, consensus, tests) uses the Python standard library.
+cryptography>=42.0

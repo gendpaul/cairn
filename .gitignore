@@ -1,0 +1,33 @@
+# ---- SECRETS — never publish ----
+# generated genesis + PRIVATE KEYS (keys.SECRET.json)
+launch/
+keys.SECRET.json
+node_key.SECRET.json
+*.SECRET.*
+*.key
+*.pem
+
+# ---- Private launch strategy (keep local, not for the public repo) ----
+# pseudonymous launch strategy
+roadmap.html
+# internal tokenomics draft / rationale
+tokenomics.html
+# draft forum / announcement copy
+launch-posts.md
+# the pseudonymous publishing checklist (founder-ops)
+PUBLISHING.md
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# ---- OS / editor ----
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

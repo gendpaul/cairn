@@ -1,0 +1,356 @@
+<title>Cairn</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+  :root{
+    --ground:#e7eae6; --panel:#f2f4f0; --panel2:#eaede8;
+    --ink:#1f2622; --muted:#667069; --line:#d3d8d1;
+    --accent:#2f7d6b; --accent-deep:#1e5648; --accent-soft:#d9e6df;
+    --stone-a:#9aa59a; --stone-b:#b9c1b6; --stone-top:#2f7d6b;
+    --shadow:0 1px 2px rgba(30,40,35,.05), 0 10px 30px rgba(30,45,38,.07);
+    --maxw:1080px;
+  }
+  :root:not([data-theme="light"]){}
+  @media (prefers-color-scheme:dark){
+    :root:not([data-theme="light"]){
+      --ground:#121614; --panel:#191f1c; --panel2:#151a17;
+      --ink:#e8ece7; --muted:#94a099; --line:#28302b;
+      --accent:#54ac95; --accent-deep:#347d6b; --accent-soft:#1c2a25;
+      --stone-a:#5f6b62; --stone-b:#414b45; --stone-top:#54ac95;
+      --shadow:0 1px 2px rgba(0,0,0,.35), 0 14px 40px rgba(0,0,0,.4);
+    }
+  }
+  :root[data-theme="dark"]{
+    --ground:#121614; --panel:#191f1c; --panel2:#151a17;
+    --ink:#e8ece7; --muted:#94a099; --line:#28302b;
+    --accent:#54ac95; --accent-deep:#347d6b; --accent-soft:#1c2a25;
+    --stone-a:#5f6b62; --stone-b:#414b45; --stone-top:#54ac95;
+    --shadow:0 1px 2px rgba(0,0,0,.35), 0 14px 40px rgba(0,0,0,.4);
+  }
+
+  *{box-sizing:border-box}
+  body{
+    margin:0; background:var(--ground); color:var(--ink);
+    font-family:"Newsreader",Georgia,"Times New Roman",serif;
+    font-size:18px; line-height:1.62; -webkit-font-smoothing:antialiased;
+  }
+  .wrap{max-width:var(--maxw); margin:0 auto; padding:0 24px}
+  h1,h2,h3,.eyebrow,.mark-word,.stat .v,.chip{font-family:"Bricolage Grotesque",system-ui,sans-serif}
+  .mono{font-family:"JetBrains Mono",ui-monospace,monospace}
+  a{color:var(--accent)}
+  .eyebrow{
+    font-size:12.5px; font-weight:600; letter-spacing:.16em; text-transform:uppercase;
+    color:var(--accent); margin:0 0 14px;
+  }
+  section{padding:68px 0; border-top:1px solid var(--line)}
+  section:first-of-type{border-top:none}
+  h2{font-size:clamp(26px,3.4vw,38px); font-weight:800; letter-spacing:-.02em; line-height:1.08; margin:0 0 18px; text-wrap:balance}
+  h3{font-size:19px; font-weight:600; margin:0 0 8px; letter-spacing:-.01em}
+  p{margin:0 0 16px; max-width:64ch}
+  .lead{font-size:20px; color:var(--ink)}
+  .muted{color:var(--muted)}
+
+  /* ---------- hero ---------- */
+  .hero{position:relative; overflow:hidden; padding:0}
+  .hero-inner{position:relative; z-index:2; padding:88px 0 76px}
+  .contours{position:absolute; inset:0; z-index:1; opacity:.5; pointer-events:none}
+  .brandline{display:flex; align-items:center; gap:14px; margin-bottom:40px}
+  .mark{width:46px; height:46px; flex:none}
+  .mark-word{font-size:23px; font-weight:800; letter-spacing:-.01em}
+  .ticker{font-family:"JetBrains Mono",monospace; font-size:12px; color:var(--muted);
+    border:1px solid var(--line); border-radius:999px; padding:3px 10px; margin-left:2px}
+  .hero h1{
+    font-family:"Bricolage Grotesque",sans-serif; font-weight:800;
+    font-size:clamp(40px,7vw,82px); line-height:.98; letter-spacing:-.035em;
+    margin:0 0 22px; max-width:15ch; text-wrap:balance;
+  }
+  .hero h1 em{font-style:normal; color:var(--accent)}
+  .hero .sub{font-size:clamp(19px,2.2vw,23px); max-width:40ch; color:var(--ink)}
+  .hero .whisper{font-style:italic; color:var(--muted); max-width:52ch; margin-top:26px; font-size:18px}
+  .cta-row{display:flex; gap:12px; flex-wrap:wrap; margin-top:34px}
+  .btn{display:inline-block; font-family:"Bricolage Grotesque",sans-serif; font-weight:600;
+    font-size:15px; padding:11px 20px; border-radius:10px; text-decoration:none; border:1px solid transparent}
+  .btn.primary{background:var(--accent); color:#fff}
+  .btn.ghost{border-color:var(--line); color:var(--ink); background:var(--panel)}
+
+  /* ---------- generic grid ---------- */
+  .grid{display:grid; gap:20px}
+  .two{grid-template-columns:1fr 1fr}
+  .stats{grid-template-columns:repeat(4,1fr)}
+  @media(max-width:760px){.two{grid-template-columns:1fr} .stats{grid-template-columns:repeat(2,1fr)}}
+  .card{background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:24px; box-shadow:var(--shadow)}
+  .stat .k{font-size:12px; letter-spacing:.09em; text-transform:uppercase; color:var(--muted); font-family:"Bricolage Grotesque",sans-serif; font-weight:600}
+  .stat .v{font-size:30px; font-weight:800; margin-top:6px; letter-spacing:-.02em; font-variant-numeric:tabular-nums}
+  .stat .u{font-size:13px; color:var(--muted); margin-top:2px}
+
+  /* ---------- positioning table ---------- */
+  .pos{width:100%; border-collapse:collapse; font-family:"Bricolage Grotesque",sans-serif}
+  .pos td,.pos th{padding:13px 14px; text-align:left; border-bottom:1px solid var(--line); vertical-align:middle}
+  .pos th{font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); font-weight:600}
+  .pos .coin{font-weight:700; font-size:15px}
+  .pos .emo{font-size:14px; color:var(--muted)}
+  .pos tr.us td{background:var(--accent-soft)}
+  .pos tr.us .coin{color:var(--accent)}
+  .tablewrap{overflow-x:auto; border:1px solid var(--line); border-radius:16px; box-shadow:var(--shadow)}
+  .tablewrap .pos td:first-child,.tablewrap .pos th:first-child{padding-left:20px}
+
+  /* ---------- anti-whale viz ---------- */
+  .whale{display:grid; grid-template-columns:1fr 1fr; gap:26px; align-items:end; margin-top:8px}
+  @media(max-width:620px){.whale{grid-template-columns:1fr}}
+  .bars{display:flex; gap:22px; align-items:flex-end; height:210px; padding:16px 0 0}
+  .barcol{flex:1; display:flex; flex-direction:column; align-items:center; gap:10px; justify-content:flex-end}
+  .bar{width:100%; max-width:74px; border-radius:8px 8px 3px 3px; background:linear-gradient(180deg,var(--accent),var(--accent-deep))}
+  .bar.stake{background:linear-gradient(180deg,var(--stone-a),var(--stone-b))}
+  .barcap{font-family:"JetBrains Mono",monospace; font-size:12px; color:var(--muted); text-align:center}
+  .barcap b{display:block; color:var(--ink); font-size:14px}
+  .legend{display:flex; gap:18px; margin-top:16px; font-size:13px; color:var(--muted); font-family:"Bricolage Grotesque",sans-serif}
+  .legend i{display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:6px; vertical-align:-1px}
+
+  /* ---------- formula ---------- */
+  .formula{font-family:"JetBrains Mono",monospace; font-size:17px; background:var(--panel2);
+    border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin:8px 0 20px; overflow-x:auto}
+  .formula b{color:var(--accent)}
+
+  /* ---------- flow / dividend ---------- */
+  .flow{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:10px}
+  .node{background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; font-family:"Bricolage Grotesque",sans-serif; box-shadow:var(--shadow)}
+  .node .lbl{font-size:12px; text-transform:uppercase; letter-spacing:.07em; color:var(--muted)}
+  .node .big{font-weight:700; font-size:16px}
+  .arrow{color:var(--accent); font-size:22px; font-family:"JetBrains Mono",monospace}
+  .split{display:flex; flex-direction:column; gap:10px}
+
+  /* ---------- steps ---------- */
+  .steps{counter-reset:s; display:grid; gap:16px; margin-top:8px}
+  .step{display:flex; gap:16px; align-items:flex-start}
+  .step .n{counter-increment:s; flex:none; width:34px; height:34px; border-radius:9px; background:var(--accent-soft);
+    color:var(--accent); font-family:"Bricolage Grotesque",sans-serif; font-weight:800; display:flex; align-items:center; justify-content:center; font-size:15px}
+  .step .n::before{content:counter(s)}
+
+  .chip{display:inline-flex; align-items:center; gap:7px; font-size:13px; font-weight:600;
+    background:var(--accent-soft); color:var(--accent); border-radius:999px; padding:5px 12px; margin:0 6px 8px 0}
+
+  .callout{border-left:3px solid var(--accent); padding:4px 0 4px 20px; margin:22px 0; color:var(--muted); font-style:italic}
+  footer{padding:46px 0 60px; border-top:1px solid var(--line); color:var(--muted); font-size:14px}
+  footer .mono{font-size:12.5px}
+  @media (prefers-reduced-motion:no-preference){
+    .rise{opacity:0; transform:translateY(14px); animation:rise .7s ease forwards}
+    @keyframes rise{to{opacity:1; transform:none}}
+  }
+</style>
+
+<div class="hero">
+  <svg class="contours" viewBox="0 0 1200 520" preserveAspectRatio="xMidYMid slice" aria-hidden="true" fill="none">
+    <g stroke="var(--accent)" stroke-width="1">
+      <path d="M-50 470 C 200 430 380 500 620 450 C 860 400 1000 470 1260 430" opacity=".55"/>
+      <path d="M-50 430 C 220 385 400 455 620 405 C 850 355 1010 425 1260 385" opacity=".5"/>
+      <path d="M-50 388 C 240 345 410 410 620 360 C 840 312 1020 378 1260 340" opacity=".42"/>
+      <path d="M-50 344 C 250 305 420 362 620 315 C 820 270 1030 330 1260 296" opacity=".34"/>
+      <path d="M-50 298 C 260 262 430 314 620 268 C 810 224 1040 282 1260 250" opacity=".26"/>
+      <path d="M-50 250 C 270 218 440 264 620 220 C 800 178 1050 232 1260 202" opacity=".18"/>
+      <path d="M-50 200 C 280 172 450 212 620 170 C 800 130 1060 180 1260 152" opacity=".12"/>
+    </g>
+  </svg>
+  <div class="wrap hero-inner">
+    <div class="brandline">
+      <svg class="mark" viewBox="0 0 48 52" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Cairn">
+        <ellipse cx="24" cy="46" rx="16" ry="4.4" fill="var(--stone-b)"/>
+        <ellipse cx="24" cy="38" rx="13" ry="5.2" fill="var(--stone-a)"/>
+        <ellipse cx="24" cy="29" rx="10.4" ry="4.6" fill="var(--stone-b)"/>
+        <ellipse cx="24" cy="21" rx="7.6" ry="3.9" fill="var(--stone-a)"/>
+        <ellipse cx="24" cy="14" rx="5" ry="3.1" fill="var(--stone-top)"/>
+      </svg>
+      <span class="mark-word">Cairn</span>
+      <span class="ticker">CRN</span>
+    </div>
+    <h1 class="rise">Money built by <em>many hands</em>.</h1>
+    <p class="sub rise">A Layer-1 currency where the people who keep the network healthy are the ones it rewards — secured by <strong>Proof of Stewardship</strong>, not mining rigs or whales.</p>
+    <p class="whisper rise">A cairn is a stack of stones that travelers build together, one at a time, to mark the safe path for whoever comes next. This is money designed to feel like that: a commons you tend, not a casino you gamble in.</p>
+    <div class="cta-row rise">
+      <span class="btn primary">100M CRN hard cap</span>
+      <span class="btn ghost">No Proof-of-Work · no whale rule</span>
+    </div>
+  </div>
+</div>
+
+<section>
+  <div class="wrap">
+    <p class="eyebrow">The gap nobody filled</p>
+    <h2>Every other coin sells an anxious feeling.</h2>
+    <p class="lead muted">Look past the technology and each major cryptocurrency is really selling its holder an <em>identity</em> — and almost all of them run on a negative emotion. That's the opening.</p>
+    <div class="tablewrap" style="margin-top:26px">
+      <table class="pos">
+        <thead><tr><th>Coin</th><th>Sells you the identity of…</th><th>Emotional engine</th></tr></thead>
+        <tbody>
+          <tr><td class="coin">Bitcoin</td><td>the prudent early believer</td><td class="emo">scarcity &amp; fear of missing out</td></tr>
+          <tr><td class="coin">Ethereum</td><td>the sophisticate / builder</td><td class="emo">status anxiety</td></tr>
+          <tr><td class="coin">Solana</td><td>the insider on the fast new thing</td><td class="emo">momentum &amp; greed</td></tr>
+          <tr><td class="coin">XRP</td><td>the vindicated underdog</td><td class="emo">grievance</td></tr>
+          <tr><td class="coin">Dogecoin</td><td>the in-on-the-joke member</td><td class="emo">irony &amp; FOMO</td></tr>
+          <tr class="us"><td class="coin">Cairn</td><td>a good ancestor — a steward of a commons</td><td class="emo">pride &amp; belonging</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="callout">Pride ages better than fear. FOMO and grievance decouple price from reality and eventually curdle; stewardship compounds. Cairn is the first coin whose <em>psychology</em> and <em>economics</em> point the same direction.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="eyebrow">The mechanism · Proof of Stewardship</p>
+    <h2>Influence you earn, not influence you buy.</h2>
+    <p class="muted lead">The right to build the next block — and the rewards that follow — come from a <strong>Stewardship Score</strong>. Two ideas make it unlike Proof-of-Work or ordinary Proof-of-Stake.</p>
+
+    <div class="formula" style="margin-top:26px">score = <b>√(stake)</b> × ( 1 + <b>contribution&nbsp;bonus</b> )</div>
+
+    <div class="whale">
+      <div>
+        <h3>1 · Diminishing returns on wealth</h3>
+        <p class="muted">The square root makes stake <em>concave</em>. Stake four times as much money and you get only about twice the influence — so no whale can quietly own the chain. Every hand adds a stone.</p>
+        <div class="legend">
+          <span><i style="background:var(--stone-a)"></i>stake committed</span>
+          <span><i style="background:var(--accent)"></i>block-building weight</span>
+        </div>
+      </div>
+      <div>
+        <div class="bars" role="img" aria-label="A steward with 4x the stake gets only 2x the weight">
+          <div class="barcol">
+            <div class="bar stake" style="height:48px"></div>
+            <div class="bar" style="height:96px"></div>
+            <div class="barcap"><b>Ana</b>2,500 stake<br>weight ×1</div>
+          </div>
+          <div class="barcol">
+            <div class="bar stake" style="height:192px"></div>
+            <div class="bar" style="height:192px"></div>
+            <div class="barcap"><b>Cy</b>10,000 stake (4×)<br>weight ×2 only</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div style="height:34px"></div>
+    <h3>2 · Showing up counts</h3>
+    <p class="muted">The <strong>contribution bonus</strong> grows each time a steward honestly builds a block. Consistent participation — not just capital — earns weight, so a smaller steward who reliably tends the chain climbs past a larger one who doesn't.</p>
+    <p class="muted">Block builders are chosen by a <strong>verifiable weighted lottery</strong> seeded by the previous block's hash — trustless, reproducible by anyone, and with none of Proof-of-Work's energy bill.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="eyebrow">The economics · the commons dividend</p>
+    <h2>Real usage pays the people who keep it running.</h2>
+    <p class="muted lead">Most chains leak the value they create — fees drain to Layer-2s or app builders instead of the people securing the network. Cairn routes every block's fees back to its stewards.</p>
+    <div class="flow" style="margin-top:26px">
+      <div class="node"><div class="lbl">Every block</div><div class="big">Subsidy + fees</div></div>
+      <span class="arrow">→</span>
+      <div class="split">
+        <div class="node"><div class="lbl">Builder's share</div><div class="big">subsidy + 10% of fees</div></div>
+        <div class="node" style="border-color:var(--accent)"><div class="lbl" style="color:var(--accent)">Commons dividend</div><div class="big">90% of fees → all stewards, by score</div></div>
+      </div>
+    </div>
+    <p class="muted" style="margin-top:22px">Holding CRN isn't passive speculation waiting on a greater fool. Stewards are paid from <em>genuine activity</em>, in proportion to how much they contribute — the value-capture loop that makes the "commons built by many hands" literally true on-chain.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="eyebrow">Monetary policy</p>
+    <h2>Scarcity you can actually trust.</h2>
+    <div class="grid stats" style="margin-top:26px">
+      <div class="card stat"><div class="k">Hard cap</div><div class="v">100M</div><div class="u">CRN, fixed forever</div></div>
+      <div class="card stat"><div class="k">Smallest unit</div><div class="v">Pebble</div><div class="u">1 CRN = 100,000,000</div></div>
+      <div class="card stat"><div class="k">Issuance</div><div class="v">Halving</div><div class="u">declining subsidy → 0</div></div>
+      <div class="card stat"><div class="k">Energy</div><div class="v">≈0</div><div class="u">no Proof-of-Work</div></div>
+    </div>
+    <p class="muted" style="margin-top:24px">A transparent, declining block subsidy trends to zero as the cap is approached — after which stewards are paid purely from the fee dividend. No one can be talked into printing more. <span class="mono" style="font-size:14px">Pebbles make a cairn.</span></p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="eyebrow">Why the story matters</p>
+    <h2>A brand engineered to age well.</h2>
+    <div class="grid two" style="margin-top:24px">
+      <div>
+        <p>A cairn is <strong>collective</strong> — built by anonymous many, so there's no founder-hero to worship or blame. It is <strong>welcoming</strong> — it exists to help the next traveler, so the community bonds over building, not over an enemy. And it is <strong>calm</strong> — ancient, humble, unthreatening — an on-ramp rather than a wall.</p>
+        <p class="muted">That gives Cairn the neutrality of Bitcoin's absent founder, but warm instead of cold; the community energy of the memecoins, but without the irony ceiling; belonging without grievance.</p>
+      </div>
+      <div>
+        <span class="chip">good ancestor</span><span class="chip">stewardship</span><span class="chip">belonging</span><span class="chip">permanence</span><span class="chip">patina</span><span class="chip">the commons</span>
+        <p style="margin-top:16px">The identity it hands its holder is a source of <strong>pride</strong>, not anxiety — and the economics above make that identity earned rather than claimed. Neither half is decoration: the mechanism makes the story true, and the story recruits the participation the mechanism needs.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="eyebrow">Designed backwards from the wreckage</p>
+    <h2>Every rule here is a scar from a real collapse.</h2>
+    <p class="muted lead">Cairn isn't designed from first principles in a vacuum — it's designed against the documented ways cryptocurrencies have actually failed. Each lesson maps to a mechanism, and each mechanism ships with a test that proves it.</p>
+    <div class="tablewrap" style="margin-top:26px">
+      <table class="pos">
+        <thead><tr><th>What went wrong</th><th>Where</th><th>Cairn's answer</th></tr></thead>
+        <tbody>
+          <tr><td class="coin">51% capture</td><td class="emo">GHash.io, 2014</td><td>√-stake weighting <em>and</em> a hard 30% influence cap</td></tr>
+          <tr><td class="coin">Nothing-at-stake / double-signing</td><td class="emo">the PoS flaw ETH slashes</td><td>signed blocks + slashing: burn 50% of stake, jail the steward</td></tr>
+          <tr><td class="coin">Stake-grinding</td><td class="emo">manipulable randomness</td><td>a beacon advanced by deterministic signatures — nothing to grind</td></tr>
+          <tr><td class="coin">Algorithmic death spiral</td><td class="emo">Terra/LUNA, 2022 · ~$40B</td><td>no peg, no reflexive mint; fixed 100M cap, invariant every block</td></tr>
+          <tr><td class="coin">Fee leak to Layer-2s</td><td class="emo">value that skips holders</td><td>the commons dividend routes fees back to stewards</td></tr>
+          <tr><td class="coin">Proof-of-Work energy</td><td class="emo">Bitcoin's climate bill</td><td>no mining — a block costs a signature, not a megawatt</td></tr>
+          <tr><td class="coin">Ossification / whale-captured DAOs</td><td class="emo">Bitcoin gridlock; DAO plutocracy</td><td>on-chain voting at the same capped, gated weight as consensus</td></tr>
+          <tr><td class="coin">"Chains" that are one server</td><td class="emo">fake decentralisation</td><td>independent node processes gossiping over HTTP, each re-validating everything</td></tr>
+          <tr><td class="coin">Consensus split by rounding</td><td class="emo">Bitcoin's 2013 fork</td><td>integer-exact math — no float rounding to split nodes</td></tr>
+          <tr><td class="coin">Chains that halt</td><td class="emo">Solana's outages</td><td>backup-leader rotation keeps blocks coming when one is offline</td></tr>
+          <tr><td class="coin">History rewritten by a reorg</td><td class="emo">Ethereum Classic 51% reorgs</td><td>&gt;⅔-weight finality votes make finalized blocks irreversible</td></tr>
+          <tr><td class="coin">Founder rug-pull</td><td class="emo">2021 instant-unlock premines</td><td>founder allocations vest over time; holdings never buy consensus power</td></tr>
+          <tr><td class="coin">Nodes flooded off the network</td><td class="emo">spam floods &amp; RPC DoS</td><td>rate limits, size caps, network-id checks, optional TLS</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="callout">And the lesson most projects hide: √-weighting only resists whales <em>if identities are Sybil-resistant</em> — split a stake across many wallets and concave weighting actually <em>rewards</em> it. Cairn's answer is an <strong>identity layer</strong>: weight is gated by a personhood score, so unattested clones carry zero weight and splitting becomes strictly self-defeating. What remains — the cost of obtaining independent attestations — is named and isolated, not hidden. The full map lives in <span class="mono" style="font-size:14px">LESSONS.md</span>.</p>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="eyebrow">What secures it</p>
+    <h2>Six defenses, all testable.</h2>
+    <div class="grid two" style="margin-top:24px">
+      <div class="card"><h3>Identity layer (Sybil resistance)</h3><p class="muted" style="margin:0">Weight is gated by a personhood score earned live through on-chain attestations from trusted attesters. Unattested clones carry zero weight, so splitting a stake to dodge the anti-whale rule becomes strictly self-defeating.</p></div>
+      <div class="card"><h3>Signed blocks + on-chain slashing</h3><p class="muted" style="margin:0">Producers sign their blocks, so equivocation is provable. Anyone reports it via an on-chain evidence transaction; the offender is slashed deterministically, and an unbonding delay stops them dodging it by unstaking.</p></div>
+      <div class="card"><h3>ECVRF randomness beacon</h3><p class="muted" style="margin:0">Leader election is seeded by a real verifiable random function (edwards25519, reusing each steward's key). The output is fixed by key + slot and unforgeable — grinding the next election is impossible.</p></div>
+      <div class="card"><h3>Influence cap</h3><p class="muted" style="margin:0">No single steward exceeds 30% of block-building weight, whatever they stake. A 500-block simulation holds an 89%-stake whale to 31% of blocks.</p></div>
+      <div class="card"><h3>Full independent audit</h3><p class="muted" style="margin:0">Anyone can re-derive the whole chain from genesis — signatures, beacon continuity, correct election, and re-executed state roots — and verify every block.</p></div>
+      <div class="card"><h3>Two-phase BFT finality</h3><p class="muted" style="margin:0">Epoch checkpoints are justified at &gt;⅔ weight and finalized once their child is too (Casper-FFG style); fork choice refuses to revert a finalized checkpoint — the reorg attacks that drained Ethereum Classic can't rewrite finalized history.</p></div>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="wrap">
+    <p class="eyebrow">Not a pitch deck — it runs</p>
+    <h2>This is a real chain, not a promise.</h2>
+    <p class="muted lead">Cairn ships as a working reference implementation you can run today. Its own token, its own consensus, its own explorer — no Ethereum, no borrowed rails.</p>
+    <div class="steps" style="margin-top:28px">
+      <div class="step"><div class="n"></div><div><h3>Genuine cryptography</h3><p class="muted">Real Ed25519 keypairs and signatures; addresses derived on-chain (<span class="mono" style="font-size:14px">crn1…</span>). Wallets are legitimate, not toy hashes.</p></div></div>
+      <div class="step"><div class="n"></div><div><h3>Signed transactions &amp; a mempool</h3><p class="muted">Transfer, stake, and unstake — each nonce-protected against replay and validated against account state.</p></div></div>
+      <div class="step"><div class="n"></div><div><h3>Stewardship consensus, hardened</h3><p class="muted">Elected builders, the √-stake rule with a 30% cap, contribution bonuses, a randomness beacon, slashing, and the commons dividend — all live, all auditable.</p></div></div>
+      <div class="step"><div class="n"></div><div><h3>Tested against history</h3><p class="muted">71 automated evidence checks reproduce real collapses — 51% capture, double-signing, stake-grinding, the Terra death spiral, Sybil-splitting, chain halts, reorgs, founder rug-pulls, DoS floods — plus a 67-test suite, a property-based fuzz harness, and a written security review with no open High/Medium findings. <span class="mono" style="font-size:14px">python scripts/evidence.py</span></p></div></div>
+      <div class="step"><div class="n"></div><div><h3>On-chain governance</h3><p class="muted">Stewards submit proposals and vote — at the same capped, personhood-gated weight as consensus — to change the influence cap or the trusted-attester set. Proposals auto-enact on-chain.</p></div></div>
+      <div class="step"><div class="n"></div><div><h3>A peer-to-peer network over HTTP</h3><p class="muted">Independent node processes gossip blocks and transactions over real sockets, validate everything on receipt, and converge by fork choice; a new node syncs the whole chain and re-verifies it. <span class="mono" style="font-size:14px">python scripts/http_network_demo.py</span></p></div></div>
+      <div class="step"><div class="n"></div><div><h3>Deterministic &amp; live</h3><p class="muted">Every weight, election draw, and reward is integer-exact — no float rounding to split nodes across machines — and a backup leader steps in when the primary is offline, so the chain keeps producing.</p></div></div>
+      <div class="step"><div class="n"></div><div><h3>Two-phase BFT finality</h3><p class="muted">Stewards vote on epoch checkpoints; a checkpoint is justified at &gt;⅔ of stewardship weight and finalized once its child checkpoint is too (Casper-FFG style). Fork choice will never revert a finalized checkpoint — real settlement, not "probably won't reorg."</p></div></div>
+      <div class="step"><div class="n"></div><div><h3>A live block explorer &amp; CLI wallet</h3><p class="muted">Watch the chain grow block by block; generate keys and send CRN from the command line.</p></div></div>
+    </div>
+    <div class="callout" style="border-color:var(--muted)">Honest about maturity: nodes gossip over HTTP with wall-clock leader rotation, but the demo binds to localhost, there's no TLS / peer-auth / DoS hardening, the transport is hardened against floods (rate limits, size caps, network-id checks, optional TLS) but not adversarially pen-tested, finality is a two-phase epoch-checkpoint gadget without weak-subjectivity proofs yet, and the beacon is a real ECVRF whose residual "last-revealer" withholding bias would need a VDF to remove. The identity layer isolates Sybil resistance to one clearly-labelled dependency — the cost of independent attestations — rather than solving proof-of-personhood outright. The remaining economic open problem is <em>bootstrapping</em>: the commons dividend only bites once real usage generates real fees. All named, not hidden — and none security-audited: see <span class="mono" style="font-size:14px">LESSONS.md</span>.</div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <div class="mark-word" style="font-size:18px; color:var(--ink)">Cairn <span class="ticker">CRN</span></div>
+    <p class="mono" style="margin-top:12px; max-width:60ch">score = √(stake) × (1 + contribution) &nbsp;·&nbsp; 100,000,000 CRN cap &nbsp;·&nbsp; commons dividend &nbsp;·&nbsp; every block adds a stone</p>
+    <p style="margin-top:6px">A concept and reference design — money built by many hands. Not investment advice.</p>
+  </div>
+</footer>
