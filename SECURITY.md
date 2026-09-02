@@ -24,8 +24,7 @@ releases as experimental.
 Please report vulnerabilities **privately** — do not open a public issue or PR that
 reveals an exploit.
 
-- Contact: `security@<project-domain>` *(set to a monitored, project-controlled
-  address before launch)*.
+- Contact: `dpaulgenesis@proton.me` (monitored; PGP key available on request).
 - Include a description, affected component, and a reproduction if possible.
 - Please allow reasonable time for a fix before public disclosure.
 
