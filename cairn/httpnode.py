@@ -261,16 +261,50 @@ class HttpNode:
     def _sync(self) -> None:
         for p in self.peers:
             base = p.rstrip("/")
+            # Fast path: fetch only the tail beyond our height and append it
+            # incrementally (O(new blocks)). The old code re-fetched and re-replayed
+            # the ENTIRE chain from genesis every cycle — O(chain length) — which held
+            # the global lock longer and longer as the chain grew, starving request
+            # threads until the node ran out of them. Only a genuine fork (a tail block
+            # that won't apply) falls back to the full-chain fork-choice path below.
+            forked = False
+            try:
+                while True:
+                    with self.lock:
+                        start = self.chain.height + 1
+                    data = _get(base + f"/blocks?from={start}")
+                    if data is None:
+                        break
+                    page = [Block.from_dict(b) for b in data.get("blocks", [])]
+                    if not page:
+                        break
+                    with self.lock:
+                        for b in page:
+                            ok, _ = self.chain.accept_block(b)
+                            if ok:
+                                self._seen_blocks.add(b.hash)
+                            else:
+                                forked = True
+                                break
+                    if forked or len(page) < MAX_BLOCKS_PER_REQUEST:
+                        break
+            except Exception:
+                continue
+            if not forked:
+                continue
+
+            # Slow path (rare): the peer's tail didn't extend our chain, so there may be
+            # a fork. Pull the full candidate chain and let fork choice decide.
             blocks: list[Block] = []
             frm = 0
             try:
-                while True:                        # page through /blocks
+                while True:
                     data = _get(base + f"/blocks?from={frm}")
                     if not data or not data.get("blocks"):
                         break
-                    page = [Block.from_dict(b) for b in data["blocks"]]
-                    blocks.extend(page)
-                    if len(page) < MAX_BLOCKS_PER_REQUEST:
+                    chunk = [Block.from_dict(b) for b in data["blocks"]]
+                    blocks.extend(chunk)
+                    if len(chunk) < MAX_BLOCKS_PER_REQUEST:
                         break
                     frm = blocks[-1].height + 1
             except Exception:
@@ -450,12 +484,21 @@ class HttpNode:
 
             def _send(self, code, obj):
                 body = json.dumps(obj).encode()
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Access-Control-Allow-Origin", "*")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionError):
+                    pass   # client hung up mid-response; not our problem, don't spam logs
+
+            def handle_one_request(self):
+                try:
+                    super().handle_one_request()
+                except (BrokenPipeError, ConnectionError):
+                    self.close_connection = True
 
             def _gate(self) -> bool:
                 """Shared entry checks: IP allowlist + rate limit. Returns False if
@@ -540,6 +583,8 @@ class HttpNode:
                 self._send(404, {"error": "not found"})
 
         server = ThreadingHTTPServer((self.host, self.port), Handler)
+        server.daemon_threads = True        # don't let request threads outlive their work
+        server.block_on_close = False       # never wait on lingering request threads
         scheme = "http"
         if self.tls:
             ctx = real_ssl_context(ssl.PROTOCOL_TLS_SERVER)

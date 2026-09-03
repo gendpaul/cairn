@@ -309,8 +309,14 @@ class Blockchain:
         return True, "accepted"
 
     def blocks_from(self, height: int) -> list[Block]:
-        """Return our blocks at `height` and above (for serving a peer's sync)."""
-        return [b for b in self.blocks if b.height >= height]
+        """Return our blocks at `height` and above (for serving a peer's sync).
+
+        Blocks are contiguous from genesis (index == height), so we slice by index in
+        O(k) rather than scanning the whole chain O(n) on every sync request.
+        """
+        if height <= 0:
+            return list(self.blocks)
+        return self.blocks[height:] if height < len(self.blocks) else []
 
     def try_adopt(self, blocks: list[Block]) -> tuple[bool, str]:
         """Fork choice: adopt a peer's chain if it is longer and fully valid.
