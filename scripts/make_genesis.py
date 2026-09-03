@@ -69,6 +69,8 @@ def main():
     ap.add_argument("--stewards", type=int, default=7, help="number of founding stewards (incl. founder)")
     ap.add_argument("--vest-years", type=float, default=4.0)
     ap.add_argument("--block-seconds", type=float, default=10.0)
+    ap.add_argument("--network", default="cairn-testnet",
+                    help='network label in the genesis (e.g. "cairn-testnet", "cairn-mainnet")')
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "launch"))
     args = ap.parse_args()
 
@@ -128,7 +130,7 @@ def main():
     # ---- write artifacts --------------------------------------------------
     os.makedirs(args.out, exist_ok=True)
     genesis = {
-        "network": "cairn-mainnet",
+        "network": args.network,
         "network_id": network_id,
         "genesis": {
             "allocations": [

@@ -1,5 +1,5 @@
 {
-  "network": "cairn-mainnet",
+  "network": "cairn-testnet",
   "network_id": "2a52d31af411df9ca91d9365b38cbe7dd1156a69354d6c916fbe1a3323562e98",
   "genesis": {
     "allocations": [
