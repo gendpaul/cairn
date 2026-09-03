@@ -71,6 +71,10 @@ def main():
     ap.add_argument("--block-seconds", type=float, default=10.0)
     ap.add_argument("--network", default="cairn-testnet",
                     help='network label in the genesis (e.g. "cairn-testnet", "cairn-mainnet")')
+    ap.add_argument("--founder-cold", action="store_true",
+                    help="founder holds the vested grant as a COLD, balance-only account (no stake, "
+                         "not a steward, no pubkey published) so its key never goes online; the "
+                         "--stewards count then refers to separate hot founding-steward keys.")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "launch"))
     args = ap.parse_args()
 
@@ -84,24 +88,36 @@ def main():
 
     # ---- wallets ----------------------------------------------------------
     founder = new_wallet("founder")
-    stewards = [founder] + [new_wallet(f"steward-{i}") for i in range(1, args.stewards)]
     attesters = [new_wallet("attester-1"), new_wallet("attester-2")]
     community = new_wallet("community-pool")
     treasury = new_wallet("treasury")
 
     stake_pool = C(STEWARD_STAKE_POOL_CRN)
-    stake_each = stake_pool // len(stewards)
-    stake_remainder = stake_pool - stake_each * len(stewards)   # give dust to the founder
 
     # ---- allocations ------------------------------------------------------
     allocs = []
-    # Founder: vested grant (balance) + a founding-steward stake share (+ dust).
-    allocs.append(GenesisAllocation(founder["addr"], balance=C(FOUNDER_GRANT_CRN),
-                                    stake=stake_each + stake_remainder, pub=founder["pub"],
-                                    vest_blocks=vest_blocks))
-    # Other founding stewards: just bonded stake.
-    for s in stewards[1:]:
-        allocs.append(GenesisAllocation(s["addr"], stake=stake_each, pub=s["pub"]))
+    if args.founder_cold:
+        # Founder holds the vested grant COLD: balance only, no stake, not a steward, and
+        # no pubkey in the public genesis — the key never has to go online. All stewarding
+        # is done by SEPARATE hot founding-steward keys (--stewards of them).
+        stewards = [new_wallet(f"steward-{i}") for i in range(1, args.stewards + 1)]
+        stake_each = stake_pool // len(stewards)
+        stake_remainder = stake_pool - stake_each * len(stewards)
+        allocs.append(GenesisAllocation(founder["addr"], balance=C(FOUNDER_GRANT_CRN),
+                                        vest_blocks=vest_blocks))
+        for i, s in enumerate(stewards):
+            allocs.append(GenesisAllocation(s["addr"], stake=stake_each + (stake_remainder if i == 0 else 0),
+                                            pub=s["pub"]))
+    else:
+        # Founder is also a hot founding steward: vested grant (balance) + a stake share (+ dust).
+        stewards = [founder] + [new_wallet(f"steward-{i}") for i in range(1, args.stewards)]
+        stake_each = stake_pool // len(stewards)
+        stake_remainder = stake_pool - stake_each * len(stewards)
+        allocs.append(GenesisAllocation(founder["addr"], balance=C(FOUNDER_GRANT_CRN),
+                                        stake=stake_each + stake_remainder, pub=founder["pub"],
+                                        vest_blocks=vest_blocks))
+        for s in stewards[1:]:
+            allocs.append(GenesisAllocation(s["addr"], stake=stake_each, pub=s["pub"]))
     # Community + treasury: liquid holdings (to be distributed / governed).
     allocs.append(GenesisAllocation(community["addr"], balance=C(COMMUNITY_CRN)))
     allocs.append(GenesisAllocation(treasury["addr"], balance=C(TREASURY_CRN)))
@@ -153,8 +169,11 @@ def main():
             "treasury": treasury["addr"],
         },
     }
+    # Include the founder key even in cold mode (where it isn't in `stewards`); dedupe by
+    # name so the non-cold case (founder is stewards[0]) doesn't double-count it.
+    key_wallets = list({w["name"]: w for w in [founder] + stewards + attesters + [community, treasury]}.values())
     keys = {w["name"]: {"address": w["addr"], "pub": w["pub"], "priv": w["priv"]}
-            for w in stewards + attesters + [community, treasury]}
+            for w in key_wallets}
 
     gpath = os.path.join(args.out, "genesis.json")
     kpath = os.path.join(args.out, "keys.SECRET.json")
@@ -167,9 +186,10 @@ def main():
     def crn(p): return f"{p/PEBBLES_PER_CRN:,.0f}"
     print(f"\nGenesis distribution ({GENESIS_CRN:,} CRN = 10% of {MAX_SUPPLY_CRN:,} cap):")
     print(f"  Founder grant   : {FOUNDER_CRN_LINE(FOUNDER_GRANT_CRN)}  vested over {args.vest_years}y "
-          f"({vest_blocks:,} blocks) — locked at genesis")
-    print(f"  Founding stakes : {STEWARD_STAKE_POOL_CRN:>10,} CRN  across {len(stewards)} stewards "
-          f"({crn(stake_each)} CRN each)")
+          f"({vest_blocks:,} blocks) — locked at genesis"
+          f"{'  [COLD: balance only, no stake, not a steward]' if args.founder_cold else ''}")
+    print(f"  Founding stakes : {STEWARD_STAKE_POOL_CRN:>10,} CRN  across {len(stewards)} "
+          f"{'hot ' if args.founder_cold else ''}stewards ({crn(stake_each)} CRN each)")
     print(f"  Community pool  : {COMMUNITY_CRN:>10,} CRN")
     print(f"  Treasury        : {TREASURY_CRN:>10,} CRN")
     print(f"  Genesis total   : {crn(total)} CRN  (verified == 10,000,000)")
