@@ -1,6 +1,8 @@
 # ---- SECRETS — never publish ----
 # Ignore everything generated under launch/ (private keys live here)...
 launch/*
+# ...and the entire offline mainnet-generation folder (holds keys.SECRET.json).
+launch-mainnet/
 # ...except the PUBLIC genesis files, which are meant to be published (hash = network id).
 !launch/genesis.json
 !launch/genesis-mainnet.json
