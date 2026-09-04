@@ -514,17 +514,35 @@ class HttpNode:
                 if not self._gate():
                     return
                 path = self.path.split("?")[0]
+                # ---- HOT PATHS: served WITHOUT the global lock ----
+                # These read only immutable blocks (blocks are frozen once built) and atomic
+                # scalars, so they can't tear. Serving them lock-free is the main scalability
+                # win: a flood of /health polls and peer /blocks syncs no longer queues behind
+                # block production on the single lock — which is what stretched block time
+                # under load. (Reads may be a beat stale; that's fine for health + sync.)
+                if path == "/health":
+                    self._send(200, {"ok": True, **node.head()}); return
+                if path in ("/head", "/api/head"):
+                    self._send(200, node.head()); return
+                if path in ("/chain", "/api/chain"):
+                    self._send(200, node._chain_view()); return
+                if path == "/blocks":
+                    frm = 0
+                    if "from=" in self.path:
+                        try:
+                            frm = int(self.path.split("from=")[1].split("&")[0])
+                        except ValueError:
+                            frm = 0
+                    page = node.chain.blocks_from(frm)[:MAX_BLOCKS_PER_REQUEST]
+                    self._send(200, {"blocks": [b.to_dict() for b in page]})
+                    return
+                # ---- state-derived reads: take the lock briefly (balances/weights are
+                # mutated in place during block production, so these must see a settled state).
                 with node.lock:
-                    if path == "/health":
-                        self._send(200, {"ok": True, **node.head()}); return
-                    if path in ("/head", "/api/head"):
-                        self._send(200, node.head()); return
                     if path in ("/stewards", "/api/stewards"):
                         self._send(200, node._stewards()); return
                     if path in ("/supply", "/api/supply"):
                         self._send(200, node._supply()); return
-                    if path in ("/chain", "/api/chain"):
-                        self._send(200, node._chain_view()); return
                     if path.startswith("/api/balance/"):
                         addr = path.rsplit("/", 1)[-1]
                         st = node.chain.state
@@ -538,16 +556,6 @@ class HttpNode:
                             "nonce": st.nonce_of(addr),
                             "personhood": st.registry.personhood(addr),
                         }); return
-                    if path == "/blocks":
-                        frm = 0
-                        if "from=" in self.path:
-                            try:
-                                frm = int(self.path.split("from=")[1].split("&")[0])
-                            except ValueError:
-                                frm = 0
-                        page = node.chain.blocks_from(frm)[:MAX_BLOCKS_PER_REQUEST]
-                        self._send(200, {"blocks": [b.to_dict() for b in page]})
-                        return
                 self._send(404, {"error": "not found"})
 
             def do_POST(self):
