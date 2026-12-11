@@ -1,0 +1,94 @@
+"""
+proto.run_bft_net — launch a live networked-BFT validator set over real TCP (Phase VII §5/§6).
+Finalizes blocks via authenticated prevote/precommit QCs and measures finality latency.
+
+  python -m proto.run_bft_net run [N] [DURATION]
+  python -m proto.run_bft_net node <cfg.pkl> <idx> <port> <bootstrap> <dur> <out>
+"""
+from __future__ import annotations
+import asyncio, json, os, pickle, subprocess, sys, tempfile, statistics
+from .crypto_core import SuiteRegistry, address
+from .consensus_min import Tx, sign_tx
+from .node import Node
+from .monetary import ScheduleGPolicy, PEB
+from .bft_net import ConsensusValidator
+from .p2p import tx_to_dict
+
+
+def _worker(cfg_path, idx, port, bootstrap_s, dur, out):
+    cfg = pickle.load(open(cfg_path, "rb")); reg = SuiteRegistry()
+    idx = int(idx); vals = cfg["vals"]
+    me, pk_hex, sk_hex, stake = vals[idx]
+    stakes = {v[0]: v[3] for v in vals}
+    d = tempfile.mkdtemp()
+    policy = ScheduleGPolicy(cfg["genesis_supply"])
+    nd = Node(os.path.join(d, f"v{port}.db"), stakes, reg, policy=policy)
+    nd.genesis(cfg["genesis"])
+    boot = [(h, int(p)) for h, p in (x.split(":") for x in bootstrap_s.split(",") if x)]
+    cv = ConsensusValidator(nd, me, bytes.fromhex(pk_hex), bytes.fromhex(sk_hex),
+                            stakes, "127.0.0.1", int(port), boot, reg)
+    asyncio.run(cv.serve(float(dur)))
+    fin = {str(h): {"bid": b, "latency": lat} for h, (b, lat) in cv.finalized.items()}
+    open(out, "w").write(json.dumps({
+        "idx": idx, "height": nd.height(), "finalized_height": nd.finalized_height(),
+        "root": nd.stored_root().hex(), "supply": nd.state.supply(),
+        "finalized": fin, "stats": cv.stats, "slashable": len(cv.slashable)}))
+    nd.close(); os._exit(0)
+
+
+def run(N=4, duration=18.0):
+    reg = SuiteRegistry()
+    def acct():
+        pk, sk = reg.get(0x0001).keygen(); return address(0x0001, pk), pk.hex(), sk.hex()
+    vals = []
+    for _ in range(N):
+        a, pkh, skh = acct(); vals.append((a, pkh, skh, 100))
+    genesis = [(v[0], 1_000_000 * PEB // N, v[3]) for v in vals]
+    genesis_supply = sum(b + s for _, b, s in genesis)
+    d = tempfile.mkdtemp(); cfg = os.path.join(d, "cfg.pkl")
+    pickle.dump({"vals": vals, "genesis": genesis, "genesis_supply": genesis_supply}, open(cfg, "wb"))
+    base = 7400; ports = [base + i for i in range(N)]
+    bootstrap = ",".join(f"127.0.0.1:{p}" for p in ports)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    procs, outs = [], []
+    for i, port in enumerate(ports):
+        o = os.path.join(d, f"v{i}.out"); outs.append(o)
+        procs.append(subprocess.Popen([sys.executable, "-m", "proto.run_bft_net", "node", cfg,
+                                       str(i), str(port), bootstrap, str(duration), o], cwd=root))
+    for p in procs:
+        try: p.wait(timeout=duration + 20)
+        except subprocess.TimeoutExpired: p.terminate()
+    print(f"launched {N} BFT validator processes over real TCP, {duration}s")
+    results = []
+    for i, o in enumerate(outs):
+        try: results.append(json.load(open(o)))
+        except Exception as e: print(f"  v{i}: NO OUTPUT ({e})"); results.append(None)
+    ok = [r for r in results if r]
+    for r in ok:
+        print(f"  v{r['idx']}: height={r['height']} finalized={r['finalized_height']} "
+              f"root={r['root'][:12]}… committed={r['stats']['committed']} "
+              f"prevotes={r['stats']['prevotes']} precommits={r['stats']['precommits']} "
+              f"bad_sig={r['stats']['bad_sig']} slashable={r['slashable']}")
+    # agreement: do all nodes share the same finalized root at their common max height?
+    heights = [r["finalized_height"] for r in ok]
+    roots = {r["root"] for r in ok}
+    common = min(heights) if heights else 0
+    agree = len(roots) == 1 and len(ok) == N and common >= 1
+    # finality latency across all finalized heights
+    lats = [v["latency"] for r in ok for v in r["finalized"].values()]
+    print(f"\nFINALIZED heights: {heights} | common={common} | distinct roots={len(roots)}")
+    if lats:
+        lats.sort()
+        print(f"finality latency (s): median={statistics.median(lats):.3f} "
+              f"p95={lats[int(len(lats)*0.95)-1]:.3f} max={max(lats):.3f} n={len(lats)}")
+    print(f"LIVE FINALITY AGREEMENT: {agree}")
+    return agree
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "node":
+        _worker(*sys.argv[2:8])
+    else:
+        N = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+        D = float(sys.argv[3]) if len(sys.argv) > 3 else 18.0
+        sys.exit(0 if run(N, D) else 1)

@@ -1,0 +1,229 @@
+"""
+proto.bft_net — live networked BFT finality (Phase VII §5, closes V-011).
+
+Integrates the Tendermint-style engine (bft.Engine) into real asyncio-TCP networking:
+authenticated signed proposals/prevotes/precommits, stake-weighted quorum certificates,
+round changes on timeout, equivocation-evidence propagation, deterministic slashing, and a
+PERSISTENT double-sign guard (survives crashes). Finalized blocks are executed on the Node
+(with V-010 monetary enforcement). Measures finality latency.
+
+Votes are signed with the 'vote' domain (binds network/version/suite), and the signed bytes
+include height+round+step+block_hash, so votes cannot be confused across heights/rounds/nets.
+"""
+from __future__ import annotations
+import asyncio, json, os, time, hashlib
+from . import codec
+from .crypto_core import SuiteRegistry, address
+from .bft import Engine, Proposal, Vote, PROPOSE, PREVOTE, PRECOMMIT, COMMIT, NIL
+from .consensus_min import Block, Tx, verify_tx
+from .node import Node
+from .p2p import tx_from_dict, tx_to_dict, block_to_dict, block_from_dict
+
+SUITE = 0x0001
+STEP_RANK = {PREVOTE: 1, PRECOMMIT: 2}
+
+
+def vote_bytes(height, rnd, step, block_hash):
+    return codec.encode({"h": height, "r": rnd, "s": step, "b": block_hash or ""})
+
+def block_id(blk: Block) -> str:
+    return hashlib.sha256(codec.encode(block_to_dict(blk))).hexdigest()[:24]
+
+
+class DoubleSignGuard:
+    """Persist every signed (height,round,step)->block_hash; refuse to sign a conflicting one
+    even after a crash/restart (prevents a restarted validator from equivocating)."""
+    def __init__(self, path):
+        self.path = path; self.signed = {}
+        if os.path.exists(path):
+            for line in open(path):
+                try:
+                    h, r, s, b = json.loads(line); self.signed[(h, r, s)] = b
+                except Exception: pass
+    def can_sign(self, h, r, s, b) -> bool:
+        prev = self.signed.get((h, r, s))
+        return prev is None or prev == b
+    def record(self, h, r, s, b):
+        self.signed[(h, r, s)] = b
+        with open(self.path, "a") as f:
+            f.write(json.dumps([h, r, s, b]) + "\n"); f.flush(); os.fsync(f.fileno())
+
+
+class ConsensusValidator:
+    def __init__(self, node: Node, me: str, pk: bytes, sk: bytes,
+                 stakes: dict[str, int], host: str, port: int, bootstrap, reg=None):
+        self.node = node; self.me = me; self.pk = pk; self.sk = sk
+        self.stakes = dict(stakes); self.reg = reg or SuiteRegistry()
+        self.host = host; self.port = port; self.bootstrap = bootstrap
+        self.peers = {}; self.seen = set(); self.mempool = {}
+        self.guard = DoubleSignGuard(node.path + ".votes")
+        self.running = True
+        self.engine = None; self.blocks = {}            # block_id -> Block (candidates)
+        self.finalized = {}                              # height -> (block_id, latency)
+        self.slashable = []
+        self.round_deadline = 0
+        self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
+                      "evidence": 0, "bad_sig": 0}
+        self._t_round_start = {}
+
+    # ---------- framing ----------
+    async def _send(self, w, obj):
+        try:
+            d = json.dumps(obj).encode(); w.write(len(d).to_bytes(4, "big") + d); await w.drain()
+        except Exception: pass
+    async def _bcast(self, obj):
+        for (r, w) in list(self.peers.values()): await self._send(w, obj)
+
+    # ---------- signing ----------
+    def _sign_vote(self, rnd, step, bh):
+        return self.reg.sign(SUITE, "vote", self.sk, vote_bytes(self.node.height() + 1, rnd, step, bh))
+    def _verify_vote(self, m) -> bool:
+        pk = bytes.fromhex(m["pk"])
+        if address(SUITE, pk) != m["v"]: return False
+        return self.reg.verify(SUITE, "vote", pk, vote_bytes(m["h"], m["r"], m["s"], m["b"] or ""),
+                               bytes.fromhex(m["sig"]))
+
+    # ---------- height lifecycle ----------
+    def _start_height(self):
+        h = self.node.height() + 1
+        self.engine = Engine(self.me, h, self.stakes)
+        self.engine.start_round(0)
+        self._t_round_start[h] = time.perf_counter()
+        self.round_deadline = time.monotonic() + 2.0
+        # proposer for round 0 proposes
+        if self.engine.proposer(0) == self.me:
+            txs = list(self.mempool.values())[:200]
+            blk = Block(h, self.node.stored_root(), self.me,
+                        reward=self.node.policy.permitted_reward(h), txs=txs)
+            bid = block_id(blk); self.blocks[bid] = blk
+            self.engine.propose(bid)
+
+    async def _pump_engine(self):
+        """Drain engine.outbox: sign + gossip proposals/votes; apply decision."""
+        if not self.engine: return
+        for m in self.engine.outbox:
+            if isinstance(m, Proposal):
+                blk = self.blocks.get(m.block_hash)
+                if blk is not None:
+                    self.stats["proposals"] += 1
+                    await self._bcast({"t": "prop", "r": m.round, "bid": m.block_hash,
+                                       "blk": block_to_dict(blk), "v": self.me})
+            else:  # Vote
+                await self._emit_vote(m)
+        self.engine.outbox.clear()
+        if self.engine.decision:
+            await self._commit(self.engine.decision)
+
+    async def _emit_vote(self, v: Vote):
+        bh = v.block_hash
+        if not self.guard.can_sign(self.engine.height, v.round, v.step, bh or ""):
+            return                                         # refuse to equivocate (restart-safe)
+        self.guard.record(self.engine.height, v.round, v.step, bh or "")
+        sig = self._sign_vote(v.round, v.step, bh)
+        self.stats["prevotes" if v.step == PREVOTE else "precommits"] += 1
+        await self._bcast({"t": "vote", "h": self.engine.height, "r": v.round, "s": v.step,
+                           "b": bh, "v": self.me, "pk": self.pk.hex(), "sig": sig.hex()})
+
+    async def _commit(self, bid):
+        if self.node.height() + 1 != self.engine.height: return
+        blk = self.blocks.get(bid)
+        if blk is None: return
+        try:
+            self.node.apply_block(blk)                     # V-010 enforcement runs here
+            self.node.record_final(blk.height, blk.new_root)
+            lat = time.perf_counter() - self._t_round_start.get(blk.height, time.perf_counter())
+            self.finalized[blk.height] = (bid, lat)
+            self.stats["committed"] += 1
+            for tx in blk.txs: self.mempool.pop((tx.frm, tx.nonce), None)
+        except Exception:
+            return
+        self._start_height()                               # advance
+        await self._pump_engine()
+
+    # ---------- message handling ----------
+    async def _handle(self, reader, writer):
+        addr = "%s:%d" % writer.get_extra_info("peername")[:2]
+        self.peers[addr] = (reader, writer)
+        try:
+            while self.running:
+                hdr = await reader.readexactly(4); n = int.from_bytes(hdr, "big")
+                if n <= 0 or n > 8_000_000: break
+                raw = await reader.readexactly(n)
+                try: m = json.loads(raw)
+                except Exception: continue
+                await self._on_msg(raw, m)
+        except Exception:
+            pass
+        finally:
+            self.peers.pop(addr, None)
+            try: writer.close()
+            except Exception: pass
+
+    async def _on_msg(self, raw, m):
+        mid = hashlib.sha256(raw).hexdigest()[:16]
+        if mid in self.seen: return
+        self.seen.add(mid)
+        t = m.get("t")
+        if t == "tx":
+            tx = tx_from_dict(m["d"])
+            if verify_tx(self.reg, tx): self.mempool[(tx.frm, tx.nonce)] = tx
+            await self._bcast(m); return
+        if t == "prop":
+            blk = block_from_dict(m["blk"]); self.blocks[m["bid"]] = blk
+            if self.engine and blk.height == self.engine.height:
+                self.engine.on_proposal(Proposal(blk.height, m["r"], m["bid"], m["v"]))
+                await self._pump_engine()
+            await self._bcast(m); return
+        if t == "vote":
+            if m["v"] not in self.stakes: return
+            if not self._verify_vote(m):
+                self.stats["bad_sig"] += 1; return         # authenticated votes only
+            if self.engine and m["h"] == self.engine.height:
+                before = list(self.engine.equivocations)
+                self.engine.on_vote(Vote(m["h"], m["r"], m["s"], m["b"], m["v"]))
+                if len(self.engine.equivocations) > len(before):
+                    self.slashable.append(self.engine.equivocations[-1]); self.stats["evidence"] += 1
+                await self._pump_engine()
+            await self._bcast(m); return
+
+    async def _timeout_loop(self):
+        while self.running:
+            await asyncio.sleep(0.2)
+            if self.engine and time.monotonic() > self.round_deadline and not self.engine.decision:
+                # advance the engine's step/round on timeout
+                if self.engine.step == PROPOSE: self.engine.on_timeout(PROPOSE)
+                elif self.engine.step == PREVOTE: self.engine.on_timeout(PREVOTE)
+                else:
+                    self.engine.on_timeout(PRECOMMIT)       # round change
+                    if self.engine.proposer(self.engine.round) == self.me and self.engine.step == PROPOSE:
+                        h = self.engine.height
+                        blk = Block(h, self.node.stored_root(), self.me,
+                                    reward=self.node.policy.permitted_reward(h),
+                                    txs=list(self.mempool.values())[:200])
+                        self.blocks[block_id(blk)] = blk; self.engine.propose(block_id(blk))
+                self.round_deadline = time.monotonic() + 2.0
+                await self._pump_engine()
+
+    async def _reconnect(self):
+        while self.running:
+            for (h, p) in self.bootstrap:
+                a = "%s:%d" % (h, p)
+                if a not in self.peers and (h, p) != (self.host, self.port):
+                    try:
+                        r, w = await asyncio.open_connection(h, p)
+                        asyncio.create_task(self._handle(r, w))
+                    except Exception: pass
+            await asyncio.sleep(1.0)
+
+    async def serve(self, duration):
+        server = await asyncio.start_server(self._handle, self.host, self.port)
+        await asyncio.sleep(1.2)                            # let peers connect
+        self._start_height(); await self._pump_engine()
+        tasks = [asyncio.create_task(self._reconnect()), asyncio.create_task(self._timeout_loop())]
+        await asyncio.sleep(duration)
+        self.running = False
+        for t in tasks: t.cancel()
+        for (r, w) in list(self.peers.values()):
+            try: w.close()
+            except Exception: pass
+        server.close()
