@@ -137,6 +137,21 @@ class Node:
         return {bytes(k): bytes(v) for k, v in self.db.execute("SELECT key,value FROM leaves")}
 
     @staticmethod
+    def verify_snapshot_against_checkpoint(snap: dict, trusted_root: bytes, trusted_height: int,
+                                           policy=None, genesis_supply=0) -> bool:
+        """V-015/V-017: a snapshot is trustworthy ONLY if the state it contains independently
+        HASHES to a trusted root established out-of-band (weak-subjectivity checkpoint) — NOT a
+        root the same peer supplied. Also re-checks the supply invariant at the trusted height."""
+        fresh = State()
+        for k, v in snap.items():
+            fresh.t.update(k, v)
+        if fresh.root() != trusted_root:
+            return False                          # contents do not match the INDEPENDENT commitment
+        if policy is not None:
+            monetary.check_supply_invariant(fresh.supply(), trusted_height, policy, genesis_supply)
+        return True
+
+    @staticmethod
     def from_snapshot(path, validators, snap: dict, height, root, reg=None):
         n = Node(path, validators, reg)
         cur = n.db.cursor(); cur.execute("BEGIN")

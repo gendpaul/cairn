@@ -12,6 +12,7 @@ and height-based catch-up. App-layer signatures (txs, blocks' txs) provide authe
 """
 from __future__ import annotations
 import asyncio, json, hashlib, time
+from collections import deque
 from .crypto_core import SuiteRegistry
 from .consensus_min import Tx, Block, proposer_for, verify_tx
 from .node import Node
@@ -19,6 +20,10 @@ from .node import Node
 MAX_MSG = 4 * 1024 * 1024          # 4 MiB cap -> malformed/oversized rejection
 RATE_TOKENS = 200                  # msgs/sec per peer (token bucket)
 MAX_PEERS = 32
+MAX_INBOUND_PER_HOST = 16          # eclipse resistance: no single host may take > half the slots
+                                   # (loose enough for many nodes behind one host, e.g. localhost tests)
+SEEN_CAP = 100_000                 # bounded dedup cache (resource-exhaustion resistance)
+PENDING_CAP = 1_000                # bounded future-block buffer
 
 
 def _h(b: bytes) -> str: return hashlib.sha256(b).hexdigest()[:16]
@@ -50,6 +55,8 @@ class P2PNode:
         self.bootstrap = bootstrap; self.is_validator = is_validator
         self.peers: dict[str, Peer] = {}
         self.seen: set[str] = set()
+        self._seen_order: deque = deque()          # FIFO for bounded dedup cache
+        self._inbound_hosts: dict[str, int] = {}    # host -> connection count (eclipse limit)
         self.mempool: dict[tuple, Tx] = {}
         self.pending_blocks: dict[int, Block] = {}
         self.running = True
@@ -70,8 +77,20 @@ class P2PNode:
 
     def _drop(self, peer):
         self.peers.pop(peer.addr, None)
+        host = peer.addr.rsplit(":", 1)[0]
+        if host in self._inbound_hosts:
+            self._inbound_hosts[host] = max(0, self._inbound_hosts[host] - 1)
         try: peer.writer.close()
         except Exception: pass
+
+    def _mark_seen(self, mid: str) -> bool:
+        """Bounded dedup: True if NEW. Evicts oldest ids past SEEN_CAP (no unbounded growth)."""
+        if mid in self.seen:
+            return False
+        self.seen.add(mid); self._seen_order.append(mid)
+        if len(self._seen_order) > SEEN_CAP:
+            old = self._seen_order.popleft(); self.seen.discard(old)
+        return True
 
     def _rate_ok(self, peer: Peer) -> bool:
         now = time.monotonic(); peer.tokens = min(RATE_TOKENS, peer.tokens + (now - peer.last) * RATE_TOKENS)
@@ -83,9 +102,11 @@ class P2PNode:
     # ---- connection handling ----
     async def _handle(self, reader, writer):
         addr = "%s:%d" % writer.get_extra_info("peername")[:2]
-        if len(self.peers) >= MAX_PEERS:
-            writer.close(); return
+        host = addr.rsplit(":", 1)[0]
+        if len(self.peers) >= MAX_PEERS or self._inbound_hosts.get(host, 0) >= MAX_INBOUND_PER_HOST:
+            writer.close(); return                        # eclipse resistance: cap peers & per-host
         peer = Peer(reader, writer, addr); self.peers[addr] = peer
+        self._inbound_hosts[host] = self._inbound_hosts.get(host, 0) + 1
         await self._send(peer, {"t": "hello", "h": self.node.height(), "root": self.node.stored_root().hex()})
         try:
             while self.running:
@@ -129,9 +150,8 @@ class P2PNode:
             if msg["h"] > self.node.height():
                 self._apply_snapshot(msg)
             return
-        if mid in self.seen:
+        if not self._mark_seen(mid):
             self.stats["dropped_dup"] += 1; return
-        self.seen.add(mid)
         if t == "tx":
             try:
                 tx = tx_from_dict(msg["d"])
@@ -176,7 +196,8 @@ class P2PNode:
             except Exception:
                 pass
         elif blk.height > self.node.height() + 1:
-            self.pending_blocks[blk.height] = blk            # buffer future block
+            if len(self.pending_blocks) < PENDING_CAP:       # bounded future-block buffer
+                self.pending_blocks[blk.height] = blk
 
     # ---- proposer loop (round-robin; full BFT finality is M-bft) ----
     async def _propose_loop(self, validators, period=0.4):
