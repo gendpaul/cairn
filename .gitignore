@@ -49,3 +49,4 @@ audit/
 
 # PQ benchmark venv (local, do not track)
 .pqbench_venv/
+audit/acvp_vectors/
