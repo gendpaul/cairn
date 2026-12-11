@@ -13,6 +13,7 @@ import asyncio, json, os, pickle, subprocess, sys, tempfile, time
 from .crypto_core import SuiteRegistry, address
 from .consensus_min import Tx, sign_tx
 from .node import Node
+from .monetary import FixedPolicy
 from .p2p import P2PNode, tx_to_dict
 
 
@@ -20,7 +21,7 @@ def _node_proc(cfg_path, port, bootstrap_s, is_val, val_addr, dur, out):
     cfg = pickle.load(open(cfg_path, "rb"))
     reg = SuiteRegistry()
     d = tempfile.mkdtemp()
-    nd = Node(os.path.join(d, f"n{port}.db"), cfg["validators"], reg)
+    nd = Node(os.path.join(d, f"n{port}.db"), cfg["validators"], reg, policy=FixedPolicy(50))
     nd.genesis(cfg["genesis"])
     boot = [(h, int(p)) for h, p in (x.split(":") for x in bootstrap_s.split(",") if x)]
     pn = P2PNode(nd, "127.0.0.1", port, boot, is_validator=(is_val == "1"))

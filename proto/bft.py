@@ -46,7 +46,7 @@ class Engine:
 
     # ---- quorum helpers ----
     def _stake(self, voters): return sum(self.stakes.get(v, 0) for v in voters)
-    def _two_thirds(self, s): return s * 3 >= self.total * 2
+    def _two_thirds(self, s): return s * 3 > self.total * 2     # STRICTLY > 2/3 (safety: quorums must overlap in >1/3)
 
     def proposer(self, rnd: int) -> str:
         vs = sorted(self.stakes)

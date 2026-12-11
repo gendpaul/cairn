@@ -9,6 +9,7 @@ import os, sys, time, tempfile
 from .crypto_core import SuiteRegistry, address
 from .consensus_min import Tx, sign_tx, Block, proposer_for
 from .node import Node
+from .monetary import FixedPolicy
 
 def _rss_mb():
     try:
@@ -26,7 +27,7 @@ def main():
     V, Vpk, _ = acct()
     validators = {V: 100}
     d = tempfile.mkdtemp(); dbp = os.path.join(d, "soak.db")
-    n = Node(dbp, validators, reg)
+    n = Node(dbp, validators, reg, policy=FixedPolicy(50))
     genesis_alloc = [(a, 10**12, 0) for a,_,_ in senders] + [(V, 0, 100)]
     n.genesis(genesis_alloc)
     base = n.state.supply()
@@ -55,7 +56,7 @@ def main():
     final_root = n.stored_root().hex(); final_h = n.height()
     n.close()
     # deterministic reload: reopen DB, verify root persists & recovers
-    n2 = Node(dbp, validators, reg)
+    n2 = Node(dbp, validators, reg, policy=FixedPolicy(50))
     reload_ok = (n2.stored_root().hex() == final_root and n2.height() == final_h)
     n2.close()
     print("-"*60)

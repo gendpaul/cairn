@@ -15,13 +15,14 @@ import os, sys, pickle, subprocess, tempfile
 from .crypto_core import SuiteRegistry, address
 from .consensus_min import Tx, sign_tx, Block, proposer_for
 from .node import Node
+from .monetary import FixedPolicy
 
 
 def _worker(config_path, db_path, out_path):
     with open(config_path, "rb") as f:
         cfg = pickle.load(f)
     reg = SuiteRegistry()
-    n = Node(db_path, cfg["validators"], reg)
+    n = Node(db_path, cfg["validators"], reg, policy=FixedPolicy(50))
     if n.height() == 0:
         n.genesis(cfg["genesis"])
     for blk in cfg["blocks"]:
@@ -40,7 +41,7 @@ def _build_config(n_blocks):
     validators = {V1: 100, V2: 100}
     genesis = [(A, 1_000_000, 0), (B, 0, 0), (V1, 0, 100), (V2, 0, 100)]
     # build blocks deterministically against a scratch node so parent roots are correct
-    scratch = Node(os.path.join(tempfile.mkdtemp(), "s.db"), validators, reg)
+    scratch = Node(os.path.join(tempfile.mkdtemp(), "s.db"), validators, reg, policy=FixedPolicy(50))
     scratch.genesis(genesis)
     blocks = []
     for h in range(1, n_blocks + 1):

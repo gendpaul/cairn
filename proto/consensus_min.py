@@ -46,12 +46,25 @@ def proposer_for(height: int, validators: list[str]) -> str:
     return sorted(validators)[height % len(validators)]
 
 
-def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[str]) -> None:
-    """Deterministically apply a block to `state`. Raises on any invalid tx/mint."""
+def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[str],
+                  policy=None) -> None:
+    """Deterministically apply a block to `state`. Raises on any invalid tx/mint.
+
+    V-010: issuance is NOT trusted from the block. The node computes the permitted reward
+    from `policy` (consensus params) + height; a block whose `reward` field disagrees is
+    REJECTED. The hard 100M cap is enforced independently inside State.mint_issuance.
+    """
     if blk.proposer not in validators:
         raise ValueError("proposer not a validator")
-    # 1) issuance reward to proposer (the ONLY mint path; amount decided by caller/schedule)
-    if blk.reward:
+    # 1) issuance: compute permitted reward from consensus rules; reject mismatch
+    if policy is not None:
+        expected = policy.permitted_reward(blk.height)
+        if blk.reward != expected:
+            raise ValueError(f"illegal block reward {blk.reward} != permitted {expected}")
+        if expected:
+            state.mint_issuance(blk.proposer, expected)     # mint the COMPUTED amount
+    elif blk.reward:
+        # legacy path (no policy) retained only for isolated unit micro-tests
         state.mint_issuance(blk.proposer, blk.reward)
     # 2) transfers, fees to proposer
     seen = set()
@@ -81,7 +94,7 @@ class FinalityTracker:
     def finalized(self, height: int, block_root: bytes) -> bool:
         d = self.precommits.get(height, {})
         stake_for = sum(self.stakes.get(v, 0) for v, r in d.items() if r == block_root)
-        return stake_for * 3 >= self.total * 2        # >= 2/3
+        return stake_for * 3 > self.total * 2         # STRICTLY > 2/3 (BFT safety; V-011 review)
 
     def finalizing_stake_fraction(self, height, block_root):
         d = self.precommits.get(height, {})

@@ -7,6 +7,7 @@ from .crypto_core import SuiteRegistry, address
 from .consensus_min import Tx, sign_tx, Block, execute_block, proposer_for, FinalityTracker
 from .txmodel import State, ModuleRegistry, StateError
 from .node import Node
+from .monetary import FixedPolicy
 
 reg = SuiteRegistry()
 
@@ -27,8 +28,8 @@ class TestIntegrated(unittest.TestCase):
         self.V2, self.V2pk, self.V2sk = mkacct()
         self.validators = {self.V1: 100, self.V2: 100}
 
-    def _node(self, name="n"):
-        n = Node(os.path.join(self.dir, name + ".db"), self.validators, reg)
+    def _node(self, name="n", reward=0):
+        n = Node(os.path.join(self.dir, name + ".db"), self.validators, reg, policy=FixedPolicy(reward))
         if n.height() == 0:
             n.genesis([(self.A, 1_000, 0), (self.B, 0, 0),
                        (self.V1, 0, 100), (self.V2, 0, 100)])
@@ -36,7 +37,7 @@ class TestIntegrated(unittest.TestCase):
 
     # ---- happy path: tx -> block -> finality ----
     def test_block_and_finality(self):
-        n = self._node()
+        n = self._node(reward=50)
         prop = proposer_for(1, list(self.validators))
         blk = Block(1, n.stored_root(), prop, reward=50, txs=[mktx(self.A, self.Apk, self.Ask, self.B, 100, 1, fee=1)])
         n.apply_block(blk)
@@ -55,9 +56,9 @@ class TestIntegrated(unittest.TestCase):
         for h in range(1, 6):
             prop = proposer_for(h, list(self.validators))
             txs = [mktx(self.A, self.Apk, self.Ask, self.B, 10, h)]
-            b1 = Block(h, n1.stored_root(), prop, reward=50, txs=txs)
+            b1 = Block(h, n1.stored_root(), prop, reward=0, txs=txs)
             n1.apply_block(b1)
-            b2 = Block(h, n2.stored_root(), prop, reward=50, txs=txs)  # same txs, independent node
+            b2 = Block(h, n2.stored_root(), prop, reward=0, txs=txs)  # same txs, independent node
             n2.apply_block(b2)
         self.assertEqual(n1.stored_root(), n2.stored_root())    # independent nodes agree
         n1.close(); n2.close()
@@ -104,13 +105,13 @@ class TestIntegrated(unittest.TestCase):
 
     # ---- unauthorized minting: transfers never increase supply; modules can't mint ----
     def test_no_unauthorized_mint(self):
-        n = self._node()
+        n = self._node(reward=50)
         s0 = n.state.supply()
-        n.apply_block(Block(1, n.stored_root(), proposer_for(1, list(self.validators)), 0,
+        # block has a transfer (100) AND the permitted issuance (50): supply rises by EXACTLY
+        # the issuance — the transfer mints nothing (conservation).
+        n.apply_block(Block(1, n.stored_root(), proposer_for(1, list(self.validators)), 50,
                             [mktx(self.A, self.Apk, self.Ask, self.B, 100, 1)]))
-        self.assertEqual(n.state.supply(), s0)                  # transfer: supply unchanged
-        n.apply_block(Block(2, n.stored_root(), proposer_for(2, list(self.validators)), reward=50, txs=[]))
-        self.assertEqual(n.state.supply(), s0 + 50)            # only issuance mints, exactly
+        self.assertEqual(n.state.supply(), s0 + 50)            # +50 issuance only, NOT +150
         # a module CANNOT write account/supply keys — its view is prefix-scoped
         mods = ModuleRegistry(); mods.register("opt", 1)
         view = mods.view(n.state, "opt")
@@ -132,7 +133,7 @@ class TestIntegrated(unittest.TestCase):
     # ---- state-root mismatch (claimed != computed) rejected ----
     def test_root_mismatch_rejected(self):
         n = self._node()
-        blk = Block(1, n.stored_root(), proposer_for(1, list(self.validators)), reward=50, txs=[])
+        blk = Block(1, n.stored_root(), proposer_for(1, list(self.validators)), reward=0, txs=[])
         blk.new_root = b"\xff"*48                               # lie about the result
         with self.assertRaises(ValueError): n.apply_block(blk)
         self.assertEqual(n.height(), 0)
@@ -142,9 +143,9 @@ class TestIntegrated(unittest.TestCase):
     def test_restart(self):
         n = self._node()
         for h in range(1, 4):
-            n.apply_block(Block(h, n.stored_root(), proposer_for(h, list(self.validators)), reward=50, txs=[]))
+            n.apply_block(Block(h, n.stored_root(), proposer_for(h, list(self.validators)), reward=0, txs=[]))
         root, height = n.stored_root(), n.height(); n.close()
-        n2 = Node(os.path.join(self.dir, "n.db"), self.validators, reg)
+        n2 = Node(os.path.join(self.dir, "n.db"), self.validators, reg, policy=FixedPolicy(0))
         self.assertEqual(n2.height(), height)
         self.assertEqual(n2.stored_root(), root)
         self.assertTrue(n2.recover_and_verify())
@@ -152,14 +153,14 @@ class TestIntegrated(unittest.TestCase):
 
     # ---- interrupted write rolls back to last complete block ----
     def test_interrupted_write(self):
-        n = self._node(); n.apply_block(Block(1, n.stored_root(), proposer_for(1, list(self.validators)), reward=50, txs=[]))
+        n = self._node(); n.apply_block(Block(1, n.stored_root(), proposer_for(1, list(self.validators)), reward=0, txs=[]))
         good_root = n.stored_root(); n.close()
         raw = sqlite3.connect(os.path.join(self.dir, "n.db"))
         raw.execute("PRAGMA journal_mode=WAL"); raw.execute("BEGIN")
         raw.execute("INSERT INTO leaves(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (b"acct:x", b"junk"))
         raw.execute("UPDATE meta SET v=? WHERE k='height'", (b"\x02",))
         raw.close()                                             # abrupt: no commit
-        n2 = Node(os.path.join(self.dir, "n.db"), self.validators, reg)
+        n2 = Node(os.path.join(self.dir, "n.db"), self.validators, reg, policy=FixedPolicy(0))
         self.assertEqual(n2.height(), 1)
         self.assertEqual(n2.stored_root(), good_root)
         self.assertTrue(n2.recover_and_verify())
@@ -169,7 +170,7 @@ class TestIntegrated(unittest.TestCase):
     def test_snapshot_recovery(self):
         n = self._node()
         for h in range(1, 4):
-            n.apply_block(Block(h, n.stored_root(), proposer_for(h, list(self.validators)), reward=50,
+            n.apply_block(Block(h, n.stored_root(), proposer_for(h, list(self.validators)), reward=0,
                                 txs=[mktx(self.A, self.Apk, self.Ask, self.B, 5, h)]))
         snap, root, height = n.snapshot(), n.stored_root(), n.height()
         n3 = Node.from_snapshot(os.path.join(self.dir, "n3.db"), self.validators, snap, height, root, reg)
@@ -183,11 +184,11 @@ class TestIntegrated(unittest.TestCase):
         blocks = []
         for h in range(1, 5):
             prop = proposer_for(h, list(self.validators))
-            b = Block(h, n1.stored_root(), prop, reward=50, txs=[mktx(self.A, self.Apk, self.Ask, self.B, 3, h)])
+            b = Block(h, n1.stored_root(), prop, reward=0, txs=[mktx(self.A, self.Apk, self.Ask, self.B, 3, h)])
             n1.apply_block(b); blocks.append((b.height, b.proposer, b.reward, b.txs))
         # n2 was partitioned; now replays the same blocks and converges
         for (h, prop, reward, txs) in blocks:
-            n2.apply_block(Block(h, n2.stored_root(), prop, reward=reward, txs=txs))
+            n2.apply_block(Block(h, n2.stored_root(), prop, reward=0, txs=txs))
         self.assertEqual(n1.stored_root(), n2.stored_root())
         n1.close(); n2.close()
 

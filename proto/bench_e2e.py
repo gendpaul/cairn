@@ -9,6 +9,7 @@ except Exception: pass
 from .crypto_core import SuiteRegistry, address
 from .consensus_min import Tx, sign_tx, Block, proposer_for
 from .node import Node
+from .monetary import FixedPolicy
 from .receipts import make_receipt, verify_receipt
 
 def main():
@@ -18,7 +19,7 @@ def main():
     senders = [acct() for _ in range(50)]
     V1, V1pk, _ = acct(); V2, V2pk, _ = acct()
     validators = {V1: 100, V2: 100}
-    d = tempfile.mkdtemp(); n = Node(os.path.join(d, "e2e.db"), validators, reg)
+    d = tempfile.mkdtemp(); n = Node(os.path.join(d, "e2e.db"), validators, reg, policy=FixedPolicy(50))
     n.genesis([(a, 1_000_000, 0) for a, _, _ in senders] + [(V1,0,100),(V2,0,100)])
 
     print("="*88); print("CAIRN END-TO-END NODE PERFORMANCE"); print("="*88)

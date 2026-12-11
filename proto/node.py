@@ -11,10 +11,12 @@ from . import codec
 from .crypto_core import SuiteRegistry
 from .txmodel import State
 from .consensus_min import Block, execute_block, proposer_for, FinalityTracker
+from . import monetary
 
 
 class Node:
-    def __init__(self, path: str, validators: dict[str, int], reg: SuiteRegistry | None = None):
+    def __init__(self, path: str, validators: dict[str, int], reg: SuiteRegistry | None = None,
+                 policy: monetary.Policy | None = None):
         self.path = path
         self.reg = reg or SuiteRegistry()
         self.validators = dict(validators)
@@ -27,6 +29,15 @@ class Node:
         self.state = State()
         self._load()
         self.finality = FinalityTracker(self.validators)
+        self._explicit_policy = policy
+        self.policy = policy or self._policy_from_meta()
+
+    def _policy_from_meta(self):
+        """Reconstruct the consensus monetary policy from stored genesis supply (restart-safe)."""
+        g = self._meta("genesis_supply", None)
+        if g is None:
+            return None               # pre-genesis; set at genesis()
+        return monetary.ScheduleGPolicy(g)
 
     def _load(self):
         for key, value in self.db.execute("SELECT key, value FROM leaves"):
@@ -46,9 +57,28 @@ class Node:
     # ---- genesis ----
     def genesis(self, allocations: list[tuple]):
         if self.height() != 0: return
+        total = sum(bal + stake for _, bal, stake in allocations)
+        monetary.validate_genesis_supply(total)          # V-010: genesis <= cap
         for addr, bal, stake in allocations:
             self.state.credit_genesis(addr, bal, stake)
+        if self.state.supply() != total:
+            raise ValueError("genesis supply accounting mismatch")
+        # persist genesis supply so every node (and restarts) derive the same policy
+        self.db.execute("INSERT INTO meta(k,v) VALUES('genesis_supply',?) "
+                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (codec.encode(total),))
+        self.db.commit()
+        if self.policy is None:
+            self.policy = self._explicit_policy or monetary.ScheduleGPolicy(total)
         self._commit_block(0, self.state.root())
+
+    def build_block(self, txs=None) -> Block:
+        """Construct the next block with the CONSENSUS-correct reward (never a chosen value)."""
+        h = self.height() + 1
+        return Block(h, self.stored_root(), proposer_for(h, list(self.validators)),
+                     reward=self.policy.permitted_reward(h), txs=txs or [])
+
+    def genesis_supply(self) -> int:
+        return self._meta("genesis_supply", 0)
 
     # ---- apply a block (deterministic execution + atomic persist) ----
     def apply_block(self, blk: Block) -> bytes:
@@ -57,7 +87,10 @@ class Node:
         if blk.parent_root != self.stored_root():
             raise ValueError("parent root mismatch")
         # execute on a checkpoint; if it raises, nothing persists
-        execute_block(self.reg, self.state, blk, set(self.validators))
+        execute_block(self.reg, self.state, blk, set(self.validators), self.policy)
+        # V-010: independent supply invariant (<= cap, <= scheduled ceiling)
+        monetary.check_supply_invariant(self.state.supply(), blk.height, self.policy,
+                                        self.genesis_supply())
         new_root = self.state.root()
         if blk.new_root and blk.new_root != new_root:
             self.state.drain_dirty()                     # discard
@@ -92,7 +125,13 @@ class Node:
         fresh = State()
         for key, value in self.db.execute("SELECT key, value FROM leaves"):
             fresh.t.update(key, value)
-        return fresh.root() == self.stored_root()
+        if fresh.root() != self.stored_root():
+            return False
+        # V-010: recovered supply must still satisfy cap + scheduled ceiling
+        if self.policy is not None:
+            monetary.check_supply_invariant(fresh.supply(), self.height(), self.policy,
+                                            self.genesis_supply())
+        return True
 
     def snapshot(self) -> dict:
         return {bytes(k): bytes(v) for k, v in self.db.execute("SELECT key,value FROM leaves")}
@@ -108,6 +147,11 @@ class Node:
         n.db.commit()
         n.state = State()
         n._load()
+        n.policy = n.policy or n._policy_from_meta()
+        # V-010: a snapshot's supply must satisfy cap + scheduled ceiling, AND the loaded
+        # state must actually hash to the claimed root (checked by caller via recover_and_verify).
+        if n.policy is not None:
+            monetary.check_supply_invariant(n.state.supply(), height, n.policy, n.genesis_supply())
         return n
 
     def close(self): self.db.close()

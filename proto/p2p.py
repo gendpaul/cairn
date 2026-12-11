@@ -186,7 +186,9 @@ class P2PNode:
             if proposer_for(h, list(validators)) != self._my_val_addr(validators):
                 continue
             txs = list(self.mempool.values())[:500]
-            blk = Block(h, self.node.stored_root(), self._my_val_addr(validators), reward=50, txs=txs)
+            # reward is the CONSENSUS-permitted amount (V-010), never a chosen value
+            blk = Block(h, self.node.stored_root(), self._my_val_addr(validators),
+                        reward=self.node.policy.permitted_reward(h), txs=txs)
             try:
                 self.node.apply_block(blk)
                 for tx in txs: self.mempool.pop((tx.frm, tx.nonce), None)

@@ -93,7 +93,8 @@ from proto.consensus_min import Block, proposer_for
 from proto.node import Node
 
 class SmallG(ScheduleG):
-    """Reduced-scale Schedule G so every block can actually run through the Node."""
+    """Reduced-scale Schedule G so every block can actually run through the Node.
+    Implements the monetary.Policy interface (permitted_reward) so the Node ENFORCES it."""
     def __init__(self):
         self.L = 10; self.iss = 1_000_000 * PEB; self.tri = self.L*(self.L+1)//2
         self._bpy = 200
@@ -101,15 +102,18 @@ class SmallG(ScheduleG):
         if y >= self.L: return 0
         return (self.iss * (self.L - y)) // (self._bpy * self.tri)
     def reward(self, height): return self.year_reward(height // self._bpy)
+    def permitted_reward(self, height):           # Policy interface (Phase VII)
+        return 0 if height <= 0 else self.year_reward((height - 1) // self._bpy)
+    def describe(self): return "SmallG [demo]"
 
 sg = SmallG(); reg = SuiteRegistry()
 pk, sk = reg.get(0x0001).keygen(); V = address(0x0001, pk)
-d = tempfile.mkdtemp(); n = Node(os.path.join(d, "g.db"), {V: 100}, reg)
+d = tempfile.mkdtemp(); n = Node(os.path.join(d, "g.db"), {V: 100}, reg, policy=sg)
 n.genesis([(V, 0, 100)])
 blocks = sg.L * sg._bpy
 analytic = 0
 for h in range(1, blocks + 1):
-    r = sg.reward(h - 1)          # reward for this height
+    r = sg.permitted_reward(h)    # reward for this height (now ENFORCED by the node)
     analytic += r
     blk = Block(h, n.stored_root(), proposer_for(h, [V]), reward=r, txs=[])
     n.apply_block(blk)
@@ -124,9 +128,9 @@ n.close()
 print(f"""
   FINDING: the Node's mint path (mint_issuance, the ONLY mint) reproduces the schedule EXACTLY
   when fed reward(height) — node.supply() == analytic cumulative, bounded by issuable.
-  GAP (reported honestly): the production node currently takes `reward` as a per-block input;
-  it does NOT yet COMPUTE reward from a hardwired schedule. Wiring reward=ScheduleG.reward(height)
-  as a consensus rule is a required pre-testnet step (and must wait on schedule finalization,
-  which is NOT authorized). Until then, nothing in the node ENFORCES the cap at the code level.
+  NOTE (Phase VII update): the gap this Phase VI script described is now CLOSED — the Node
+  computes the permitted reward from its monetary policy and REJECTS any mismatching block
+  reward, and State.mint_issuance enforces the 100M cap independently. See
+  MONETARY_CAP_ENFORCEMENT_REPORT.md. (Schedule finalization itself remains unauthorized.)
 """)
 print("REVIEW COMPLETE.")

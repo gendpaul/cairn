@@ -10,6 +10,7 @@ except Exception: pass
 from .crypto_core import SuiteRegistry, address
 from .consensus_min import Tx, sign_tx, verify_tx, Block, proposer_for
 from .node import Node
+from .monetary import FixedPolicy
 from .txmodel import State
 
 reg = SuiteRegistry()
@@ -24,7 +25,7 @@ def main():
     senders = [acct() for _ in range(100)]
     V1, V1pk, _ = acct()
     validators = {V1: 100}
-    d = tempfile.mkdtemp(); n = Node(os.path.join(d, "x.db"), validators, reg)
+    d = tempfile.mkdtemp(); n = Node(os.path.join(d, "x.db"), validators, reg, policy=FixedPolicy(50))
     n.genesis([(a, 10**9, 0) for a,_,_ in senders] + [(V1,0,100)])
 
     # pre-sign a block of txs

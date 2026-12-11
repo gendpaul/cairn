@@ -14,6 +14,7 @@ Versioned extension interface: modules declare a version; unknown versions are r
 from __future__ import annotations
 from . import codec
 from .jmt import JMT
+from .monetary import CAP_PEB
 
 # key namespaces (domain-separated); native keys are off-limits to modules
 ACCT = b"acct:"       # acct:<addr> -> {bal,nonce,stake}
@@ -63,11 +64,15 @@ class State:
         self._put_acct(addr, a)
         self._set_supply(self.supply() + bal + stake)
 
-    # ---- issuance (ONLY consensus calls this; bounded by the schedule caller) ----
+    # ---- issuance (ONLY mint path; cap enforced INDEPENDENTLY of any schedule) ----
     def mint_issuance(self, addr, amount):
+        if not isinstance(amount, int): raise StateError("non-integer issuance")
         if amount < 0: raise StateError("negative issuance")
+        new_supply = self.supply() + amount
+        if new_supply > CAP_PEB:                       # hard 100M ceiling, schedule-independent
+            raise StateError(f"issuance would exceed hard cap: {new_supply} > {CAP_PEB}")
         a = self._get_acct(addr); a["bal"] += amount; self._put_acct(addr, a)
-        self._set_supply(self.supply() + amount)
+        self._set_supply(new_supply)
 
     # ---- transfer (conservation-preserving; NEVER mints) ----
     def apply_transfer(self, frm, to, amount, nonce, fee, fee_to):
