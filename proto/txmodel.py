@@ -74,6 +74,20 @@ class State:
         a = self._get_acct(addr); a["bal"] += amount; self._put_acct(addr, a)
         self._set_supply(new_supply)
 
+    # ---- slashing (deterministic, bounded, BURNS stake; NEVER mints) ----
+    def slash(self, validator, amount) -> int:
+        """V-024: burn up to `amount` pebbles of the offender's STAKE. Deterministic and BOUNDED
+        (never below zero). Burning reduces total supply by exactly the burned amount, so monetary
+        conservation holds and the hard cap is trivially respected (supply only decreases).
+        The penalty amount/fraction is a PROVISIONAL testnet parameter (see proto.slashing)."""
+        if not isinstance(amount, int) or amount < 0:
+            raise StateError("invalid slash amount")
+        a = self._get_acct(validator)
+        burn = min(amount, a["stake"])                 # bounded: cannot slash more than staked
+        a["stake"] -= burn; self._put_acct(validator, a)
+        self._set_supply(self.supply() - burn)         # burn: supply strictly decreases
+        return burn
+
     # ---- transfer (conservation-preserving; NEVER mints) ----
     def apply_transfer(self, frm, to, amount, nonce, fee, fee_to):
         if amount < 0 or fee < 0: raise StateError("negative amount/fee")

@@ -48,6 +48,32 @@ class Node:
         r = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
         return codec.decode(r[0]) if r else default
 
+    def _set_meta(self, k, v):
+        self.db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                        (k, codec.encode(v))); self.db.commit()
+
+    # ---- validator-set transitions (V-023) ----
+    def validator_set_at(self, height) -> dict:
+        """Historical validator-set verification: the stake map active AT `height`."""
+        trans = self._meta("vset_transitions", None)
+        if not trans:
+            return dict(self.validators)
+        active = dict(self.validators)
+        for h, s in sorted(trans, key=lambda x: x[0]):
+            if h <= height: active = dict(s)
+            else: break
+        return active
+
+    def set_validator_set(self, effective_height: int, stakes: dict):
+        """Schedule a validator-set transition effective from `effective_height` (deterministic)."""
+        trans = [t for t in (self._meta("vset_transitions", []) or []) if t[0] != effective_height]
+        trans.append([effective_height, dict(stakes)])
+        trans.sort(key=lambda x: x[0])
+        self._set_meta("vset_transitions", trans)
+        if effective_height <= self.height() + 1:          # already/next active -> adopt now
+            self.validators = dict(stakes)
+            self.finality = FinalityTracker(self.validators)
+
     def height(self): return self._meta("height", 0)
     def stored_root(self):
         r = self.db.execute("SELECT v FROM meta WHERE k='root'").fetchone()
@@ -113,6 +139,17 @@ class Node:
             self.db.commit()
         except Exception:
             self.db.rollback(); raise
+
+    def slash(self, validator: str, amount: int) -> int:
+        """Apply a deterministic, bounded equivocation slash (V-024); persists the state burn."""
+        burnt = self.state.slash(validator, amount)
+        root = self.state.root()                           # realize dirty nodes before draining
+        cur = self.db.cursor()
+        for k, v in self.state.drain_dirty().items():
+            cur.execute("INSERT INTO leaves(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+        cur.execute("INSERT INTO meta(k,v) VALUES('root',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (root,))
+        self.db.commit()
+        return burnt
 
     def record_final(self, height, root):
         self.db.execute("INSERT INTO meta(k,v) VALUES('final_h',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
