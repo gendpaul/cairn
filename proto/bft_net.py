@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio, json, os, time, hashlib
 from . import codec
 from .crypto_core import SuiteRegistry, address
-from .bft import Engine, Proposal, Vote, PROPOSE, PREVOTE, PRECOMMIT, COMMIT, NIL
+from .bft import Engine, Proposal, Vote, QC, PROPOSE, PREVOTE, PRECOMMIT, COMMIT, NIL
 from .consensus_min import Block, Tx, verify_tx
 from .node import Node
 from .p2p import tx_from_dict, tx_to_dict, block_to_dict, block_from_dict
@@ -59,6 +59,7 @@ class ConsensusValidator:
         self.guard = DoubleSignGuard(node.path + ".votes")
         self.running = True
         self.engine = None; self.blocks = {}            # block_id -> Block (candidates)
+        self.signed_pv = {}                              # (round, validator) -> signed prevote dict (QC evidence)
         self.finalized = {}                              # height -> (block_id, latency)
         self.slashable = []
         self.round_deadline = 0
@@ -87,6 +88,7 @@ class ConsensusValidator:
     def _start_height(self):
         h = self.node.height() + 1
         self.engine = Engine(self.me, h, self.stakes)
+        self.signed_pv = {}                              # QC evidence is per-height
         self.engine.start_round(0)
         self._t_round_start[h] = time.perf_counter()
         self.round_deadline = time.monotonic() + 2.0
@@ -106,8 +108,16 @@ class ConsensusValidator:
                 blk = self.blocks.get(m.block_hash)
                 if blk is not None:
                     self.stats["proposals"] += 1
-                    await self._bcast({"t": "prop", "r": m.round, "bid": m.block_hash,
-                                       "blk": block_to_dict(blk), "v": self.me})
+                    msg = {"t": "prop", "r": m.round, "bid": m.block_hash,
+                           "blk": block_to_dict(blk), "v": self.me, "vr": m.valid_round}
+                    if m.valid_round >= 0 and m.qc is not None:
+                        # attach the SIGNED prevotes backing the QC so receivers verify it (V-022)
+                        sigs = [self.signed_pv[(m.qc.round, v)] for v in m.qc.voters
+                                if (m.qc.round, v) in self.signed_pv]
+                        msg["qc"] = {"h": m.qc.height, "r": m.qc.round, "bh": m.qc.block_hash,
+                                     "vset": m.qc.vset, "voters": list(m.qc.voters)}
+                        msg["qc_sigs"] = sigs
+                    await self._bcast(msg)
             else:  # Vote
                 await self._emit_vote(m)
         self.engine.outbox.clear()
@@ -121,8 +131,11 @@ class ConsensusValidator:
         self.guard.record(self.engine.height, v.round, v.step, bh or "")
         sig = self._sign_vote(v.round, v.step, bh)
         self.stats["prevotes" if v.step == PREVOTE else "precommits"] += 1
-        await self._bcast({"t": "vote", "h": self.engine.height, "r": v.round, "s": v.step,
-                           "b": bh, "v": self.me, "pk": self.pk.hex(), "sig": sig.hex()})
+        vm = {"t": "vote", "h": self.engine.height, "r": v.round, "s": v.step,
+              "b": bh, "v": self.me, "pk": self.pk.hex(), "sig": sig.hex()}
+        if v.step == PREVOTE and bh:
+            self.signed_pv[(v.round, self.me)] = vm       # retain own signed prevote for QC evidence
+        await self._bcast(vm)
 
     async def _commit(self, bid):
         if self.node.height() + 1 != self.engine.height: return
@@ -171,7 +184,19 @@ class ConsensusValidator:
         if t == "prop":
             blk = block_from_dict(m["blk"]); self.blocks[m["bid"]] = blk
             if self.engine and blk.height == self.engine.height:
-                self.engine.on_proposal(Proposal(blk.height, m["r"], m["bid"], m["v"]))
+                vr = m.get("vr", -1); qc = None; sig_ok = None
+                if vr >= 0 and "qc" in m:
+                    q = m["qc"]
+                    qc = QC(q["h"], q["r"], q["bh"], q["vset"], tuple(q["voters"]))
+                    # independently verify the signed prevotes backing the QC (V-022)
+                    verified = set()
+                    for sv in m.get("qc_sigs", []):
+                        if (sv.get("v") in self.stakes and sv.get("s") == PREVOTE
+                                and sv.get("h") == qc.height and sv.get("r") == qc.round
+                                and sv.get("b") == qc.block_hash and self._verify_vote(sv)):
+                            verified.add(sv["v"])
+                    sig_ok = lambda v, _vs=verified: v in _vs
+                self.engine.on_proposal(Proposal(blk.height, m["r"], m["bid"], m["v"], vr, qc), sig_ok)
                 await self._pump_engine()
             await self._bcast(m); return
         if t == "vote":
@@ -179,6 +204,8 @@ class ConsensusValidator:
             if not self._verify_vote(m):
                 self.stats["bad_sig"] += 1; return         # authenticated votes only
             if self.engine and m["h"] == self.engine.height:
+                if m["s"] == PREVOTE and m["b"]:
+                    self.signed_pv[(m["r"], m["v"])] = m   # retain signed prevote for QC evidence
                 before = list(self.engine.equivocations)
                 self.engine.on_vote(Vote(m["h"], m["r"], m["s"], m["b"], m["v"]))
                 if len(self.engine.equivocations) > len(before):

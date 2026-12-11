@@ -15,14 +15,29 @@ stake is Byzantine. Liveness: commits proceed if > 2/3 stake is correct & commun
 """
 from __future__ import annotations
 from dataclasses import dataclass, field
+import hashlib
 
 PROPOSE, PREVOTE, PRECOMMIT, COMMIT = "propose", "prevote", "precommit", "commit"
 NIL = None
 
 
+def vset_id(stakes: dict) -> str:
+    """Validator-set context identifier: binds a QC to the exact set+stake it was formed under."""
+    s = ";".join(f"{v}={stakes[v]}" for v in sorted(stakes))
+    return hashlib.sha256(s.encode()).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class QC:
+    """Prevote quorum certificate: evidence that >2/3 stake prevoted `block_hash` at `round`.
+    Binds height, round, block id and validator-set context (V-022). `voters` is the set of
+    validators; at the network layer each carries a verified signature (see bft_net)."""
+    height: int; round: int; block_hash: str; vset: str; voters: tuple
+
 @dataclass(frozen=True)
 class Proposal:
     height: int; round: int; block_hash: str; proposer: str; valid_round: int = -1
+    qc: QC | None = None                     # REQUIRED evidence when valid_round >= 0 (V-022)
 
 @dataclass(frozen=True)
 class Vote:
@@ -33,7 +48,7 @@ class Engine:
     """One validator's consensus state machine for a single height."""
     def __init__(self, me: str, height: int, stakes: dict[str, int]):
         self.me = me; self.height = height; self.stakes = dict(stakes)
-        self.total = sum(stakes.values())
+        self.total = sum(stakes.values()); self.vset = vset_id(self.stakes)
         self.round = 0; self.step = PROPOSE
         self.locked_value = NIL; self.locked_round = -1
         self.valid_value = NIL; self.valid_round = -1
@@ -67,17 +82,46 @@ class Engine:
             # propose locked value if any, else a fresh block (hash provided by caller via propose())
             pass  # driver calls propose()
 
+    # ---- quorum certificates (V-022) ----
+    def build_qc(self, rnd: int, bh: str) -> QC | None:
+        """Assemble a prevote QC from recorded prevotes for `bh` at `rnd` (dedup by validator)."""
+        voters = tuple(sorted(v for v, h in self.prevotes.get(rnd, {}).items() if h == bh))
+        if not voters or not self._two_thirds(self._stake(voters)):
+            return None
+        return QC(self.height, rnd, bh, self.vset, voters)
+
+    def verify_qc(self, qc, expect_bh: str, expect_round: int,
+                  sig_ok=None) -> bool:
+        """Independently verify a prevote QC (V-022). `sig_ok(validator)` optionally checks that
+        this validator's signed prevote for (height, round, bh) was cryptographically valid
+        (supplied by the network layer). Returns True only if the QC genuinely justifies unlock."""
+        if qc is None: return False
+        if qc.height != self.height: return False          # cross-height certificate
+        if qc.round != expect_round: return False          # must match the claimed valid_round
+        if qc.block_hash != expect_bh: return False        # must certify the proposed block
+        if qc.vset != self.vset: return False              # correct validator-set context
+        voters = set(qc.voters)                            # dedup: duplicates can't inflate weight
+        if any(v not in self.stakes for v in voters): return False   # only real validators
+        if sig_ok is not None and not all(sig_ok(v) for v in voters): return False
+        return self._two_thirds(self._stake(voters))       # STRICTLY > 2/3
+
     def propose(self, block_hash: str):
         if self.proposer(self.round) != self.me or self.step != PROPOSE:
             return
-        vr = self.locked_round if self.locked_value is not NIL else -1
-        bh = self.locked_value if self.locked_value is not NIL else block_hash
-        p = Proposal(self.height, self.round, bh, self.me, vr)
+        # Tendermint: re-propose the valid_value (with its valid_round + QC evidence) if we have one.
+        if self.valid_value is not NIL and self.valid_round >= 0:
+            vr = self.valid_round; bh = self.valid_value
+            qc = self.build_qc(vr, bh)
+            if qc is None:                                 # cannot back the claim -> propose fresh
+                vr = -1; bh = block_hash
+        else:
+            vr = -1; bh = block_hash; qc = None
+        p = Proposal(self.height, self.round, bh, self.me, vr, qc)
         self.proposals[self.round] = p
         self.outbox.append(p)
         self._enter_prevote_on_proposal(p)
 
-    def on_proposal(self, p: Proposal):
+    def on_proposal(self, p: Proposal, sig_ok=None):
         if p.height != self.height: return
         if p.proposer != self.proposer(p.round): return          # wrong proposer -> ignore
         if p.round in self.proposals and self.proposals[p.round].block_hash != p.block_hash:
@@ -85,17 +129,21 @@ class Engine:
             return                                                # conflicting proposal -> ignore 2nd
         self.proposals[p.round] = p
         if self.round == p.round and self.step == PROPOSE:
-            self._enter_prevote_on_proposal(p)
+            self._enter_prevote_on_proposal(p, sig_ok)
 
-    def _enter_prevote_on_proposal(self, p: Proposal):
-        # Tendermint prevote rule: prevote proposal if not locked, or locked on same value,
-        # or valid_round >= locked_round justifies it; else prevote NIL.
+    def _enter_prevote_on_proposal(self, p: Proposal, sig_ok=None):
+        # Tendermint prevote rule (V-022-hardened): prevote the proposal iff
+        #   (a) we are not locked, or locked on the same value; OR
+        #   (b) the proposer claims valid_round vr >= our locked_round AND provides a VERIFIED
+        #       prevote QC proving >2/3 prevoted this block at round vr.
+        # An unsupported/forged/stale/cross-round valid_round claim does NOT unlock us.
         if self.locked_value is NIL or self.locked_value == p.block_hash:
             vote_val = p.block_hash
-        elif p.valid_round >= 0 and p.valid_round >= self.locked_round:
-            vote_val = p.block_hash
+        elif (p.valid_round >= 0 and p.valid_round >= self.locked_round
+              and self.verify_qc(p.qc, p.block_hash, p.valid_round, sig_ok)):
+            vote_val = p.block_hash                              # QC-justified unlock
         else:
-            vote_val = NIL
+            vote_val = NIL                                       # no valid evidence -> prevote NIL
         self.step = PREVOTE
         self._broadcast_vote(PREVOTE, vote_val)
         self._check_quorums()          # a validator whose own vote meets quorum must notice
