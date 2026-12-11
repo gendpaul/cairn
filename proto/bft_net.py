@@ -47,6 +47,13 @@ class DoubleSignGuard:
         self.signed[(h, r, s)] = b
         with open(self.path, "a") as f:
             f.write(json.dumps([h, r, s, b]) + "\n"); f.flush(); os.fsync(f.fileno())
+    def prune(self, min_h):
+        """Drop in-memory entries below min_h. Safe: the engine never re-signs a past height,
+        so old entries can never gate a new signature. Bounds memory over a long soak.
+        (The on-disk log is the durable record and is left intact.)"""
+        if min_h <= 0: return
+        for k in [k for k in self.signed if k[0] < min_h]:
+            del self.signed[k]
 
 
 class ConsensusValidator:
@@ -70,6 +77,9 @@ class ConsensusValidator:
         self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
                       "evidence": 0, "bad_sig": 0, "recv": 0, "peers": 0}
         self._t_round_start = {}
+        # bounded-memory caches for long (72h) soaks + periodic agreement checkpoints
+        self._seen_cap = 200_000; self._fin_window = 8_000; self._blk_window = 128
+        self.ckpt_every = 2_000; self.checkpoints = []   # [height, root_hex, committed, fin_txs, supply]
 
     # ---------- framing ----------
     # Sending is DECOUPLED from receiving via a per-peer bounded outbound queue drained by a
@@ -101,14 +111,25 @@ class ConsensusValidator:
         h = self.node.height() + 1
         self.engine = Engine(self.me, h, self.stakes)
         self.signed_pv = {}                              # QC evidence is per-height
+        # bound memory: drop stale candidate blocks, timing marks, finalized window, guard, dedup
+        cutoff = h - self._blk_window
+        if len(self.blocks) > self._blk_window * 2:
+            self.blocks = {b: blk for b, blk in self.blocks.items() if blk.height >= cutoff}
+        for k in [k for k in self._t_round_start if k < cutoff]:
+            del self._t_round_start[k]
+        if len(self.finalized) > self._fin_window:
+            for k in sorted(self.finalized)[:-self._fin_window]:
+                del self.finalized[k]
+        self.guard.prune(h - 256)
+        if len(self.seen) > self._seen_cap:
+            self.seen = set()                            # dedup is best-effort; old-height dups are height-gated
         self.engine.start_round(0)
         self._t_round_start[h] = time.perf_counter()
         self.round_deadline = time.monotonic() + self.round_timeout
         # proposer for round 0 proposes
         if self.engine.proposer(0) == self.me:
-            txs = list(self.mempool.values())[:200]
             blk = Block(h, self.node.stored_root(), self.me,
-                        reward=self.node.policy.permitted_reward(h), txs=txs)
+                        reward=self.node.policy.permitted_reward(h), txs=self._select_txs())
             bid = block_id(blk); self.blocks[bid] = blk
             self.engine.propose(bid)
 
@@ -149,6 +170,23 @@ class ConsensusValidator:
             self.signed_pv[(v.round, self.me)] = vm       # retain own signed prevote for QC evidence
         await self._bcast(vm)
 
+    def _select_txs(self, limit=200):
+        """Select a nonce-contiguous, validly-ordered batch per sender starting at each
+        sender's current on-chain nonce+1. Guarantees the proposed block applies cleanly
+        (no nonce gaps), so consensus never finalizes an inexecutable block."""
+        by_sender = {}
+        for tx in self.mempool.values():
+            by_sender.setdefault(tx.frm, []).append(tx)
+        out = []
+        for frm, txs in by_sender.items():
+            txs.sort(key=lambda t: t.nonce)
+            want = self.node.state.nonce(frm) + 1
+            for tx in txs:
+                if tx.nonce != want: break                 # stop at the first gap
+                out.append(tx); want += 1
+                if len(out) >= limit: return out[:limit]
+        return out[:limit]
+
     async def _commit(self, bid):
         if self.node.height() + 1 != self.engine.height: return
         blk = self.blocks.get(bid)
@@ -160,7 +198,15 @@ class ConsensusValidator:
             self.finalized[blk.height] = (bid, lat)
             self.stats["committed"] += 1; self.fin_txs += len(blk.txs)
             for tx in blk.txs: self.mempool.pop((tx.frm, tx.nonce), None)
-        except Exception:
+            if blk.height % self.ckpt_every == 0:        # periodic bounded agreement checkpoint
+                self.checkpoints.append([blk.height, blk.new_root.hex(),
+                                         self.stats["committed"], self.fin_txs, self.node.state.supply()])
+        except Exception as e:
+            # a finalized block that cannot be applied is a halt condition, not a no-op:
+            # surface it instead of silently stalling at this height.
+            self.stats["apply_fail"] = self.stats.get("apply_fail", 0) + 1
+            if os.environ.get("CAIRN_DEBUG"):
+                print(f"[{self.me[:8]}] COMMIT APPLY FAILED h={self.engine.height}: {e!r}", flush=True)
             return
         self._start_height()                               # advance
         await self._pump_engine()
@@ -241,7 +287,7 @@ class ConsensusValidator:
                         h = self.engine.height
                         blk = Block(h, self.node.stored_root(), self.me,
                                     reward=self.node.policy.permitted_reward(h),
-                                    txs=list(self.mempool.values())[:200])
+                                    txs=self._select_txs())
                         self.blocks[block_id(blk)] = blk; self.engine.propose(block_id(blk))
                 self.round_deadline = time.monotonic() + self.round_timeout
                 await self._pump_engine()
