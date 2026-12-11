@@ -1,0 +1,13 @@
+================================================================================================
+CAIRN M1b BENCHMARK — path-compressed authenticated state tree (JMT)
+SHA-384, depth 384; roots/proofs byte-identical to naive SMT (cross-validated)
+================================================================================================
+
+        N   build s   build/s    upd+root ms(med/p95)       nodes  py-mem MB   proof B(raw/nondef)
+    1,000      1.46       685        1.044/2.476           2,399        0.3       18,432/10     
+   10,000     14.04       712        1.064/2.077          20,399        3.1       18,432/15     
+  100,000    151.05       662        1.065/2.179         200,399       31.5       18,432/17     
+1,000,000   1617.06       618        1.064/2.057       2,000,399      314.7       18,432/21     
+
+notes: nodes ~2N (O(N) memory) vs naive ~370N; proof is 384 SHA-384 sibs
+(~18KB raw) but only ~log2(N) are non-default -> compresses to <1KB on the wire.

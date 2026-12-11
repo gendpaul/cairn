@@ -51,8 +51,11 @@ class DoubleSignGuard:
 
 class ConsensusValidator:
     def __init__(self, node: Node, me: str, pk: bytes, sk: bytes,
-                 stakes: dict[str, int], host: str, port: int, bootstrap, reg=None):
+                 stakes: dict[str, int], host: str, port: int, bootstrap, reg=None, tls=None):
         self.node = node; self.me = me; self.pk = pk; self.sk = sk
+        self.tls = tls                                   # optional authenticated TLS 1.3 transport
+        self.round_timeout = 4.0 if tls else 2.0         # TLS handshakes need more slack
+        self.warmup = 3.0 if tls else 1.2
         self.stakes = dict(stakes); self.reg = reg or SuiteRegistry()
         self.host = host; self.port = port; self.bootstrap = bootstrap
         self.peers = {}; self.seen = set(); self.mempool = {}
@@ -64,16 +67,24 @@ class ConsensusValidator:
         self.slashable = []
         self.round_deadline = 0
         self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
-                      "evidence": 0, "bad_sig": 0}
+                      "evidence": 0, "bad_sig": 0, "recv": 0, "peers": 0}
         self._t_round_start = {}
 
     # ---------- framing ----------
-    async def _send(self, w, obj):
+    # Sending is DECOUPLED from receiving via a per-peer bounded outbound queue drained by a
+    # dedicated writer task. The read loop never blocks on a peer's drain(), which previously
+    # deadlocked under TLS (small record buffers) when every node awaited drain while none read.
+    async def _writer(self, w, q):
         try:
-            d = json.dumps(obj).encode(); w.write(len(d).to_bytes(4, "big") + d); await w.drain()
-        except Exception: pass
+            while self.running:
+                obj = await q.get()
+                d = json.dumps(obj).encode(); w.write(len(d).to_bytes(4, "big") + d); await w.drain()
+        except Exception:
+            pass
     async def _bcast(self, obj):
-        for (r, w) in list(self.peers.values()): await self._send(w, obj)
+        for (w, q) in list(self.peers.values()):
+            try: q.put_nowait(obj)
+            except asyncio.QueueFull: pass            # bounded: drop under overload (backpressure)
 
     # ---------- signing ----------
     def _sign_vote(self, rnd, step, bh):
@@ -91,7 +102,7 @@ class ConsensusValidator:
         self.signed_pv = {}                              # QC evidence is per-height
         self.engine.start_round(0)
         self._t_round_start[h] = time.perf_counter()
-        self.round_deadline = time.monotonic() + 2.0
+        self.round_deadline = time.monotonic() + self.round_timeout
         # proposer for round 0 proposes
         if self.engine.proposer(0) == self.me:
             txs = list(self.mempool.values())[:200]
@@ -156,7 +167,9 @@ class ConsensusValidator:
     # ---------- message handling ----------
     async def _handle(self, reader, writer):
         addr = "%s:%d" % writer.get_extra_info("peername")[:2]
-        self.peers[addr] = (reader, writer)
+        q = asyncio.Queue(maxsize=2000)
+        self.peers[addr] = (writer, q); self.stats["peers"] = max(self.stats["peers"], len(self.peers))
+        wtask = asyncio.create_task(self._writer(writer, q))     # dedicated outbound writer
         try:
             while self.running:
                 hdr = await reader.readexactly(4); n = int.from_bytes(hdr, "big")
@@ -168,7 +181,7 @@ class ConsensusValidator:
         except Exception:
             pass
         finally:
-            self.peers.pop(addr, None)
+            self.peers.pop(addr, None); wtask.cancel()
             try: writer.close()
             except Exception: pass
 
@@ -176,6 +189,7 @@ class ConsensusValidator:
         mid = hashlib.sha256(raw).hexdigest()[:16]
         if mid in self.seen: return
         self.seen.add(mid)
+        self.stats["recv"] += 1
         t = m.get("t")
         if t == "tx":
             tx = tx_from_dict(m["d"])
@@ -228,7 +242,7 @@ class ConsensusValidator:
                                     reward=self.node.policy.permitted_reward(h),
                                     txs=list(self.mempool.values())[:200])
                         self.blocks[block_id(blk)] = blk; self.engine.propose(block_id(blk))
-                self.round_deadline = time.monotonic() + 2.0
+                self.round_deadline = time.monotonic() + self.round_timeout
                 await self._pump_engine()
 
     async def _reconnect(self):
@@ -237,20 +251,36 @@ class ConsensusValidator:
                 a = "%s:%d" % (h, p)
                 if a not in self.peers and (h, p) != (self.host, self.port):
                     try:
-                        r, w = await asyncio.open_connection(h, p)
+                        if self.tls:
+                            from . import transport as T
+                            peer_cert = self.tls["peer_certs"].get((h, p))
+                            if peer_cert is None: continue      # unknown peer -> do not connect
+                            cctx = T.client_context(self.tls["cert"], self.tls["key"], peer_cert, self.tls["network"])
+                            r, w = await asyncio.open_connection(h, p, ssl=cctx, server_hostname="cairn",
+                                                                 ssl_handshake_timeout=T.HANDSHAKE_TIMEOUT)
+                        else:
+                            r, w = await asyncio.open_connection(h, p)
                         asyncio.create_task(self._handle(r, w))
-                    except Exception: pass
+                    except Exception as e:
+                        if os.environ.get("CAIRN_DEBUG"): import sys; print(f"[conn-err {h}:{p}] {type(e).__name__}: {e}", file=sys.stderr)
             await asyncio.sleep(1.0)
 
     async def serve(self, duration):
-        server = await asyncio.start_server(self._handle, self.host, self.port)
-        await asyncio.sleep(1.2)                            # let peers connect
+        if self.tls:
+            from . import transport as T
+            sctx = T.server_context(self.tls["cert"], self.tls["key"],
+                                    self.tls["all_peer_certs"], self.tls["network"])
+            server = await asyncio.start_server(self._handle, self.host, self.port,
+                                                ssl=sctx, ssl_handshake_timeout=T.HANDSHAKE_TIMEOUT)
+        else:
+            server = await asyncio.start_server(self._handle, self.host, self.port)
+        await asyncio.sleep(self.warmup)                    # let peers connect (longer for TLS)
         self._start_height(); await self._pump_engine()
         tasks = [asyncio.create_task(self._reconnect()), asyncio.create_task(self._timeout_loop())]
         await asyncio.sleep(duration)
         self.running = False
         for t in tasks: t.cancel()
-        for (r, w) in list(self.peers.values()):
+        for (w, q) in list(self.peers.values()):
             try: w.close()
             except Exception: pass
         server.close()

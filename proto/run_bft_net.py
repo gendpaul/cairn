@@ -25,8 +25,14 @@ def _worker(cfg_path, idx, port, bootstrap_s, dur, out):
     nd = Node(os.path.join(d, f"v{port}.db"), stakes, reg, policy=policy)
     nd.genesis(cfg["genesis"])
     boot = [(h, int(p)) for h, p in (x.split(":") for x in bootstrap_s.split(",") if x)]
+    tls = None
+    if cfg.get("tls"):
+        certs = cfg["certs"]; ports = cfg["ports"]
+        tls = {"cert": certs[idx][0], "key": certs[idx][1], "network": cfg.get("net", "cairn-bft-devnet"),
+               "all_peer_certs": [c for c, _ in certs],
+               "peer_certs": {("127.0.0.1", ports[j]): certs[j][0] for j in range(len(certs))}}
     cv = ConsensusValidator(nd, me, bytes.fromhex(pk_hex), bytes.fromhex(sk_hex),
-                            stakes, "127.0.0.1", int(port), boot, reg)
+                            stakes, "127.0.0.1", int(port), boot, reg, tls=tls)
     asyncio.run(cv.serve(float(dur)))
     fin = {str(h): {"bid": b, "latency": lat} for h, (b, lat) in cv.finalized.items()}
     open(out, "w").write(json.dumps({
@@ -36,7 +42,7 @@ def _worker(cfg_path, idx, port, bootstrap_s, dur, out):
     nd.close(); os._exit(0)
 
 
-def run(N=4, duration=18.0):
+def run(N=4, duration=18.0, tls=False):
     reg = SuiteRegistry()
     def acct():
         pk, sk = reg.get(0x0001).keygen(); return address(0x0001, pk), pk.hex(), sk.hex()
@@ -45,9 +51,14 @@ def run(N=4, duration=18.0):
         a, pkh, skh = acct(); vals.append((a, pkh, skh, 100))
     genesis = [(v[0], 1_000_000 * PEB // N, v[3]) for v in vals]
     genesis_supply = sum(b + s for _, b, s in genesis)
-    d = tempfile.mkdtemp(); cfg = os.path.join(d, "cfg.pkl")
-    pickle.dump({"vals": vals, "genesis": genesis, "genesis_supply": genesis_supply}, open(cfg, "wb"))
     base = 7400; ports = [base + i for i in range(N)]
+    cfgd = {"vals": vals, "genesis": genesis, "genesis_supply": genesis_supply}
+    if tls:
+        from .transport import generate_self_signed
+        cfgd["tls"] = True; cfgd["ports"] = ports
+        cfgd["certs"] = [(lambda t: (t[0], t[1]))(generate_self_signed(v[0])) for v in vals]
+    d = tempfile.mkdtemp(); cfg = os.path.join(d, "cfg.pkl")
+    pickle.dump(cfgd, open(cfg, "wb"))
     bootstrap = ",".join(f"127.0.0.1:{p}" for p in ports)
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     procs, outs = [], []
@@ -68,7 +79,8 @@ def run(N=4, duration=18.0):
         print(f"  v{r['idx']}: height={r['height']} finalized={r['finalized_height']} "
               f"root={r['root'][:12]}… committed={r['stats']['committed']} "
               f"prevotes={r['stats']['prevotes']} precommits={r['stats']['precommits']} "
-              f"bad_sig={r['stats']['bad_sig']} slashable={r['slashable']}")
+              f"bad_sig={r['stats']['bad_sig']} slashable={r['slashable']} "
+              f"recv={r['stats'].get('recv','?')} peers={r['stats'].get('peers','?')}")
     # SAFETY: at every height finalized by >1 node, they must agree on the SAME block id.
     # (A node merely lagging a block behind is liveness, not a fork.)
     heights = [r["finalized_height"] for r in ok]
@@ -98,4 +110,5 @@ if __name__ == "__main__":
     else:
         N = int(sys.argv[2]) if len(sys.argv) > 2 else 4
         D = float(sys.argv[3]) if len(sys.argv) > 3 else 18.0
-        sys.exit(0 if run(N, D) else 1)
+        tls = len(sys.argv) > 4 and sys.argv[4].lower() in ("tls", "1", "true")
+        sys.exit(0 if run(N, D, tls) else 1)
