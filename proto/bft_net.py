@@ -64,6 +64,7 @@ class ConsensusValidator:
         self.engine = None; self.blocks = {}            # block_id -> Block (candidates)
         self.signed_pv = {}                              # (round, validator) -> signed prevote dict (QC evidence)
         self.finalized = {}                              # height -> (block_id, latency)
+        self.fin_txs = 0                                 # count of finalized transactions
         self.slashable = []
         self.round_deadline = 0
         self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
@@ -157,7 +158,7 @@ class ConsensusValidator:
             self.node.record_final(blk.height, blk.new_root)
             lat = time.perf_counter() - self._t_round_start.get(blk.height, time.perf_counter())
             self.finalized[blk.height] = (bid, lat)
-            self.stats["committed"] += 1
+            self.stats["committed"] += 1; self.fin_txs += len(blk.txs)
             for tx in blk.txs: self.mempool.pop((tx.frm, tx.nonce), None)
         except Exception:
             return

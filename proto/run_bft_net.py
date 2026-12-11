@@ -20,10 +20,12 @@ def _worker(cfg_path, idx, port, bootstrap_s, dur, out):
     idx = int(idx); vals = cfg["vals"]
     me, pk_hex, sk_hex, stake = vals[idx]
     stakes = {v[0]: v[3] for v in vals}
-    d = tempfile.mkdtemp()
+    # stable per-validator data dir (enables real restart/recovery); mktemp fallback for `run`
+    d = cfg.get("datadir") and os.path.join(cfg["datadir"], f"v{idx}") or tempfile.mkdtemp()
+    os.makedirs(d, exist_ok=True)
     policy = ScheduleGPolicy(cfg["genesis_supply"])
-    nd = Node(os.path.join(d, f"v{port}.db"), stakes, reg, policy=policy)
-    nd.genesis(cfg["genesis"])
+    nd = Node(os.path.join(d, f"v{idx}.db"), stakes, reg, policy=policy)
+    nd.genesis(cfg["genesis"])                        # no-op if DB already past genesis (restart)
     boot = [(h, int(p)) for h, p in (x.split(":") for x in bootstrap_s.split(",") if x)]
     tls = None
     if cfg.get("tls"):
@@ -35,10 +37,15 @@ def _worker(cfg_path, idx, port, bootstrap_s, dur, out):
                             stakes, "127.0.0.1", int(port), boot, reg, tls=tls)
     asyncio.run(cv.serve(float(dur)))
     fin = {str(h): {"bid": b, "latency": lat} for h, (b, lat) in cv.finalized.items()}
+    try:
+        import psutil; rss = psutil.Process().memory_info().rss
+    except Exception:
+        rss = 0
     open(out, "w").write(json.dumps({
         "idx": idx, "height": nd.height(), "finalized_height": nd.finalized_height(),
         "root": nd.stored_root().hex(), "supply": nd.state.supply(),
-        "finalized": fin, "stats": cv.stats, "slashable": len(cv.slashable)}))
+        "finalized": fin, "stats": cv.stats, "slashable": len(cv.slashable),
+        "fin_txs": getattr(cv, "fin_txs", 0), "rss": rss}))
     nd.close(); os._exit(0)
 
 
@@ -104,9 +111,103 @@ def run(N=4, duration=18.0, tls=False):
     return no_fork
 
 
+def _inject_txs(vals, ports, stop_after, rate=20):
+    """Synthetic-transaction injector: sign transfers from vals[0] and submit to a validator."""
+    import socket, time as _t
+    reg = SuiteRegistry()
+    frm, pk_hex, sk_hex, _ = vals[0]; to = vals[1][0]
+    sk = bytes.fromhex(sk_hex); pk = bytes.fromhex(pk_hex)
+    nonce = 0; sent = 0; t0 = _t.time()
+    while _t.time() - t0 < stop_after:
+        nonce += 1
+        tx = sign_tx(reg, Tx(frm, to, 1, nonce, 0, 0x0001, pk), sk)
+        payload = json.dumps({"t": "tx", "d": tx_to_dict(tx)}).encode()
+        try:
+            s = socket.create_connection(("127.0.0.1", ports[0]), timeout=2)
+            s.sendall(len(payload).to_bytes(4, "big") + payload); s.close(); sent += 1
+        except Exception:
+            pass
+        _t.sleep(1.0 / rate)
+    return sent
+
+
+def soak(N=4, duration=90.0, tls=False, restart=True):
+    """Short validation of the soak harness (NOT the 72h run): synthetic txs + one node restart.
+    Produces the metric schema the 72h soak requires. See NETWORK_SOAK_72H_PLAN.md."""
+    import threading
+    reg = SuiteRegistry()
+    def acct():
+        pk, sk = reg.get(0x0001).keygen(); return address(0x0001, pk), pk.hex(), sk.hex()
+    vals = [(*acct(), 100) for _ in range(N)]
+    genesis = [(v[0], 1_000_000 * PEB // N, v[3]) for v in vals]
+    gsupply = sum(b + s for _, b, s in genesis)
+    base = 7500; ports = [base + i for i in range(N)]
+    bootstrap = ",".join(f"127.0.0.1:{p}" for p in ports)
+    d = tempfile.mkdtemp()
+    cfgd = {"vals": vals, "genesis": genesis, "genesis_supply": gsupply, "datadir": d}
+    if tls:
+        from .transport import generate_self_signed
+        cfgd["tls"] = True; cfgd["ports"] = ports
+        cfgd["certs"] = [generate_self_signed(v[0])[:2] for v in vals]
+    cfg = os.path.join(d, "cfg.pkl"); pickle.dump(cfgd, open(cfg, "wb"))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    def launch(i):
+        o = os.path.join(d, f"v{i}.out")
+        return subprocess.Popen([sys.executable, "-m", "proto.run_bft_net", "node", cfg,
+                                 str(i), str(ports[i]), bootstrap, str(duration), o], cwd=root), o
+    procs = {}; outs = {}
+    for i in range(N):
+        p, o = launch(i); procs[i] = p; outs[i] = o
+    inj = threading.Thread(target=_inject_txs, args=(vals, ports, duration - 5), daemon=True); inj.start()
+    # fault injection: restart one validator at ~40% through the run (recovery test)
+    import time as _t
+    restarted = False
+    t0 = _t.time()
+    while _t.time() - t0 < duration + 20:
+        if restart and not restarted and _t.time() - t0 > duration * 0.4:
+            victim = N - 1; procs[victim].terminate()
+            try: procs[victim].wait(timeout=5)
+            except Exception: pass
+            print(f"  [fault] terminated validator v{victim} at {int(_t.time()-t0)}s; relaunching (recovery)")
+            # relaunch with the SAME stable data dir -> the validator recovers its persisted DB
+            remaining = duration - (_t.time() - t0)
+            o = os.path.join(d, f"v{victim}.out")
+            procs[victim] = subprocess.Popen(
+                [sys.executable, "-m", "proto.run_bft_net", "node", cfg, str(victim),
+                 str(ports[victim]), bootstrap, str(max(5.0, remaining)), o], cwd=root)
+            outs[victim] = o
+            restarted = True
+        if all(p.poll() is not None for p in procs.values()):
+            break
+        _t.sleep(1.0)
+    for p in procs.values():
+        try: p.wait(timeout=10)
+        except Exception: p.terminate()
+    results = []
+    for i in range(N):
+        try: results.append(json.load(open(outs[i])))
+        except Exception as e: print(f"  v{i}: NO OUTPUT ({e})")
+    print(f"\nSOAK VALIDATION RUN (short, NOT 72h): N={N} duration={duration}s tls={tls}")
+    by_height = {}
+    for r in results:
+        print(f"  v{r['idx']}: fin_h={r['finalized_height']} committed={r['stats']['committed']} "
+              f"fin_txs={r['fin_txs']} rss={r['rss']//1024//1024}MB supply={r['supply']}")
+        for h, info in r["finalized"].items(): by_height.setdefault(h, set()).add(info["bid"])
+    forks = {h for h, b in by_height.items() if len(b) > 1}
+    supplies = {r["supply"] for r in results if r["finalized_height"] >= 1}
+    print(f"  fork heights: {len(forks)} | distinct supplies among active nodes: {len(supplies)}")
+    print(f"  ACCEPTANCE (short run): no_forks={len(forks)==0}")
+    return len(forks) == 0
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "node":
         _worker(*sys.argv[2:8])
+    elif sys.argv[1] == "soak":
+        N = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+        D = float(sys.argv[3]) if len(sys.argv) > 3 else 90.0
+        tls = len(sys.argv) > 4 and sys.argv[4].lower() in ("tls", "1", "true")
+        sys.exit(0 if soak(N, D, tls) else 1)
     else:
         N = int(sys.argv[2]) if len(sys.argv) > 2 else 4
         D = float(sys.argv[3]) if len(sys.argv) > 3 else 18.0
