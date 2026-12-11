@@ -1,0 +1,76 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.5",
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "cairn-proto",
+      "version": "phase8-rc"
+    },
+    "tools": [
+      {
+        "name": "cairn-sbom-gen"
+      }
+    ],
+    "properties": [
+      {
+        "name": "python",
+        "value": "3.14.3"
+      },
+      {
+        "name": "platform",
+        "value": "Windows-11-10.0.26300-SP0"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "library",
+      "name": "pqcrypto",
+      "version": "1.0.0",
+      "license": "Apache-2.0"
+    },
+    {
+      "type": "library",
+      "name": "dilithium-py",
+      "version": "1.5.1",
+      "license": "MIT"
+    },
+    {
+      "type": "library",
+      "name": "cryptography",
+      "version": "51.0.1",
+      "license": "Apache-2.0 OR BSD-3-Clause"
+    },
+    {
+      "type": "library",
+      "name": "psutil",
+      "version": "7.2.2",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "type": "library",
+      "name": "cffi",
+      "version": "2.1.1",
+      "license": "MIT-0"
+    },
+    {
+      "type": "library",
+      "name": "pycparser",
+      "version": "3.12",
+      "license": "BSD-3-Clause"
+    },
+    {
+      "type": "library",
+      "name": "argon2-cffi",
+      "version": "25.1.0",
+      "license": "MIT"
+    },
+    {
+      "type": "library",
+      "name": "argon2-cffi-bindings",
+      "version": "26.2.0",
+      "license": "MIT"
+    }
+  ]
+}
