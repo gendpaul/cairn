@@ -73,12 +73,23 @@ def cmd_balance(ks, node_db):
     d = _load(ks); n = _open_state(node_db)
     try:
         bal = n.state.balance(d["address"]); nn = n.state.nonce(d["address"]); st = n.state.stake(d["address"])
+        h = n.height(); fh = n.finalized_height()
     finally:
         n.close()
+    # Finalized vs pending: the state tree reflects the chain TIP (height h). Balance is
+    # FINALIZED only up to finalized_height (fh). If fh == h the tip is finalized; if fh < h
+    # the most recent (h - fh) block(s) are still PENDING (reversible until finalized).
+    final = fh >= h
     print(BANNER)
-    print(f"address : {d['address']}")
-    print(f"balance : {bal:,} pebbles = {bal/1e8:.8f} CRN   [TESTNET — no value]")
-    print(f"nonce   : {nn}   stake: {st}")
+    print(f"address        : {d['address']}")
+    print(f"balance (tip)  : {bal:,} pebbles = {bal/1e8:.8f} CRN   [TESTNET — no value]")
+    print(f"nonce          : {nn}   stake: {st}")
+    print(f"chain height   : {h}   finalized height: {fh}")
+    if final:
+        print("status         : FINALIZED — tip balance is irreversible (fh == tip)")
+    else:
+        print(f"status         : PENDING — last {h - fh} block(s) not yet finalized; "
+              f"balance may change until finalized")
 
 def cmd_send(ks, node_db, to, amount, fee, host="127.0.0.1", port=7200):
     d = _load(ks); pw = _getpw()
