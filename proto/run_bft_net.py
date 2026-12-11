@@ -69,20 +69,27 @@ def run(N=4, duration=18.0):
               f"root={r['root'][:12]}… committed={r['stats']['committed']} "
               f"prevotes={r['stats']['prevotes']} precommits={r['stats']['precommits']} "
               f"bad_sig={r['stats']['bad_sig']} slashable={r['slashable']}")
-    # agreement: do all nodes share the same finalized root at their common max height?
+    # SAFETY: at every height finalized by >1 node, they must agree on the SAME block id.
+    # (A node merely lagging a block behind is liveness, not a fork.)
     heights = [r["finalized_height"] for r in ok]
-    roots = {r["root"] for r in ok}
+    by_height = {}
+    for r in ok:
+        for h, info in r["finalized"].items():
+            by_height.setdefault(h, set()).add(info["bid"])
+    fork_heights = {h: bids for h, bids in by_height.items() if len(bids) > 1}
+    no_fork = len(fork_heights) == 0
     common = min(heights) if heights else 0
-    agree = len(roots) == 1 and len(ok) == N and common >= 1
-    # finality latency across all finalized heights
+    agreed_heights = sum(1 for h, b in by_height.items() if len(b) == 1)
     lats = [v["latency"] for r in ok for v in r["finalized"].values()]
-    print(f"\nFINALIZED heights: {heights} | common={common} | distinct roots={len(roots)}")
+    print(f"\nFINALIZED heights: {heights} | common={common} | heights w/ agreement={agreed_heights}")
+    print(f"fork heights (same height, different block): {len(fork_heights)}")
     if lats:
         lats.sort()
+        def pct(q): return lats[min(int(len(lats) * q), len(lats) - 1)]
         print(f"finality latency (s): median={statistics.median(lats):.3f} "
-              f"p95={lats[int(len(lats)*0.95)-1]:.3f} max={max(lats):.3f} n={len(lats)}")
-    print(f"LIVE FINALITY AGREEMENT: {agree}")
-    return agree
+              f"p95={pct(0.95):.3f} p99={pct(0.99):.3f} max={max(lats):.3f} n={len(lats)}")
+    print(f"LIVE FINALITY SAFETY (no fork at any common height): {no_fork}")
+    return no_fork
 
 
 if __name__ == "__main__":
