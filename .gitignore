@@ -19,6 +19,7 @@ roadmap.html
 tokenomics.html
 # draft forum / announcement copy
 launch-posts.md
+launch-technical.md
 # the pseudonymous publishing checklist (founder-ops)
 PUBLISHING.md
 # the go-live runbooks (hold seed IPs / ops detail)
@@ -42,3 +43,9 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# internal audit reports — never publish
+audit/
+
+# PQ benchmark venv (local, do not track)
+.pqbench_venv/

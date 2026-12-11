@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cairn Dashboard</title>
+<style>
+  :root{
+    --bg:#0e1116; --panel:#161b22; --panel2:#1c232d; --line:#2a323d;
+    --ink:#e6edf3; --dim:#8b98a5; --accent:#6ea8fe; --good:#3fb950; --warn:#d29922; --bad:#f85149;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; --sans:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:14px;line-height:1.5}
+  header{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel)}
+  header h1{font-size:18px;margin:0;font-weight:600;letter-spacing:.3px}
+  header h1 .cairn{color:var(--accent)}
+  .grow{flex:1}
+  .status{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--dim)}
+  .dot{width:9px;height:9px;border-radius:50%;background:var(--dim)}
+  .dot.ok{background:var(--good);box-shadow:0 0 8px var(--good)} .dot.err{background:var(--bad)}
+  input{background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:6px;padding:6px 9px;font-family:var(--mono);font-size:12px}
+  input.node{width:360px}
+  button{background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:6px;padding:6px 11px;cursor:pointer;font-size:12px}
+  button:hover{border-color:var(--accent)}
+  .wrap{max-width:1200px;margin:0 auto;padding:20px}
+  .alert{border-radius:10px;padding:12px 16px;margin-bottom:16px;font-weight:550;display:flex;gap:10px;align-items:center}
+  .alert.bad{background:rgba(248,81,73,.12);border:1px solid var(--bad);color:#ffb4ae}
+  .alert.warn{background:rgba(210,153,34,.12);border:1px solid var(--warn);color:#f0c77e}
+  .alert.ok{background:rgba(63,185,80,.10);border:1px solid var(--good);color:#8fe3a0}
+  .seeds{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:16px}
+  .seed{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;position:relative}
+  .seed.down{border-color:var(--bad)}
+  .seed .nm{font-weight:600;display:flex;align-items:center;gap:8px}
+  .seed .u{font-family:var(--mono);font-size:10.5px;color:var(--dim);margin-top:2px;word-break:break-all}
+  .seed .row{display:flex;justify-content:space-between;margin-top:8px;font-size:12.5px}
+  .seed .row .k{color:var(--dim)} .seed .row .v{font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:20px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+  .card .label{font-size:11px;text-transform:uppercase;letter-spacing:.6px;color:var(--dim)}
+  .card .val{font-size:24px;font-weight:650;margin-top:4px;font-variant-numeric:tabular-nums}
+  .card .sub{font-size:11px;color:var(--dim);margin-top:2px}
+  .val.good{color:var(--good)} .val.warn{color:var(--warn)} .val.bad{color:var(--bad)}
+  .cols{display:grid;grid-template-columns:1.3fr 1fr;gap:20px}
+  @media(max-width:860px){.cols{grid-template-columns:1fr}}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin-bottom:20px}
+  .panel h2{margin:0;font-size:13px;font-weight:600;padding:12px 16px;border-bottom:1px solid var(--line);letter-spacing:.3px}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th,td{text-align:left;padding:8px 16px;border-bottom:1px solid var(--line)}
+  th{color:var(--dim);font-weight:500;font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+  tr:last-child td{border-bottom:none}
+  td.mono,.mono{font-family:var(--mono)} td.num{text-align:right;font-variant-numeric:tabular-nums;font-family:var(--mono)}
+  .bar{height:5px;background:var(--panel2);border-radius:3px;overflow:hidden;margin-top:6px}
+  .bar>i{display:block;height:100%;background:var(--accent)}
+  .wallet{padding:14px 16px;border-bottom:1px solid var(--line)} .wallet:last-child{border-bottom:none}
+  .wallet .addr{font-family:var(--mono);font-size:11.5px;color:var(--accent);word-break:break-all}
+  .wallet .grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 16px;margin-top:8px;font-size:12px}
+  .wallet .grid .k{color:var(--dim)} .wallet .grid .v{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums}
+  .wallet .rm{float:right;color:var(--dim);cursor:pointer;font-size:11px}
+  .addform{display:flex;gap:8px;padding:12px 16px} .addform input{flex:1}
+  .muted{color:var(--dim);padding:14px 16px;font-size:12px}
+  .pill{display:inline-block;padding:1px 7px;border-radius:20px;font-size:10.5px;border:1px solid var(--line);color:var(--dim)}
+  .pill.on{color:var(--good);border-color:var(--good)} .pill.down{color:var(--bad);border-color:var(--bad)}
+  .age{color:var(--dim)}
+</style>
+</head>
+<body>
+<header>
+  <h1><span class="cairn">▲ Cairn</span> Monitor</h1>
+  <span id="net" class="pill">testnet</span>
+  <div class="grow"></div>
+  <input id="nodeUrl" class="node" spellcheck="false" title="comma-separated seed URLs (first = primary)">
+  <button id="applyNode">Apply</button>
+  <div class="status"><span id="dot" class="dot"></span><span id="statusText">connecting…</span></div>
+</header>
+
+<div class="wrap">
+  <div id="alert"></div>
+  <div class="seeds" id="seeds"></div>
+  <div class="cards" id="cards"></div>
+  <div class="cols">
+    <div>
+      <div class="panel"><h2>Stewards</h2>
+        <table><thead><tr><th>Address</th><th class="num">Stake</th><th class="num">Blocks</th><th class="num">Weight</th></tr></thead>
+        <tbody id="stewards"><tr><td class="muted" colspan="4">loading…</td></tr></tbody></table></div>
+      <div class="panel"><h2>Recent blocks</h2>
+        <table><thead><tr><th class="num">#</th><th>Producer</th><th class="num">Txs</th><th class="num">Round</th><th class="num">Age</th></tr></thead>
+        <tbody id="blocks"><tr><td class="muted" colspan="5">loading…</td></tr></tbody></table></div>
+    </div>
+    <div>
+      <div class="panel"><h2>Your wallets</h2>
+        <div id="wallets"></div>
+        <div class="addform"><input id="addAddr" placeholder="crn1… address to watch" spellcheck="false"><button id="addBtn">Watch</button></div></div>
+      <div class="panel"><h2>Network</h2><div class="muted" id="netinfo">…</div></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const DEFAULT_NODES = "http://168.100.8.78:9000,http://66.179.30.135:9000";
+const GENESIS_URL = "https://raw.githubusercontent.com/gendpaul/cairn/main/launch/genesis.json";
+const FOUNDER = "crn1850e19292faad68cd66fbd6ce461d5b6e4ddef64";
+const EPOCH = 120;   // first finality checkpoint / finality cadence (matches genesis params)
+
+const $ = s => document.querySelector(s);
+const short = a => a ? a.slice(0,10)+"…"+a.slice(-4) : "—";
+const nfmt = (n,d=0) => (n==null?"—":Number(n).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d}));
+function load(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.parse(v);}catch(e){return d;}}
+function save(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}
+
+let nodes = load("cairn_nodes", DEFAULT_NODES).split(",").map(s=>s.trim().replace(/\/$/,"")).filter(Boolean);
+let watched = load("cairn_wallets", [FOUNDER]);
+let genesisAddrs = new Set();
+let scan = {height:0, addrs:new Set(), txs:0};   // incremental chain scan (don't refetch whole chain)
+let finTrack = {value:-1, since:0};              // finality-stall detection
+
+$("#nodeUrl").value = nodes.join(",");
+$("#applyNode").onclick = () => { nodes = $("#nodeUrl").value.split(",").map(s=>s.trim().replace(/\/$/,"")).filter(Boolean); save("cairn_nodes",nodes.join(",")); scan={height:0,addrs:new Set(),txs:0}; genesisAddrs=new Set(); tick(); };
+$("#addBtn").onclick = addWallet;
+$("#addAddr").addEventListener("keydown", e=>{ if(e.key==="Enter") addWallet(); });
+function addWallet(){const a=$("#addAddr").value.trim();if(a.startsWith("crn1")&&!watched.includes(a)){watched.push(a);save("cairn_wallets",watched);$("#addAddr").value="";renderWallets();}}
+function rmWallet(a){watched=watched.filter(x=>x!==a);save("cairn_wallets",watched);renderWallets();}
+window.rmWallet = rmWallet;
+
+async function jget(url,timeout=5000){
+  const c=new AbortController(); const t=setTimeout(()=>c.abort(),timeout);
+  try{ const r=await fetch(url,{cache:"no-store",signal:c.signal}); if(!r.ok) throw new Error(r.status); return await r.json(); }
+  finally{ clearTimeout(t); }
+}
+const primary = () => nodes[0];
+function setStatus(ok,msg){ $("#dot").className="dot "+(ok?"ok":"err"); $("#statusText").textContent=msg; }
+
+async function loadGenesis(){
+  if(genesisAddrs.size) return;
+  try{
+    const g=await jget(GENESIS_URL,8000);
+    (g.genesis?.allocations||[]).forEach(a=>a.address&&genesisAddrs.add(a.address));
+    Object.values(g.roles||{}).flat().forEach(a=>typeof a==="string"&&genesisAddrs.add(a));
+    if(g.network) $("#net").textContent=g.network;
+  }catch(e){}
+}
+
+async function scanTail(height){
+  // incremental: only fetch blocks beyond what we've already counted (never refetch the chain)
+  if(height < scan.height){ scan={height:0,addrs:new Set(genesisAddrs),txs:0}; } // node reset -> rescan
+  if(!scan.addrs.size) scan.addrs=new Set(genesisAddrs);
+  let from=scan.height+ (scan.height?1:0);
+  try{
+    while(from<=height){
+      const d=await jget(primary()+"/blocks?from="+from,6000);
+      const page=d.blocks||[]; if(!page.length) break;
+      for(const b of page){
+        if(b.producer) scan.addrs.add(b.producer);
+        for(const t of (b.transactions||[])){ scan.txs++; if(t.sender) scan.addrs.add(t.sender); if(t.to&&(""+t.to).startsWith("crn1")) scan.addrs.add(t.to); }
+        scan.height=Math.max(scan.height,b.height);
+      }
+      if(page.length<500) break; from=scan.height+1;
+    }
+  }catch(e){}
+}
+
+function card(label,val,cls,sub){return `<div class="card"><div class="label">${label}</div><div class="val ${cls||''}">${val}</div>${sub?`<div class="sub">${sub}</div>`:''}</div>`;}
+
+async function tick(){
+  await loadGenesis();
+  // poll every seed's health in parallel
+  const heads = await Promise.all(nodes.map(async (u,i)=>{
+    try{ return {u, name:i===0?"Seed A":"Seed "+String.fromCharCode(65+i), h:await jget(u+"/health",4500)}; }
+    catch(e){ return {u, name:i===0?"Seed A":"Seed "+String.fromCharCode(65+i), h:null}; }
+  }));
+  const up = heads.filter(x=>x.h);
+  setStatus(up.length>0, up.length? `${up.length}/${heads.length} seeds up · ${new Date().toLocaleTimeString()}` : "all seeds unreachable");
+
+  // ---- seed cards ----
+  $("#seeds").innerHTML = heads.map(x=>{
+    if(!x.h) return `<div class="seed down"><div class="nm">${x.name} <span class="pill down">DOWN</span></div><div class="u">${x.u}</div><div class="muted" style="padding:8px 0 0">not responding</div></div>`;
+    return `<div class="seed"><div class="nm">${x.name} <span class="pill on">up</span>${x.h.faucet?' <span class="pill on">faucet</span>':''}</div>
+      <div class="u">${x.u}</div>
+      <div class="row"><span class="k">height</span><span class="v">#${nfmt(x.h.height)}</span></div>
+      <div class="row"><span class="k">finalized</span><span class="v">${x.h.finalized_height>0?'#'+nfmt(x.h.finalized_height):'pending'}</span></div>
+      <div class="row"><span class="k">peers</span><span class="v">${x.h.peers}</span></div></div>`;
+  }).join("");
+
+  // ---- alerts (the monitoring we were missing) ----
+  const alerts=[];
+  heads.filter(x=>!x.h).forEach(x=>alerts.push(`<div class="alert bad">⛔ ${x.name} is DOWN (${x.u}) — finality needs &gt;2/3 of stewards online.</div>`));
+  if(up.length>=2){
+    const hashes=new Set(up.map(x=>x.h.hash));
+    if(hashes.size>1 && Math.max(...up.map(x=>x.h.height))-Math.min(...up.map(x=>x.h.height))>1)
+      alerts.push(`<div class="alert warn">⚠️ Seeds disagree on the chain (possible fork) — heights ${up.map(x=>x.h.height).join(" vs ")}.</div>`);
+  }
+  const p = up[0] && up[0].h;
+  if(p){
+    // Finality-stall detection by GAP, not a timer. With epoch=120, a checkpoint only
+    // FINALIZES every ~epoch blocks, so `finalized` legitimately holds steady for
+    // ~epoch × block-time (~10 min here). Healthy gap (height − finalized) is 1–2 epochs;
+    // only a much larger gap means finalization has actually stopped.
+    const gap = p.height - p.finalized_height;
+    if(gap > 3*EPOCH)
+      alerts.push(`<div class="alert bad">⛔ Finality STALLED — finalized #${p.finalized_height} is ${gap} blocks behind height #${p.height} (healthy ≤ ${2*EPOCH}). A steward set may be offline.</div>`);
+    else if(p.finalized_height===0 && p.height>Math.round(2.5*EPOCH))
+      alerts.push(`<div class="alert warn">⏳ No checkpoint finalized yet at height #${p.height} — worth a look.</div>`);
+  }
+  if(!alerts.length && up.length===heads.length) alerts.push(`<div class="alert ok">✓ All ${heads.length} seeds up and agreeing.</div>`);
+  $("#alert").innerHTML = alerts.join("");
+
+  if(!p){ return; }  // nothing more we can show without a live seed
+
+  // ---- summary cards ----
+  const [sup,stew,chain] = await Promise.all([
+    jget(primary()+"/api/supply",4500).catch(()=>({})),
+    jget(primary()+"/api/stewards",4500).catch(()=>[]),
+    jget(primary()+"/api/chain",4500).catch(()=>[]),
+  ]);
+  await scanTail(p.height);
+  const finCard = p.finalized_height>0
+    ? card("Finalized","#"+nfmt(p.finalized_height),"good","irreversible")
+    : card("Finalized","pending","warn",`first checkpoint at #${EPOCH}`);
+  $("#cards").innerHTML =
+    card("Height","#"+nfmt(p.height)) + finCard +
+    card("Supply issued", nfmt(sup.issued_crn)+" CRN","", nfmt(sup.circulating_crn)+" circulating") +
+    card("Active stewards", (stew.length||0)) +
+    card("Addresses seen", nfmt(scan.addrs.size)) +
+    card("Transactions", nfmt(scan.txs));
+
+  $("#stewards").innerHTML = (stew.length? stew.map(s=>`<tr>
+      <td class="mono" title="${s.address}">${short(s.address)}${s.address===FOUNDER?' <span class="pill on">you</span>':''}</td>
+      <td class="num">${nfmt(s.stake_crn)}</td><td class="num">${s.blocks}</td>
+      <td class="num">${s.weight_pct}%<div class="bar"><i style="width:${Math.min(100,s.weight_pct)}%"></i></div></td></tr>`).join("")
+    : `<tr><td class="muted" colspan="4">no active stewards</td></tr>`);
+
+  const now=Date.now()/1000;
+  $("#blocks").innerHTML = (chain||[]).map(b=>`<tr>
+      <td class="num">${b.height}</td>
+      <td class="mono" title="${b.producer}">${short(b.producer)}${b.producer===FOUNDER?' <span class="pill on">you</span>':''}</td>
+      <td class="num">${b.tx_count}</td><td class="num">${b.round_no}</td>
+      <td class="num age">${b.timestamp?Math.max(0,Math.round(now-b.timestamp))+'s':'—'}</td></tr>`).join("");
+
+  const blockTime = (chain&&chain.length>1&&chain[0].timestamp&&chain[1].timestamp)? (chain[0].timestamp-chain[1].timestamp).toFixed(1)+"s" : "~5s";
+  $("#netinfo").innerHTML = `network id <span class="mono" style="word-break:break-all">${p.chain_id}</span><br>`+
+    `block time ${blockTime} · epoch ${EPOCH} · max supply ${nfmt(sup.max_supply_crn)} CRN`;
+
+  renderWallets();
+}
+
+async function renderWallets(){
+  if(!watched.length){ $("#wallets").innerHTML='<div class="muted">No wallets watched. Add one below.</div>'; return; }
+  const rows=await Promise.all(watched.map(async a=>{
+    try{
+      const b=await jget(primary()+"/api/balance/"+a,4500);
+      return `<div class="wallet"><span class="rm" onclick="rmWallet('${a}')">remove</span>
+        <div class="addr">${a}${a===FOUNDER?' <span class="pill on">founder</span>':''}</div>
+        <div class="grid">
+          <span class="k">Balance</span><span class="v">${nfmt(b.balance_crn)} CRN</span>
+          <span class="k">Spendable</span><span class="v">${nfmt(b.spendable_crn)} CRN</span>
+          <span class="k">Locked (vesting)</span><span class="v">${nfmt(b.locked_crn)} CRN</span>
+          <span class="k">Staked</span><span class="v">${nfmt(b.stake_crn)} CRN</span>
+          <span class="k">Personhood</span><span class="v">${b.personhood}</span>
+          <span class="k">Nonce</span><span class="v">${b.nonce}</span>
+        </div></div>`;
+    }catch(e){ return `<div class="wallet"><span class="rm" onclick="rmWallet('${a}')">remove</span><div class="addr">${a}</div><div class="muted" style="padding:6px 0">unreachable</div></div>`; }
+  }));
+  $("#wallets").innerHTML = rows.join("");
+}
+
+tick();
+setInterval(tick, 5000);
+</script>
+</body>
+</html>
