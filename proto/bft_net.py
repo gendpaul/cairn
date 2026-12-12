@@ -361,7 +361,7 @@ class ConsensusValidator:
                 r0 = self.engine.round
                 self.engine.on_vote(Vote(m["h"], m["r"], m["s"], m["b"], m["v"]))
                 if self.engine.round != r0:
-                    # the engine round-skipped to re-synchronize with peers (V-035 fix):
+                    # the engine round-skipped (f+1 rule) to re-synchronize with peers:
                     # reset the local round deadline and propose if we are the new proposer.
                     self.stats["round_skips"] = self.stats.get("round_skips", 0) + 1
                     self.round_deadline = time.monotonic() + self.round_timeout
