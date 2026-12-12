@@ -207,6 +207,7 @@ def restart_catchup(N=7, duration=55.0, kill_at=12.0, down_for=18.0, base=7700):
         procs[i], outs[i] = launch(i, duration)
     victim = N - 1
     print(f"CATCHUP START: N={N} dur={duration}s; kill v{victim} at {kill_at}s, restart after {down_for}s")
+    print(f"  datadir={d}")
     _t.sleep(kill_at)
     procs[victim].terminate()
     try: procs[victim].wait(timeout=5)

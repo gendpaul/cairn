@@ -161,10 +161,34 @@ class Engine:
         store = self.prevotes if step == PREVOTE else self.precommits
         self._record(store, v); self.outbox.append(v)
 
+    def _round_voter_stake(self, rnd: int) -> int:
+        """Stake of DISTINCT validators that have cast any vote (prevote or precommit) at `rnd`."""
+        voters = set(self.prevotes.get(rnd, {})) | set(self.precommits.get(rnd, {}))
+        return self._stake(voters)
+
+    def _maybe_skip_round(self) -> bool:
+        """Tendermint round-skip (liveness under partial synchrony): if > 1/3 stake has voted in
+        some round r' > the current round, jump to the HIGHEST such r'. Without this, validators
+        whose rounds drift apart (after any failed round, e.g. an absent proposer) never re-align
+        and liveness is lost even with a correct > 2/3 majority (root cause of V-035). Jumping
+        forward is safety-preserving: it only abandons the current round (committing nothing) and
+        preserves locked_value/locked_round, so the locking rules still bind."""
+        cand = [r for r in (set(self.prevotes) | set(self.precommits))
+                if r > self.round and self._round_voter_stake(r) * 3 > self.total]
+        if not cand:
+            return False
+        target = max(cand)
+        if target > self.round:
+            self.start_round(target)          # round/step reset; locked_* preserved
+            return True
+        return False
+
     def on_vote(self, v: Vote):
         if v.height != self.height: return
         store = self.prevotes if v.step == PREVOTE else self.precommits
         if not self._record(store, v): return
+        if v.round > self.round:
+            self._maybe_skip_round()          # re-synchronize to the round peers have reached
         self._check_quorums()
 
     def _check_quorums(self):

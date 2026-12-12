@@ -99,7 +99,8 @@ class ConsensusValidator:
         self.round_deadline = 0
         self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
                       "evidence": 0, "bad_sig": 0, "recv": 0, "peers": 0,
-                      "synced_blocks": 0, "sync_reqs_served": 0, "sync_rejects": 0}
+                      "synced_blocks": 0, "sync_reqs_served": 0, "sync_rejects": 0,
+                      "bcast_drops": 0}
         self._t_round_start = {}
         # bounded-memory caches for long (72h) soaks + periodic agreement checkpoints
         self._seen_cap = 200_000; self._fin_window = 8_000; self._blk_window = 128
@@ -133,9 +134,10 @@ class ConsensusValidator:
         except Exception:
             pass
     async def _bcast(self, obj):
+        self.stats["bcasts"] = self.stats.get("bcasts", 0) + 1
         for (w, q) in list(self.peers.values()):
-            try: q.put_nowait(obj)
-            except asyncio.QueueFull: pass            # bounded: drop under overload (backpressure)
+            try: q.put_nowait(obj); self.stats["sent"] = self.stats.get("sent", 0) + 1
+            except asyncio.QueueFull: self.stats["bcast_drops"] += 1   # bounded: drop under backpressure
 
     # ---------- signing ----------
     def _sign_vote(self, rnd, step, bh):
@@ -167,12 +169,19 @@ class ConsensusValidator:
         self.engine.start_round(0)
         self._t_round_start[h] = time.perf_counter()
         self.round_deadline = time.monotonic() + self.round_timeout
-        # proposer for round 0 proposes
-        if self.engine.proposer(0) == self.me:
-            blk = Block(h, self.node.stored_root(), self.me,
-                        reward=self.node.policy.permitted_reward(h), txs=self._select_txs())
-            bid = block_id(blk); self.blocks[bid] = blk
-            self.engine.propose(bid)
+        self._propose_if_proposer()                      # proposer for round 0 proposes
+
+    def _propose_if_proposer(self):
+        """If we are the proposer for the engine's current round and awaiting a proposal, build a
+        valid (nonce-ordered) block and propose it. Shared by height start, round-change timeout,
+        and round-skip (V-035) so all three propose identically."""
+        e = self.engine
+        if e is None or e.step != PROPOSE or e.proposer(e.round) != self.me:
+            return
+        blk = Block(e.height, self.node.stored_root(), self.me,
+                    reward=self.node.policy.permitted_reward(e.height), txs=self._select_txs())
+        bid = block_id(blk); self.blocks[bid] = blk
+        e.propose(bid)
 
     async def _pump_engine(self):
         """Drain engine.outbox: sign + gossip proposals/votes; apply decision."""
@@ -328,7 +337,14 @@ class ConsensusValidator:
                 elif m["s"] == PRECOMMIT and m["b"]:
                     self.signed_pc[(m["r"], m["v"])] = m   # retain signed precommit for finality cert
                 before = list(self.engine.equivocations)
+                r0 = self.engine.round
                 self.engine.on_vote(Vote(m["h"], m["r"], m["s"], m["b"], m["v"]))
+                if self.engine.round != r0:
+                    # the engine round-skipped to re-synchronize with peers (V-035 fix):
+                    # reset the local round deadline and propose if we are the new proposer.
+                    self.stats["round_skips"] = self.stats.get("round_skips", 0) + 1
+                    self.round_deadline = time.monotonic() + self.round_timeout
+                    self._propose_if_proposer()
                 if len(self.engine.equivocations) > len(before):
                     self.slashable.append(self.engine.equivocations[-1]); self.stats["evidence"] += 1
                 await self._pump_engine()
@@ -397,14 +413,37 @@ class ConsensusValidator:
                 elif self.engine.step == PREVOTE: self.engine.on_timeout(PREVOTE)
                 else:
                     self.engine.on_timeout(PRECOMMIT)       # round change
-                    if self.engine.proposer(self.engine.round) == self.me and self.engine.step == PROPOSE:
-                        h = self.engine.height
-                        blk = Block(h, self.node.stored_root(), self.me,
-                                    reward=self.node.policy.permitted_reward(h),
-                                    txs=self._select_txs())
-                        self.blocks[block_id(blk)] = blk; self.engine.propose(block_id(blk))
+                    self._propose_if_proposer()
                 self.round_deadline = time.monotonic() + self.round_timeout
                 await self._pump_engine()
+
+    async def _diag_loop(self):
+        """Env-gated (CAIRN_DIAG) liveness tracer: append per-interval consensus state to
+        <datadir>.diag so a stall can be diagnosed post-hoc (height/round/step/locked/peers/recv).
+        No effect unless CAIRN_DIAG is set."""
+        path = self.node.path + ".diag"
+        last_recv = 0
+        while self.running:
+            await asyncio.sleep(0.5)
+            e = self.engine
+            rec = {"t": round(time.monotonic(), 2), "me": self.me[:8],
+                   "h": self.node.height(), "er": (e.round if e else -1),
+                   "estep": (e.step if e else "?"), "ehh": (e.height if e else -1),
+                   "locked_r": (e.locked_round if e else -1),
+                   "lockedval": (str(e.locked_value)[:8] if e and e.locked_value else None),
+                   "decided": bool(e.decision) if e else False,
+                   "peers": len(self.peers), "max_peer_h": self._max_peer_h,
+                   "qdepth": sum(q.qsize() for (_w, q) in self.peers.values()),
+                   "drops": self.stats["bcast_drops"],
+                   "bcasts": self.stats.get("bcasts", 0), "sent": self.stats.get("sent", 0),
+                   "paddrs": ",".join(sorted(a.split(":")[-1] for a in self.peers)),
+                   "recv": self.stats["recv"], "d_recv": self.stats["recv"] - last_recv,
+                   "prop": self.stats["proposals"], "pv": self.stats["prevotes"],
+                   "pc": self.stats["precommits"], "committed": self.stats["committed"]}
+            last_recv = self.stats["recv"]
+            try:
+                with open(path, "a") as f: f.write(json.dumps(rec) + "\n")
+            except Exception: pass
 
     async def _reconnect(self):
         while self.running:
@@ -439,6 +478,8 @@ class ConsensusValidator:
         self._start_height(); await self._pump_engine()
         tasks = [asyncio.create_task(self._reconnect()), asyncio.create_task(self._timeout_loop()),
                  asyncio.create_task(self._sync_loop())]
+        if os.environ.get("CAIRN_DIAG"):
+            tasks.append(asyncio.create_task(self._diag_loop()))
         await asyncio.sleep(duration)
         self.running = False
         for t in tasks: t.cancel()
