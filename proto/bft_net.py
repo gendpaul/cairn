@@ -170,6 +170,20 @@ class ConsensusValidator:
         self._t_round_start[h] = time.perf_counter()
         self.round_deadline = time.monotonic() + self.round_timeout
         self._propose_if_proposer()                      # proposer for round 0 proposes
+        self._last_round = (h, 0)
+
+    def _on_round_change(self):
+        """Central round-change handling. The engine can change round from several paths
+        (precommit timeout, f+1 round-skip, >2/3 NIL-precommit fast advance), each triggered by a
+        vote, a proposal or a timer. Whatever the cause: restart the round timer and propose if we
+        are the new round's proposer. Called before draining the outbox."""
+        e = self.engine
+        key = (e.height, e.round)
+        if key != getattr(self, "_last_round", None):
+            self._last_round = key
+            self.stats["round_changes"] = self.stats.get("round_changes", 0) + 1
+            self.round_deadline = time.monotonic() + self.round_timeout
+            self._propose_if_proposer()
 
     def _propose_if_proposer(self):
         """If we are the proposer for the engine's current round and awaiting a proposal, build a
@@ -186,6 +200,7 @@ class ConsensusValidator:
     async def _pump_engine(self):
         """Drain engine.outbox: sign + gossip proposals/votes; apply decision."""
         if not self.engine: return
+        self._on_round_change()
         for m in self.engine.outbox:
             if isinstance(m, Proposal):
                 blk = self.blocks.get(m.block_hash)
@@ -311,6 +326,9 @@ class ConsensusValidator:
             await self._bcast(m); return
         if t == "prop":
             blk = block_from_dict(m["blk"]); self.blocks[m["bid"]] = blk
+            if self.engine and blk.height != self.engine.height:
+                k = "drop_prop_future" if blk.height > self.engine.height else "drop_prop_past"
+                self.stats[k] = self.stats.get(k, 0) + 1          # V-035 instrumentation
             if self.engine and blk.height == self.engine.height:
                 vr = m.get("vr", -1); qc = None; sig_ok = None
                 if vr >= 0 and "qc" in m:
@@ -331,6 +349,9 @@ class ConsensusValidator:
             if m["v"] not in self.stakes: return
             if not self._verify_vote(m):
                 self.stats["bad_sig"] += 1; return         # authenticated votes only
+            if self.engine and m["h"] != self.engine.height:
+                k = "drop_vote_future" if m["h"] > self.engine.height else "drop_vote_past"
+                self.stats[k] = self.stats.get(k, 0) + 1          # V-035 instrumentation
             if self.engine and m["h"] == self.engine.height:
                 if m["s"] == PREVOTE and m["b"]:
                     self.signed_pv[(m["r"], m["v"])] = m   # retain signed prevote for QC evidence
@@ -439,7 +460,23 @@ class ConsensusValidator:
                    "paddrs": ",".join(sorted(a.split(":")[-1] for a in self.peers)),
                    "recv": self.stats["recv"], "d_recv": self.stats["recv"] - last_recv,
                    "prop": self.stats["proposals"], "pv": self.stats["prevotes"],
-                   "pc": self.stats["precommits"], "committed": self.stats["committed"]}
+                   "pc": self.stats["precommits"], "committed": self.stats["committed"],
+                   "dvf": self.stats.get("drop_vote_future", 0),
+                   "dvp": self.stats.get("drop_vote_past", 0),
+                   "dpf": self.stats.get("drop_prop_future", 0),
+                   "rskip": self.stats.get("round_skips", 0)}
+            if e:
+                # per-round tallies at the current height: r -> "pv:<n>[<k> distinct vals] pc:<n>"
+                tal = {}
+                for r in sorted(set(e.prevotes) | set(e.precommits)):
+                    pv = e.prevotes.get(r, {}); pc = e.precommits.get(r, {})
+                    pvv = {}; pcv = {}
+                    for _v, val in pv.items(): pvv[str(val)[:6]] = pvv.get(str(val)[:6], 0) + 1
+                    for _v, val in pc.items(): pcv[str(val)[:6]] = pcv.get(str(val)[:6], 0) + 1
+                    tal[r] = {"pv": pvv, "pc": pcv}
+                rec["tally"] = tal
+                rec["props"] = sorted(e.proposals)
+                rec["has_blk"] = sum(1 for b in self.blocks.values() if b.height == e.height)
             last_recv = self.stats["recv"]
             try:
                 with open(path, "a") as f: f.write(json.dumps(rec) + "\n")

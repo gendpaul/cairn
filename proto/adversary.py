@@ -55,6 +55,14 @@ class AdversaryValidator(ConsensusValidator):
             return
         return await super()._emit_vote(v)
 
+    def _propose_if_proposer(self):
+        # HARNESS FIX (found during the V-035 root-cause investigation): "silent" previously only
+        # withheld VOTES and still PROPOSED, so no adversarial run ever modelled an absent
+        # proposer -- which is exactly the condition that triggers V-035. Withhold proposals too.
+        if self.mode == "silent":
+            return
+        return super()._propose_if_proposer()
+
     def _select_txs(self, limit=200):
         return super()._select_txs(limit)
 
