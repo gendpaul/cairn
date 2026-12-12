@@ -13,7 +13,7 @@ NOT by itself exercise the live asyncio wire transport under faults — that is 
 catch-up smoke in TestNetworkedCatchUp and the fault-injection suite (test_faultnet). Keeping the
 two levels distinct is deliberate (item 5).
 """
-import asyncio, os, tempfile, unittest
+import asyncio, json, os, tempfile, unittest
 from .crypto_core import SuiteRegistry, address
 from .consensus_min import Block, proposer_for, execute_block
 from .monetary import ScheduleGPolicy, PEB
@@ -237,14 +237,18 @@ class TestSyncWireHandlers(unittest.TestCase):
                                      "127.0.0.1", 0, [], reg, serve_sync=False)
             srv.certstore = cs                       # serve from the built store
 
-            # status handler records the best peer height
-            await srv._on_sync({"t": "status", "h": 60}, None)
-            self.assertEqual(srv._max_peer_h, 60)
+            # status handler records the peer's height PER CONNECTION (V-039) ...
+            qp = asyncio.Queue(); srv.peers["peer"] = (None, qp)
+            await srv._on_sync({"t": "status", "h": 60}, qp)
+            self.assertEqual(srv._best_peer_h(), 60)
+            # ... and forgets it when that connection goes away
+            del srv.peers["peer"]
+            self.assertEqual(srv._best_peer_h(), 0)
 
             # get_blocks is served into a fake queue
             q = asyncio.Queue()
             await srv._on_sync({"t": "get_blocks", "frm": 1, "to": 50}, q)
-            reply = q.get_nowait()
+            reply = q.get_nowait(); q.sync_inflight = 0     # (the writer task does this on delivery)
             self.assertEqual(reply["t"], "blocks")
             self.assertEqual(len(reply["items"]), 50)
             self.assertEqual(srv.stats["sync_reqs_served"], 1)
@@ -264,6 +268,107 @@ class TestSyncWireHandlers(unittest.TestCase):
             self.assertEqual(beh_nd.stored_root(), src_root)
             srv_nd.close(); beh_nd.close(); cs.close()
         asyncio.run(run())
+
+    def test_sync_reply_bounds_and_throttle(self):
+        """V-039: one outstanding reply per connection, and replies capped in bytes."""
+        async def run():
+            d = tempfile.mkdtemp(); vals = _mk_vals(4)
+            policy = ScheduleGPolicy(sum(1_000_000 * PEB // 4 + 100 for _ in range(4)))
+            cs_path, _, genesis, gs, _, _ = _build_chain(d, vals, 60, policy)
+            nd, stakes = self._cv(d, "s.db", vals, policy); nd.genesis(genesis)
+            cs = CertStore(cs_path); finality.sync_from_dicts(nd, cs.get_range(1, 60), reg)
+            srv = ConsensusValidator(nd, vals[0][0], vals[0][1], vals[0][2], stakes,
+                                     "127.0.0.1", 0, [], reg, serve_sync=False)
+            srv.certstore = cs
+            q = asyncio.Queue()
+            for _ in range(50):                          # attacker: many requests, never reads
+                await srv._on_sync({"t": "get_blocks", "frm": 1, "to": 200}, q)
+            self.assertEqual(q.qsize(), 1, "at most one outstanding sync reply per connection")
+            self.assertEqual(srv.stats["sync_throttled"], 49)
+            # byte cap: a small cap still yields a contiguous, non-empty prefix
+            srv.MAX_SYNC_BYTES = 3 * len(json.dumps(cs.get_range(1, 1)[0]))
+            q2 = asyncio.Queue()
+            await srv._on_sync({"t": "get_blocks", "frm": 1, "to": 60}, q2)
+            items = q2.get_nowait()["items"]
+            self.assertTrue(1 <= len(items) <= 3)
+            self.assertEqual([it["height"] for it in items], list(range(1, len(items) + 1)))
+            nd.close(); cs.close()
+        asyncio.run(run())
+
+    def test_lagging_peer_served_and_synced_blocks_persisted(self):
+        """V-038: a peer still voting at a height we committed gets that commit; V-040: the blocks it
+        applies are written to ITS certstore, so it can serve them onward."""
+        async def run():
+            d = tempfile.mkdtemp(); vals = _mk_vals(4)
+            policy = ScheduleGPolicy(sum(1_000_000 * PEB // 4 + 100 for _ in range(4)))
+            cs_path, src_root, genesis, gs, _, _ = _build_chain(d, vals, 5, policy)
+            nd, stakes = self._cv(d, "a.db", vals, policy); nd.genesis(genesis)
+            cs = CertStore(cs_path); finality.sync_from_dicts(nd, cs.get_range(1, 5), reg)
+            ahead = ConsensusValidator(nd, vals[0][0], vals[0][1], vals[0][2], stakes,
+                                       "127.0.0.1", 0, [], reg, serve_sync=False)
+            ahead.certstore = cs
+            q = asyncio.Queue()
+            ahead._serve_lagging(q, 5)                   # peer voting at h=5; we committed 5
+            ahead._serve_lagging(q, 5)                   # rate-limited duplicate
+            self.assertEqual(q.qsize(), 1)
+            reply = q.get_nowait()
+            self.assertEqual([it["height"] for it in reply["items"]], [5])
+            # the lagging peer (at height 4) applies it and persists it
+            bnd, _ = self._cv(d, "b.db", vals, policy); bnd.genesis(genesis)
+            finality.sync_from_dicts(bnd, cs.get_range(1, 4), reg)
+            beh = ConsensusValidator(bnd, vals[1][0], vals[1][1], vals[1][2], stakes,
+                                     "127.0.0.1", 0, [], reg, serve_sync=False)
+            beh.certstore = CertStore(os.path.join(d, "b.certs"))
+            await beh._on_sync(reply, None)
+            self.assertEqual(bnd.height(), 5)
+            self.assertEqual(bnd.stored_root(), src_root)
+            self.assertIsNotNone(beh.certstore.get(5), "synced block must be persisted (V-040)")
+            nd.close(); bnd.close(); cs.close(); beh.certstore.close()
+        asyncio.run(run())
+
+    def test_equivocator_vote_not_lost_from_certificate(self):
+        """V-042: an equivocator's conflicting precommit must not overwrite the one that counted
+        toward the quorum, and the cert must come from the round that reached > 2/3."""
+        d = tempfile.mkdtemp(); vals = _mk_vals(4)
+        policy = ScheduleGPolicy(sum(1_000_000 * PEB // 4 + 100 for _ in range(4)))
+        nd, stakes = self._cv(d, "e.db", vals, policy)
+        cv = ConsensusValidator(nd, vals[0][0], vals[0][1], vals[0][2], stakes,
+                                "127.0.0.1", 0, [], reg, serve_sync=False)
+        A, B = "aa" * 12, "bb" * 12
+        mk = lambda r, v, b: {"t": "vote", "h": 1, "r": r, "s": PRECOMMIT, "b": b, "v": v}
+        names = [v[0] for v in vals]
+        # quorum for A in round 0 = v0, v1, v2(equivocator); then v2 also precommits B in round 0
+        for v in names[:3]: cv.signed_pc[(0, v, A)] = mk(0, v, A)
+        cv.signed_pc[(0, names[2], B)] = mk(0, names[2], B)
+        cert = cv._finality_cert(A)
+        self.assertEqual(sorted(m["v"] for m in cert), sorted(names[:3]), "equivocator's A-vote retained")
+        # a round that did NOT reach quorum is skipped in favour of one that did
+        cv.signed_pc.clear()
+        cv.signed_pc[(0, names[0], A)] = mk(0, names[0], A)            # round 0: 1/4
+        for v in names[:3]: cv.signed_pc[(2, v, A)] = mk(2, v, A)      # round 2: 3/4
+        self.assertEqual({m["r"] for m in cv._finality_cert(A)}, {2})
+        self.assertEqual(cv._finality_cert(B), [])
+        nd.close()
+
+    def test_oversized_certificate_bounded(self):
+        """V-041: a certificate repeating one forged vote costs at most one signature check, and
+        an oversized certificate is rejected outright."""
+        d = tempfile.mkdtemp(); vals = _mk_vals(4)
+        policy = ScheduleGPolicy(sum(1_000_000 * PEB // 4 + 100 for _ in range(4)))
+        cs_path, _, genesis, gs, _, _ = _build_chain(d, vals, 1, policy)
+        cs = CertStore(cs_path); row = cs.get(1)
+        stakes = {v[0]: 100 for v in vals}
+        forged = dict(row["cert"][0]); forged["sig"] = "00" * 2420
+        calls = {"n": 0}
+        class CountingReg:
+            def verify(self, *a):
+                calls["n"] += 1; return reg.verify(*a)
+        self.assertFalse(finality.verify_finality_cert(1, row["bid"], [forged] * 8, stakes, CountingReg()))
+        self.assertEqual(calls["n"], 1)
+        self.assertFalse(finality.verify_finality_cert(1, row["bid"], [forged] * 9, stakes, CountingReg()))
+        self.assertEqual(calls["n"], 1, "oversized certificate rejected before any verification")
+        self.assertTrue(finality.verify_finality_cert(1, row["bid"], row["cert"], stakes, reg))
+        cs.close()
 
     def test_blocks_handler_rejects_unverifiable(self):
         async def run():

@@ -42,15 +42,20 @@ class CertStore:
             return None
         return {"bid": r[0], "blk": json.loads(r[1]), "cert": json.loads(r[2])}
 
-    def get_range(self, a: int, b: int) -> list:
+    def get_range(self, a: int, b: int, max_bytes: int | None = None) -> list:
         """Return [{height,bid,blk,cert}, ...] for heights a..b inclusive, ascending & contiguous.
-        Stops at the first missing height so a caller never receives a gap."""
-        out = []
+        Stops at the first missing height so a caller never receives a gap. With max_bytes, stops
+        before the encoded rows would exceed that size (always returns at least one row)."""
+        out = []; size = 0
         h = int(a)
         while h <= int(b):
             r = self.db.execute("SELECT bid, blk, cert FROM certs WHERE height=?", (h,)).fetchone()
             if r is None:
                 break
+            row_bytes = len(r[1]) + len(r[2]) + len(r[0]) + 48
+            if max_bytes is not None and out and size + row_bytes > max_bytes:
+                break
+            size += row_bytes
             out.append({"height": h, "bid": r[0], "blk": json.loads(r[1]), "cert": json.loads(r[2])})
             h += 1
         return out

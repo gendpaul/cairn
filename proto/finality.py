@@ -20,11 +20,14 @@ def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: d
     total = sum(vset_stakes.values())
     if total <= 0:
         return False
-    seen = {}
+    if not isinstance(cert_votes, list) or len(cert_votes) > 2 * len(vset_stakes):
+        return False                                     # V-041: bound work on oversized certificates
+    seen = {}; tried = set()
     for m in cert_votes:
         v = m.get("v")
-        if v not in vset_stakes or v in seen:
-            continue                                     # unknown validator or duplicate (no inflation)
+        if v not in vset_stakes or v in seen or v in tried:
+            continue                                     # unknown, duplicate, or already-failed validator
+        tried.add(v)                                     # (at most ONE signature check per validator)
         if m.get("s") != PRECOMMIT or m.get("h") != height or m.get("b") != bid:
             continue                                     # wrong step/height/block
         try:
