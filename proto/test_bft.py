@@ -167,6 +167,96 @@ Sok = {"a": 34, "b": 33, "c": 33}   # 0 byzantine, 3-of-3
 E = mk(Sok); bus = Bus(E); drive(E, bus)
 check("safety holds with 0 Byzantine (3 validators, one block)", len(decisions(E, bus)) == 1)
 
+# 12. round-skip re-synchronization: >1/3 stake voting in a higher round pulls a lagging
+#     validator forward (standard Tendermint f+1 rule; complementary to the V-035 fix in 14).
+S4 = {"a": 25, "b": 25, "c": 25, "d": 25}       # total 100; >1/3 == >33.3 -> two validators (50)
+e = Engine("a", 0, S4); e.start_round(0)
+e.on_vote(Vote(0, 5, PREVOTE, "Z", "b"))        # one peer at round 5 (25) -> not enough
+check("round-skip: a single higher-round vote does NOT jump (needs >1/3)", e.round == 0)
+e.on_vote(Vote(0, 5, PREVOTE, "Z", "c"))        # second peer at round 5 (50 > 1/3) -> jump
+check("round-skip: >1/3 votes at a higher round re-synchronize the validator", e.round == 5)
+
+# 13. round-skip is SAFETY-preserving: jumping rounds must NOT clear a lock
+e = Engine("a", 0, S4); e.start_round(0)
+e.propose("X")                                   # 'a' is round-0 proposer; prevotes X, step->PREVOTE
+e.on_vote(Vote(0, 0, PREVOTE, "X", "b"))
+e.on_vote(Vote(0, 0, PREVOTE, "X", "c"))         # 3/4 prevote X -> 'a' locks X at round 0
+lv, lr = e.locked_value, e.locked_round
+e.on_vote(Vote(0, 4, PREVOTE, "Y", "b"))
+e.on_vote(Vote(0, 4, PREVOTE, "Y", "c"))         # >1/3 at round 4 -> skip to round 4
+check("round-skip preserves the lock (safety): locked value/round survive the jump",
+      e.round == 4 and e.locked_value == lv == "X" and e.locked_round == lr == 0)
+
+# 14. V-035 ROOT CAUSE: a proposal for round r that arrives while a validator is still in round
+#     r-1 (round changes fire on unsynchronized local timers) must be acted on when the validator
+#     enters round r. Previously it was stored but ignored -> NIL prevote after the propose
+#     timeout -> every round >= 1 failed -> liveness collapsed whenever a proposer was absent.
+e = Engine("c", 0, S4); e.start_round(0)
+p1 = e.proposer(1)
+assert p1 != "c", "test setup: 'c' must not be the round-1 proposer"
+e.on_proposal(Proposal(0, 1, "BLK1", p1, -1))   # arrives EARLY (e is still in round 0)
+check("early proposal is stored but not acted on while still in the earlier round",
+      e.round == 0 and e.step == PROPOSE and not e.prevotes.get(1))
+e.on_timeout(PROPOSE); e.on_timeout(PREVOTE); e.on_timeout(PRECOMMIT)   # round 0 fails -> round 1
+check("V-035: entering round r prevotes the proposal already received for r (no NIL, no wait)",
+      e.round == 1 and e.step == PREVOTE and e.prevotes.get(1, {}).get("c") == "BLK1")
+
+# 15. the deferred prevote still obeys the LOCK (safety): locked on X, a stored round-1 proposal
+#     for a different value with no QC must get a NIL prevote, not a vote for the new value.
+e = Engine("a", 0, S4); e.start_round(0)
+e.propose("X")
+e.on_vote(Vote(0, 0, PREVOTE, "X", "b")); e.on_vote(Vote(0, 0, PREVOTE, "X", "c"))   # lock X
+e.on_proposal(Proposal(0, 1, "Y", e.proposer(1), -1))                               # early, unjustified
+e.on_timeout(PRECOMMIT)                                                              # -> round 1
+check("deferred prevote respects the lock: locked on X, unjustified Y gets NIL",
+      e.round == 1 and e.locked_value == "X" and e.prevotes.get(1, {}).get("a") is NIL)
+
+# 16. commit on a >2/3 precommit quorum from ANY round (Tendermint decision rule): a validator
+#     that timed into round 1 just as the others committed in round 0 must still decide.
+e = Engine("d", 0, S4); e.start_round(0)
+e.on_timeout(PROPOSE); e.on_timeout(PREVOTE); e.on_timeout(PRECOMMIT)   # d moves on to round 1
+for v in ("a", "b", "c"):
+    e.on_vote(Vote(0, 0, PRECOMMIT, "BLK0", v))                          # late round-0 quorum
+check("any-round commit: >2/3 round-0 precommits decide even after moving to round 1",
+      e.round == 1 and e.decision == "BLK0")
+
+# 17. end-to-end (message bus): the absent-proposer scenario with STAGGERED round timers.
+#     4 equal validators, the round-0 proposer is offline; the round-1 proposer reaches round 1
+#     first and proposes while the other two are still in round 0. They must still commit.
+#     Round-0 NIL votes are DELAYED (never delivered here), so each validator reaches round 1 on
+#     its own precommit timer rather than all together via the NIL fast-advance.
+E = mk(S4)
+for x in E.values(): x.start_round(0)
+dead = E["a"].proposer(0); bus = Bus(E, drop_from={dead})
+live = [n for n in E if n != dead]
+r1p = E[live[0]].proposer(1)
+for n in live:
+    E[n].on_timeout(PROPOSE); E[n].on_timeout(PREVOTE); E[n].outbox.clear()   # round-0 NILs delayed
+E[r1p].on_timeout(PRECOMMIT); E[r1p].propose("BLK-r1"); bus.pump()   # early proposer + proposal
+check("V-035 setup: the other validators are still in round 0 when the round-1 proposal lands",
+      all(E[n].round == 0 for n in live if n != r1p))
+for n in live:
+    if n != r1p: E[n].on_timeout(PRECOMMIT)      # the others enter round 1 LATER
+bus.pump()
+check("V-035 end-to-end: dead round-0 proposer + staggered timers -> live validators commit in round 1",
+      len(decisions(E, bus)) == 1 and all(E[n].decision == "BLK-r1" for n in live))
+
+# 18. >2/3 NIL precommits in the current round advance immediately (no idle precommit timeout).
+e = Engine("b", 0, S4); e.start_round(0)
+e.on_timeout(PROPOSE); e.on_timeout(PREVOTE)    # b: NIL prevote, NIL precommit
+e.on_vote(Vote(0, 0, PRECOMMIT, None, "c"))
+check("NIL fast-advance: 2/4 NIL precommits (not >2/3) do NOT advance", e.round == 0)
+e.on_vote(Vote(0, 0, PRECOMMIT, None, "d"))
+check("NIL fast-advance: 3/4 NIL precommits (>2/3) advance to the next round at once",
+      e.round == 1 and e.decision is None)
+
+# 19. a STALE precommit timeout must not skip a round (engine already advanced past it).
+e = Engine("b", 0, S4); e.start_round(0)
+e.on_timeout(PROPOSE); e.on_timeout(PREVOTE)
+for v in ("c", "d"): e.on_vote(Vote(0, 0, PRECOMMIT, None, v))   # fast-advance -> round 1
+e.on_timeout(PRECOMMIT)                                           # stale timer from round 0 fires
+check("stale precommit timeout does not skip a round", e.round == 1 and e.step == PROPOSE)
+
 print("="*50)
 print(f"RESULT: {len(PASS)} passed, {len(FAIL)} failed")
 if FAIL: print("FAILURES:", FAIL)

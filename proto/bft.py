@@ -56,6 +56,7 @@ class Engine:
         self.prevotes: dict[int, dict[str, str | None]] = {}      # round -> {validator: hash|NIL}
         self.precommits: dict[int, dict[str, str | None]] = {}
         self.proposals: dict[int, Proposal] = {}
+        self._prop_sigok: dict = {}                                # round -> sig_ok for that proposal
         self.equivocations: list = []
         self.outbox: list = []                                     # messages to broadcast
 
@@ -80,7 +81,18 @@ class Engine:
         self.round = rnd; self.step = PROPOSE
         if self.proposer(rnd) == self.me:
             # propose locked value if any, else a fresh block (hash provided by caller via propose())
-            pass  # driver calls propose()
+            return  # driver calls propose()
+        # V-035 ROOT CAUSE FIX. Tendermint's upon-rules are evaluated over ALL messages received,
+        # not only at the instant a message arrives. Round changes fire on each node's own timer,
+        # so the round-r proposer (which proposes the moment it enters r) routinely reaches peers
+        # still in round r-1. Those peers stored the proposal but, on entering r, ignored it,
+        # waited out the propose timeout and prevoted NIL -> every round >= 1 failed. With one
+        # proposer dead, each of its heights needs round >= 1, so liveness collapsed.
+        p = self.proposals.get(rnd)
+        if p is not None:
+            self._enter_prevote_on_proposal(p, self._prop_sigok.get(rnd))
+        else:
+            self._check_quorums()      # votes already received for this round may now apply
 
     # ---- quorum certificates (V-022) ----
     def build_qc(self, rnd: int, bh: str) -> QC | None:
@@ -128,6 +140,7 @@ class Engine:
             self.equivocations.append(("proposer", p.proposer, p.round, self.proposals[p.round].block_hash, p.block_hash))
             return                                                # conflicting proposal -> ignore 2nd
         self.proposals[p.round] = p
+        self._prop_sigok[p.round] = sig_ok   # keep QC-verification context for a deferred prevote
         if self.round == p.round and self.step == PROPOSE:
             self._enter_prevote_on_proposal(p, sig_ok)
 
@@ -153,18 +166,44 @@ class Engine:
             self.step = PREVOTE; self._broadcast_vote(PREVOTE, NIL); self._check_quorums()   # no proposal -> prevote NIL
         elif step == PREVOTE and self.step == PREVOTE:
             self.step = PRECOMMIT; self._broadcast_vote(PRECOMMIT, NIL); self._check_quorums()
-        elif step == PRECOMMIT:
-            self.start_round(self.round + 1)                            # round change
+        elif step == PRECOMMIT and self.step == PRECOMMIT:
+            # round change. Guarded like the other steps: a STALE precommit timeout (the engine
+            # already left this round via round-skip / NIL fast-advance) must not skip a round.
+            self.start_round(self.round + 1)
 
     def _broadcast_vote(self, step, val):
         v = Vote(self.height, self.round, step, val, self.me)
         store = self.prevotes if step == PREVOTE else self.precommits
         self._record(store, v); self.outbox.append(v)
 
+    def _round_voter_stake(self, rnd: int) -> int:
+        """Stake of DISTINCT validators that have cast any vote (prevote or precommit) at `rnd`."""
+        voters = set(self.prevotes.get(rnd, {})) | set(self.precommits.get(rnd, {}))
+        return self._stake(voters)
+
+    def _maybe_skip_round(self) -> bool:
+        """Tendermint round-skip (liveness under partial synchrony): if > 1/3 stake has voted in
+        some round r' > the current round, jump to the HIGHEST such r'. Without this, validators
+        whose rounds drift apart (after any failed round, e.g. an absent proposer) never re-align
+        and liveness is lost even with a correct > 2/3 majority (root cause of V-035). Jumping
+        forward is safety-preserving: it only abandons the current round (committing nothing) and
+        preserves locked_value/locked_round, so the locking rules still bind."""
+        cand = [r for r in (set(self.prevotes) | set(self.precommits))
+                if r > self.round and self._round_voter_stake(r) * 3 > self.total]
+        if not cand:
+            return False
+        target = max(cand)
+        if target > self.round:
+            self.start_round(target)          # round/step reset; locked_* preserved
+            return True
+        return False
+
     def on_vote(self, v: Vote):
         if v.height != self.height: return
         store = self.prevotes if v.step == PREVOTE else self.precommits
         if not self._record(store, v): return
+        if v.round > self.round:
+            self._maybe_skip_round()          # re-synchronize to the round peers have reached
         self._check_quorums()
 
     def _check_quorums(self):
@@ -181,11 +220,24 @@ class Engine:
         nil_voters = [v for v, h in pv.items() if h is NIL]
         if self._two_thirds(self._stake(nil_voters)) and self.step == PREVOTE:
             self.step = PRECOMMIT; self._broadcast_vote(PRECOMMIT, NIL)
-        # 2/3 precommits for a value -> COMMIT (decision)
-        pc = self.precommits.get(self.round, {})
-        for val, voters in self._group(pc).items():
-            if val is not NIL and self._two_thirds(self._stake(voters)):
-                self.decision = val; self.step = COMMIT
+        # >2/3 precommits for a value in ANY round -> COMMIT (decision). Tendermint's decision rule
+        # is not restricted to the current round: a node that timed into round r+1 just as the
+        # others committed in round r must still decide. Safe: a >2/3 precommit quorum for v at
+        # any round is exactly a decision under the locking rules.
+        if self.decision is None:
+            for rnd in sorted(self.precommits):
+                for val, voters in self._group(self.precommits[rnd]).items():
+                    if val is not NIL and self._two_thirds(self._stake(voters)):
+                        self.decision = val; self.step = COMMIT
+                        return
+        # >2/3 precommits for NIL in the CURRENT round -> advance to the next round immediately
+        # instead of idling until the precommit timeout. Safe: with >2/3 of stake precommitted NIL,
+        # the remaining <1/3 cannot form a >2/3 precommit quorum for any value in this round, so
+        # nothing can be decided here. Halves the cost of an absent proposer (V-035 benchmarks).
+        if self.decision is None and self.step == PRECOMMIT:
+            pc_nil = [v for v, h in self.precommits.get(self.round, {}).items() if h is NIL]
+            if self._two_thirds(self._stake(pc_nil)):
+                self.start_round(self.round + 1)
 
     @staticmethod
     def _group(votes: dict):

@@ -75,7 +75,7 @@ class ConsensusValidator:
         self.slashable = []
         self.round_deadline = 0
         self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
-                      "evidence": 0, "bad_sig": 0, "recv": 0, "peers": 0}
+                      "evidence": 0, "bad_sig": 0, "recv": 0, "peers": 0, "round_skips": 0}
         self._t_round_start = {}
         # bounded-memory caches for long (72h) soaks + periodic agreement checkpoints
         self._seen_cap = 200_000; self._fin_window = 8_000; self._blk_window = 128
@@ -126,16 +126,38 @@ class ConsensusValidator:
         self.engine.start_round(0)
         self._t_round_start[h] = time.perf_counter()
         self.round_deadline = time.monotonic() + self.round_timeout
-        # proposer for round 0 proposes
-        if self.engine.proposer(0) == self.me:
-            blk = Block(h, self.node.stored_root(), self.me,
-                        reward=self.node.policy.permitted_reward(h), txs=self._select_txs())
-            bid = block_id(blk); self.blocks[bid] = blk
-            self.engine.propose(bid)
+        self._propose_if_proposer()                      # proposer for round 0 proposes
+        self._last_round = (h, 0)
+
+    def _on_round_change(self):
+        """Central round-change handling (V-035). The engine can change round from several paths
+        (precommit timeout, f+1 round-skip, >2/3 NIL-precommit fast advance), each triggered by a
+        vote, a proposal or a timer. Whatever the cause: restart the round timer and propose if we
+        are the new round's proposer. Called before draining the outbox."""
+        e = self.engine
+        key = (e.height, e.round)
+        if key != getattr(self, "_last_round", None):
+            self._last_round = key
+            self.stats["round_changes"] = self.stats.get("round_changes", 0) + 1
+            self.round_deadline = time.monotonic() + self.round_timeout
+            self._propose_if_proposer()
+
+    def _propose_if_proposer(self):
+        """If we are the proposer for the engine's current round and awaiting a proposal, build a
+        valid (nonce-ordered) block and propose it. Shared by height start, round change (any
+        cause) and round-skip, so every path proposes identically."""
+        e = self.engine
+        if e is None or e.step != PROPOSE or e.proposer(e.round) != self.me:
+            return
+        blk = Block(e.height, self.node.stored_root(), self.me,
+                    reward=self.node.policy.permitted_reward(e.height), txs=self._select_txs())
+        bid = block_id(blk); self.blocks[bid] = blk
+        e.propose(bid)
 
     async def _pump_engine(self):
         """Drain engine.outbox: sign + gossip proposals/votes; apply decision."""
         if not self.engine: return
+        self._on_round_change()
         for m in self.engine.outbox:
             if isinstance(m, Proposal):
                 blk = self.blocks.get(m.block_hash)
@@ -268,7 +290,14 @@ class ConsensusValidator:
                 if m["s"] == PREVOTE and m["b"]:
                     self.signed_pv[(m["r"], m["v"])] = m   # retain signed prevote for QC evidence
                 before = list(self.engine.equivocations)
+                r0 = self.engine.round
                 self.engine.on_vote(Vote(m["h"], m["r"], m["s"], m["b"], m["v"]))
+                if self.engine.round != r0:
+                    # the engine round-skipped (f+1 rule) to re-synchronize with peers:
+                    # reset the local round deadline and propose if we are the new proposer.
+                    self.stats["round_skips"] += 1
+                    self.round_deadline = time.monotonic() + self.round_timeout
+                    self._propose_if_proposer()
                 if len(self.engine.equivocations) > len(before):
                     self.slashable.append(self.engine.equivocations[-1]); self.stats["evidence"] += 1
                 await self._pump_engine()
@@ -283,12 +312,7 @@ class ConsensusValidator:
                 elif self.engine.step == PREVOTE: self.engine.on_timeout(PREVOTE)
                 else:
                     self.engine.on_timeout(PRECOMMIT)       # round change
-                    if self.engine.proposer(self.engine.round) == self.me and self.engine.step == PROPOSE:
-                        h = self.engine.height
-                        blk = Block(h, self.node.stored_root(), self.me,
-                                    reward=self.node.policy.permitted_reward(h),
-                                    txs=self._select_txs())
-                        self.blocks[block_id(blk)] = blk; self.engine.propose(block_id(blk))
+                    self._propose_if_proposer()
                 self.round_deadline = time.monotonic() + self.round_timeout
                 await self._pump_engine()
 
