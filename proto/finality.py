@@ -10,6 +10,7 @@ from __future__ import annotations
 from .crypto_core import address
 from .bft import PRECOMMIT
 from .bft_net import vote_bytes, SUITE, block_id
+from .p2p import block_from_dict
 
 
 def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, reg) -> bool:
@@ -52,7 +53,23 @@ def incremental_sync(node, items, vset_by_height, reg) -> int:
         vset = vset_by_height(blk.height)
         if not verify_finality_cert(blk.height, block_id(blk), cert, vset, reg):
             break                                        # unverified certificate -> refuse
+        if hasattr(node, "adopt_set_for"):
+            node.adopt_set_for(blk.height)               # V-031: historical set for proposer check
         node.apply_block(blk)                            # V-010 monetary enforcement runs here
         node.record_final(blk.height, blk.new_root)
         applied += 1
     return applied
+
+
+def sync_from_dicts(node, dict_items, reg) -> int:
+    """Live-sync entry point: `dict_items` is an iterable of {"blk": <block dict>, "cert": [votes]}
+    as produced by certstore / the `get_blocks` wire reply. Reconstructs each Block and applies it
+    via QC-verified `incremental_sync`, checking every certificate against the validator set active
+    AT THAT HEIGHT (node.validator_set_at — historical verification, V-031). A serving peer is NEVER
+    trusted for block contents: an unverifiable certificate halts the sync at that height.
+
+    Returns the number of blocks applied (0 if the first item is non-contiguous or unverifiable)."""
+    def items():
+        for it in dict_items:
+            yield block_from_dict(it["blk"]), it["cert"]
+    return incremental_sync(node, items(), node.validator_set_at, reg)

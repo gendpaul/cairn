@@ -68,6 +68,33 @@ class FixedPolicy(Policy):
     def describe(self) -> str: return f"FixedPolicy({self.r}) [TEST-ONLY]"
 
 
+# ---- experimental/stress vs production issuance classification (Phase IX §6, V-010) ----
+# Mainnet economics are NOT finalized (standing directive: "Do not finalize mainnet economics").
+# Until a production genesis allocation + schedule are ratified, NO run may be classified as
+# production issuance. This makes the stress-vs-production distinction MACHINE-CHECKABLE: numbers
+# observed during accelerated stress testing can never be mistaken for the intended production
+# schedule, because no production schedule is defined to be mistaken for.
+PRODUCTION_GENESIS_PEB = None          # unset => mainnet economics unfinalized
+
+
+def is_production_genesis(genesis_supply_peb: int) -> bool:
+    """True only if mainnet economics are finalized AND this genesis equals the ratified one.
+    Always False while PRODUCTION_GENESIS_PEB is None."""
+    return PRODUCTION_GENESIS_PEB is not None and genesis_supply_peb == PRODUCTION_GENESIS_PEB
+
+
+def run_class(genesis_supply_peb: int, policy: "Policy") -> str:
+    """Classify a run's monetary regime: 'test-only' (FixedPolicy), 'production' (ratified
+    genesis + schedule — currently unreachable), or 'experimental-stress' (everything else,
+    including the 72h soak). Reports/tools tag supply figures with this so they are never read
+    as production issuance."""
+    if isinstance(policy, FixedPolicy):
+        return "test-only"
+    if is_production_genesis(genesis_supply_peb):
+        return "production"
+    return "experimental-stress"
+
+
 def validate_genesis_supply(total_peb: int) -> None:
     """Genesis supply must be a non-negative integer not exceeding the cap."""
     if not isinstance(total_peb, int) or total_peb < 0:

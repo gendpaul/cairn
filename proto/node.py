@@ -64,6 +64,16 @@ class Node:
             else: break
         return active
 
+    def adopt_set_for(self, height: int):
+        """Adopt the validator set active AT `height` as the node's live set (V-031). Used during
+        catch-up so execute_block's proposer-membership check uses the historically-correct set as
+        sync crosses a transition. Does not affect the state root (the set lives in meta, not the
+        trie), so this is safe to call before applying each synced block."""
+        active = self.validator_set_at(height)
+        if active != self.validators:
+            self.validators = dict(active)
+            self.finality = FinalityTracker(self.validators)
+
     def set_validator_set(self, effective_height: int, stakes: dict):
         """Schedule a validator-set transition effective from `effective_height` (deterministic)."""
         trans = [t for t in (self._meta("vset_transitions", []) or []) if t[0] != effective_height]

@@ -32,24 +32,45 @@ def block_id(blk: Block) -> str:
 
 class DoubleSignGuard:
     """Persist every signed (height,round,step)->block_hash; refuse to sign a conflicting one
-    even after a crash/restart (prevents a restarted validator from equivocating)."""
+    even after a crash/restart (prevents a restarted validator from equivocating).
+
+    Two watermarks bound signing safety independently of the (possibly pruned) per-vote map:
+      * high_water — the max height ever signed; the engine resumes above it, so any attempt to
+        sign STRICTLY BELOW it is stale/replayed and is refused.
+      * floor — a RESTORE watermark (default 0). After a snapshot/DB restore that did NOT carry
+        this on-disk vote log, the operator calls set_floor(H) with the highest height the
+        validator identity could possibly have signed. The guard then refuses to sign any height
+        <= H for which it holds no explicit record, converting a silent equivocation risk into a
+        safe liveness stall until the node has synced above H (V-030 / Phase IX §3)."""
     def __init__(self, path):
-        self.path = path; self.signed = {}
+        self.path = path; self.signed = {}; self.high_water = 0; self.floor = 0
         if os.path.exists(path):
             for line in open(path):
                 try:
                     h, r, s, b = json.loads(line); self.signed[(h, r, s)] = b
+                    if h > self.high_water: self.high_water = h
                 except Exception: pass
+    def set_floor(self, h):
+        """Re-establish anti-equivocation protection after a restore that dropped the vote log."""
+        if h > self.floor: self.floor = h
     def can_sign(self, h, r, s, b) -> bool:
         prev = self.signed.get((h, r, s))
-        return prev is None or prev == b
+        if prev is not None:
+            return prev == b                       # identical re-sign ok; conflicting refused
+        if h < self.high_water:
+            return False                           # stale: already signed strictly higher
+        if h <= self.floor:
+            return False                           # restore watermark: unknown past height -> refuse
+        return True
     def record(self, h, r, s, b):
         self.signed[(h, r, s)] = b
+        if h > self.high_water: self.high_water = h
         with open(self.path, "a") as f:
             f.write(json.dumps([h, r, s, b]) + "\n"); f.flush(); os.fsync(f.fileno())
     def prune(self, min_h):
-        """Drop in-memory entries below min_h. Safe: the engine never re-signs a past height,
-        so old entries can never gate a new signature. Bounds memory over a long soak.
+        """Drop in-memory entries below min_h. Safe: high_water/floor are NEVER lowered, so a
+        pruned past height can still never be re-signed with a conflicting value (can_sign refuses
+        any h < high_water lacking a record). Bounds memory over a long soak.
         (The on-disk log is the durable record and is left intact.)"""
         if min_h <= 0: return
         for k in [k for k in self.signed if k[0] < min_h]:
@@ -58,7 +79,8 @@ class DoubleSignGuard:
 
 class ConsensusValidator:
     def __init__(self, node: Node, me: str, pk: bytes, sk: bytes,
-                 stakes: dict[str, int], host: str, port: int, bootstrap, reg=None, tls=None):
+                 stakes: dict[str, int], host: str, port: int, bootstrap, reg=None, tls=None,
+                 serve_sync: bool = True):
         self.node = node; self.me = me; self.pk = pk; self.sk = sk
         self.tls = tls                                   # optional authenticated TLS 1.3 transport
         self.round_timeout = 4.0 if tls else 2.0         # TLS handshakes need more slack
@@ -70,16 +92,34 @@ class ConsensusValidator:
         self.running = True
         self.engine = None; self.blocks = {}            # block_id -> Block (candidates)
         self.signed_pv = {}                              # (round, validator) -> signed prevote dict (QC evidence)
+        self.signed_pc = {}                              # (round, validator) -> signed precommit dict (finality cert)
         self.finalized = {}                              # height -> (block_id, latency)
         self.fin_txs = 0                                 # count of finalized transactions
         self.slashable = []
         self.round_deadline = 0
         self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
-                      "evidence": 0, "bad_sig": 0, "recv": 0, "peers": 0}
+                      "evidence": 0, "bad_sig": 0, "recv": 0, "peers": 0,
+                      "synced_blocks": 0, "sync_reqs_served": 0, "sync_rejects": 0}
         self._t_round_start = {}
         # bounded-memory caches for long (72h) soaks + periodic agreement checkpoints
         self._seen_cap = 200_000; self._fin_window = 8_000; self._blk_window = 128
         self.ckpt_every = 2_000; self.checkpoints = []   # [height, root_hex, committed, fin_txs, supply]
+        # ---- live QC-verified incremental sync + catch-up (Phase IX §1, V-015/V-031) ----
+        self.serve_sync = serve_sync
+        self.certstore = None
+        if serve_sync:
+            try:
+                from .certstore import CertStore
+                self.certstore = CertStore(node.path + ".certs")
+            except Exception:
+                self.certstore = None                    # sync-serving degrades gracefully
+        self.peer_status = {}                            # addr -> last reported height
+        self._max_peer_h = 0                             # best height announced by any peer
+        self.syncing = False                             # catch-up in progress (pauses proposing)
+        self._last_sync_req = 0.0
+        self.SYNC_LAG = 3                                # request catch-up when >= this far behind
+        self.SYNC_BATCH = 200                            # max blocks per get_blocks request
+        self.SYNC_MIN_INTERVAL = 0.5                     # throttle repeated requests (s)
 
     # ---------- framing ----------
     # Sending is DECOUPLED from receiving via a per-peer bounded outbound queue drained by a
@@ -111,6 +151,7 @@ class ConsensusValidator:
         h = self.node.height() + 1
         self.engine = Engine(self.me, h, self.stakes)
         self.signed_pv = {}                              # QC evidence is per-height
+        self.signed_pc = {}                              # finality-cert evidence is per-height
         # bound memory: drop stale candidate blocks, timing marks, finalized window, guard, dedup
         cutoff = h - self._blk_window
         if len(self.blocks) > self._blk_window * 2:
@@ -168,6 +209,8 @@ class ConsensusValidator:
               "b": bh, "v": self.me, "pk": self.pk.hex(), "sig": sig.hex()}
         if v.step == PREVOTE and bh:
             self.signed_pv[(v.round, self.me)] = vm       # retain own signed prevote for QC evidence
+        elif v.step == PRECOMMIT and bh:
+            self.signed_pc[(v.round, self.me)] = vm       # retain own signed precommit for finality cert
         await self._bcast(vm)
 
     def _select_txs(self, limit=200):
@@ -191,6 +234,10 @@ class ConsensusValidator:
         if self.node.height() + 1 != self.engine.height: return
         blk = self.blocks.get(bid)
         if blk is None: return
+        # snapshot the block in its PRE-APPLY form (new_root empty) so it re-hashes to `bid`:
+        # block_id covers new_root, and apply_block fills new_root in place. The syncing peer
+        # recomputes new_root itself, so the served block must match the hashed proposal.
+        blk_dict = block_to_dict(blk) if self.certstore is not None else None
         try:
             self.node.apply_block(blk)                     # V-010 enforcement runs here
             self.node.record_final(blk.height, blk.new_root)
@@ -198,6 +245,13 @@ class ConsensusValidator:
             self.finalized[blk.height] = (bid, lat)
             self.stats["committed"] += 1; self.fin_txs += len(blk.txs)
             for tx in blk.txs: self.mempool.pop((tx.frm, tx.nonce), None)
+            # persist (block, finality certificate) so a lagging/restarted peer can QC-verify-sync
+            if self.certstore is not None:
+                rnd = self.engine.round                  # deciding round (frozen once decided)
+                cert = [m for (r, v), m in self.signed_pc.items()
+                        if r == rnd and m.get("b") == bid]
+                try: self.certstore.put(blk.height, bid, blk_dict, cert)
+                except Exception: pass
             if blk.height % self.ckpt_every == 0:        # periodic bounded agreement checkpoint
                 self.checkpoints.append([blk.height, blk.new_root.hex(),
                                          self.stats["committed"], self.fin_txs, self.node.state.supply()])
@@ -224,7 +278,7 @@ class ConsensusValidator:
                 raw = await reader.readexactly(n)
                 try: m = json.loads(raw)
                 except Exception: continue
-                await self._on_msg(raw, m)
+                await self._on_msg(raw, m, q)
         except Exception:
             pass
         finally:
@@ -232,12 +286,16 @@ class ConsensusValidator:
             try: writer.close()
             except Exception: pass
 
-    async def _on_msg(self, raw, m):
+    async def _on_msg(self, raw, m, q=None):
+        t = m.get("t")
+        # sync-control messages are point-to-point and NOT deduped/gossiped (they carry per-peer
+        # state and large payloads); handle them before the gossip dedup gate.
+        if t in ("status", "get_blocks", "blocks"):
+            await self._on_sync(m, q); return
         mid = hashlib.sha256(raw).hexdigest()[:16]
         if mid in self.seen: return
         self.seen.add(mid)
         self.stats["recv"] += 1
-        t = m.get("t")
         if t == "tx":
             tx = tx_from_dict(m["d"])
             if verify_tx(self.reg, tx): self.mempool[(tx.frm, tx.nonce)] = tx
@@ -267,12 +325,68 @@ class ConsensusValidator:
             if self.engine and m["h"] == self.engine.height:
                 if m["s"] == PREVOTE and m["b"]:
                     self.signed_pv[(m["r"], m["v"])] = m   # retain signed prevote for QC evidence
+                elif m["s"] == PRECOMMIT and m["b"]:
+                    self.signed_pc[(m["r"], m["v"])] = m   # retain signed precommit for finality cert
                 before = list(self.engine.equivocations)
                 self.engine.on_vote(Vote(m["h"], m["r"], m["s"], m["b"], m["v"]))
                 if len(self.engine.equivocations) > len(before):
                     self.slashable.append(self.engine.equivocations[-1]); self.stats["evidence"] += 1
                 await self._pump_engine()
             await self._bcast(m); return
+
+    # ---------- live QC-verified sync + catch-up (V-015/V-031) ----------
+    async def _on_sync(self, m, q):
+        t = m["t"]
+        if t == "status":
+            h = int(m.get("h", 0))
+            if h > self._max_peer_h: self._max_peer_h = h
+            return
+        if t == "get_blocks":
+            # SERVE a contiguous range of (block, finality-cert) from our durable cert store.
+            if self.certstore is None or q is None: return
+            a = int(m.get("frm", 0)); b = int(m.get("to", 0))
+            if a <= 0 or b < a: return
+            b = min(b, a + self.SYNC_BATCH - 1)
+            rows = self.certstore.get_range(a, b)
+            if rows:
+                self.stats["sync_reqs_served"] += 1
+                try: q.put_nowait({"t": "blocks", "items": rows})
+                except asyncio.QueueFull: pass
+            return
+        if t == "blocks":
+            # APPLY a range, independently QC-verifying every certificate before trusting a block.
+            items = m.get("items", [])
+            if not items: return
+            from . import finality
+            applied = finality.sync_from_dicts(self.node, items, self.reg)
+            if applied > 0:
+                self.stats["synced_blocks"] += applied
+                self._start_height()                     # rebuild the engine at the new height
+                await self._pump_engine()
+            else:
+                self.stats["sync_rejects"] += 1          # non-contiguous or unverifiable cert
+            return
+
+    async def _sync_loop(self):
+        """Announce our height; when we fall >= SYNC_LAG behind the best peer, request a verified
+        block range to catch up. Catch-up applies ONLY certificate-verified blocks (never trusts a
+        serving peer), so recovery after extended downtime cannot fork or inflate supply."""
+        while self.running:
+            await asyncio.sleep(1.0)
+            try:
+                await self._bcast({"t": "status", "h": self.node.height()})
+                gap = self._max_peer_h - self.node.height()
+                if gap >= self.SYNC_LAG:
+                    now = time.monotonic()
+                    if now - self._last_sync_req >= self.SYNC_MIN_INTERVAL:
+                        self._last_sync_req = now; self.syncing = True
+                        a = self.node.height() + 1
+                        b = min(self._max_peer_h, a + self.SYNC_BATCH - 1)
+                        await self._bcast({"t": "get_blocks", "frm": a, "to": b})
+                else:
+                    self.syncing = False
+            except Exception:
+                pass
 
     async def _timeout_loop(self):
         while self.running:
@@ -323,7 +437,8 @@ class ConsensusValidator:
             server = await asyncio.start_server(self._handle, self.host, self.port)
         await asyncio.sleep(self.warmup)                    # let peers connect (longer for TLS)
         self._start_height(); await self._pump_engine()
-        tasks = [asyncio.create_task(self._reconnect()), asyncio.create_task(self._timeout_loop())]
+        tasks = [asyncio.create_task(self._reconnect()), asyncio.create_task(self._timeout_loop()),
+                 asyncio.create_task(self._sync_loop())]
         await asyncio.sleep(duration)
         self.running = False
         for t in tasks: t.cancel()
