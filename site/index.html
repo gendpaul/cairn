@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cairn</title>
+<meta name="claude:search" content="Website for Cairn (CRN), an experimental post-quantum Layer-1 cryptocurrency with a fixed 100 million coin supply. Visitors read its five principles, how the protocol works, the declining 128-year issuance schedule, what has and has not been proven yet, and the open questions reviewers are invited to probe. Black night landscape with a stacked-stone cairn, grey stone tones, project landing page.">
+<meta name="description" content="Cairn is an experimental post-quantum Layer-1 with a fixed, consensus-enforced supply of 100,000,000 CRN. Built to outlast its creator.">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Manrope:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#000;--bg2:#0d0f10;--ink:#eceded;--mute:#a4a8ab;--stone:#8d9194;--line:#25282b;--acc:#9fd3df}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.brand{font-family:Manrope,"Segoe UI",system-ui,sans-serif}
+h2{font-size:clamp(30px,4.4vw,48px);line-height:1.05;font-weight:700;margin:0 0 16px;letter-spacing:-.01em}
+h3{font-size:19px;font-weight:600;margin:0 0 4px}
+p{margin:0 0 14px;max-width:66ch}
+a{color:var(--acc)}
+a:focus-visible,button:focus-visible{outline:2px solid var(--acc);outline-offset:3px;border-radius:6px}
+img,svg{max-width:100%}
+.band{padding-block:clamp(48px,7vw,104px);padding-inline:max(5vw,16px)}
+.in{max-width:1240px;margin:0 auto}
+.alt{background:var(--bg2)}
+.lede{font-size:clamp(17px,1.6vw,19px);color:var(--mute)}
+.mute{color:var(--mute)}
+.small{font-size:14px;color:var(--mute)}
+
+/* nav */
+header{position:relative;z-index:5;background:rgba(0,0,0,.82);border-bottom:1px solid var(--line);backdrop-filter:blur(8px)}
+@media(min-width:900px){header{position:sticky;top:0}}
+nav{max-width:1240px;margin:0 auto;padding:10px max(5vw,16px);display:flex;align-items:center;gap:20px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px;color:var(--ink);text-decoration:none;font-weight:600;letter-spacing:.32em;font-size:15px;min-height:44px}
+.brand svg{width:28px;height:28px}
+.links{display:flex;gap:4px;margin-left:auto;overflow-x:auto}
+.links a{flex:none;color:var(--mute);text-decoration:none;font-size:15px;padding:10px 12px;border-radius:8px}
+.links a:hover{color:var(--ink);background:#15181a}
+
+/* hero */
+.hero{text-align:center;padding-top:clamp(24px,4vw,48px);background:radial-gradient(ellipse 70% 60% at 50% 42%,#1c2023 0%,#000 70%)}
+.hero svg.scene{display:block;width:min(100%,820px);height:auto;margin:0 auto}
+.word{font-family:Manrope,"Segoe UI",sans-serif;font-weight:600;font-size:clamp(34px,5vw,52px);letter-spacing:.34em;margin:6px 0 0 .34em;line-height:1.05}
+.tag{font-size:clamp(18px,2vw,22px);margin:14px auto 22px;color:#d6d8d9}
+.hero .lede{margin:0 auto 28px}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap}
+.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 22px;border-radius:999px;font-weight:600;text-decoration:none;font-size:16px}
+.btn.p{background:var(--ink);color:#000}
+.btn.s{border:1px solid #3a3e41;color:var(--ink)}
+.btn:hover{filter:brightness(1.12)}
+.note{display:inline-block;margin-top:26px;font-size:14px;color:var(--mute);border:1px solid var(--line);border-radius:999px;padding:6px 14px}
+
+/* principles */
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);gap:clamp(28px,5vw,72px);align-items:center}
+@media(max-width:820px){.two{grid-template-columns:minmax(0,1fr)}}
+.pr{align-items:start}@media(min-width:821px){.cairn{position:sticky;top:110px}}
+.cairn{display:flex;flex-direction:column;align-items:center;padding:12px 0 28px;position:relative}
+.cairn::after{content:"";position:absolute;bottom:8px;left:12%;right:2%;height:22px;border-radius:50%;background:radial-gradient(ellipse,#000 30%,transparent 72%);z-index:0;transform:translateX(5%)}
+.st{position:relative;z-index:1;display:flex;align-items:center;justify-content:center;text-align:center;height:clamp(60px,8vw,84px);margin-top:-12px;border-radius:50%/50%;padding:0 18px;font:600 clamp(14px,1.4vw,16px)/1.15 Manrope,sans-serif;color:#0b0c0d;box-shadow:inset -10px -14px 22px rgba(0,0,0,.32),inset 8px 10px 16px rgba(255,255,255,.18),0 8px 10px -6px rgba(0,0,0,.8)}
+.st.k{width:clamp(48px,6vw,64px);height:clamp(42px,5.2vw,56px);padding:0;margin-top:0}
+.pl{list-style:none;margin:0;padding:0;display:grid;gap:22px}
+.pl li{display:grid;grid-template-columns:14px minmax(0,1fr);gap:14px}
+.pl i{width:14px;height:10px;margin-top:8px;border-radius:50%}
+.pl p{margin:0;color:var(--mute)}
+.pl b{display:block;color:var(--ink);font-weight:500;margin-bottom:2px}
+
+/* protocol */
+.figs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:14px;overflow:hidden;margin:36px 0 44px}
+@media(max-width:820px){.figs{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.figs div{background:var(--bg);padding:22px 20px}
+.figs b{display:block;font:700 clamp(30px,4vw,44px)/1.05 Manrope,sans-serif;color:var(--acc);margin-bottom:8px}
+.figs span{font-size:15px;color:var(--mute)}
+.layers{display:grid;gap:10px}
+.layer{display:grid;grid-template-columns:minmax(0,220px) minmax(0,1fr);gap:8px 28px;padding:20px 22px;border-radius:14px;background:linear-gradient(100deg,#1a1d1f,#111314)}
+@media(max-width:640px){.layer{grid-template-columns:minmax(0,1fr)}}
+.layer h3{color:#d9dbdc}
+.layer p{margin:0;color:var(--mute)}
+.layer em{font-style:normal;color:var(--ink)}
+
+/* supply */
+.big{font:700 clamp(44px,8vw,96px)/1 Manrope,sans-serif;letter-spacing:-.02em;margin:8px 0 6px}
+.big small{font-size:.38em;color:var(--mute);font-weight:600;letter-spacing:0}
+.chartbox{margin:34px 0 10px;border:1px solid var(--line);border-radius:14px;padding:18px 16px 8px;background:#060707}
+#chart{display:block;width:100%;height:300px}
+.key{display:flex;flex-wrap:wrap;gap:8px 22px;font-size:14px;color:var(--mute);margin:0 4px 8px}
+.key span::before{content:"";display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:8px;vertical-align:-1px;background:var(--c)}
+.rules{list-style:none;padding:0;margin:40px 0 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:18px 34px}
+.rules li{border-top:1px solid var(--line);padding-top:12px}
+.rules b{display:block;font-weight:600}
+.rules span{color:var(--mute);font-size:15px}
+.caveat{margin-top:34px;padding:18px 22px;border-radius:14px;background:#101314;color:var(--mute);max-width:none}
+.caveat b{color:var(--ink)}
+
+/* status */
+.steps{list-style:none;padding:0;margin:30px 0 46px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+@media(max-width:820px){.steps{grid-template-columns:minmax(0,1fr)}}
+.steps li{padding:16px 18px;border-radius:12px;background:#16191b;border-top:3px solid #3d4245}
+.steps li.now{border-top-color:var(--acc);background:#14191b}
+.steps b{display:block;font-family:Manrope,sans-serif;font-size:15px;color:var(--mute)}
+.steps li.now b{color:var(--acc)}
+.steps span{display:block;margin-top:4px}
+.cols{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:clamp(24px,4vw,56px)}
+@media(max-width:820px){.cols{grid-template-columns:minmax(0,1fr)}}
+.claims{list-style:none;padding:0;margin:0;display:grid;gap:16px}
+.claims li{display:grid;gap:2px;padding-left:18px;border-left:2px solid var(--acc)}
+.claims li span{color:var(--mute);font-size:15px}
+.nots{list-style:none;padding:0;margin:0;display:grid;gap:10px}
+.nots li{padding-left:18px;border-left:2px solid #3d4245;color:var(--mute)}
+.cols h3{margin-bottom:16px}
+
+/* research */
+.qs{list-style:none;padding:0;margin:30px 0 0;display:grid;gap:10px}
+.qs li{display:grid;grid-template-columns:minmax(0,260px) minmax(0,1fr);gap:6px 28px;padding:20px 22px;border-radius:14px;background:#121415}
+@media(max-width:640px){.qs li{grid-template-columns:minmax(0,1fr)}}
+.qs b{font-family:Manrope,sans-serif;font-size:18px}
+.qs span{color:var(--mute)}
+
+footer{border-top:1px solid var(--line);padding:40px max(5vw,16px) 56px}
+footer .in{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.6fr);gap:28px;align-items:start}
+@media(max-width:820px){footer .in{grid-template-columns:minmax(0,1fr)}}
+footer p{font-size:14px;color:var(--mute)}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+</style>
+</head>
+<body>
+
+<header>
+  <nav aria-label="Main">
+    <a class="brand" href="#top" aria-label="Cairn home">
+      <svg viewBox="0 0 64 64" aria-hidden="true"><ellipse cx="32" cy="50" rx="25" ry="6.5" fill="#7c8083"/><ellipse cx="32" cy="40" rx="18" ry="6" fill="#9a9ea1"/><ellipse cx="32" cy="30.5" rx="12" ry="5.5" fill="#b9bdc0"/><circle cx="32" cy="20" r="5" fill="#cfd2d4"/></svg>
+      CAIRN
+    </a>
+    <div class="links">
+      <a href="#principles">Principles</a>
+      <a href="#protocol">Protocol</a>
+      <a href="#supply">Supply</a>
+      <a href="#status">Status</a>
+      <a href="#research">Research</a>
+    </div>
+  </nav>
+</header>
+
+<main id="top">
+
+<section class="band hero" aria-labelledby="h-hero">
+  <div class="in">
+    <svg class="scene" viewBox="0 0 800 540" role="img" aria-label="A cairn of four stacked grey stones standing on a ridge at night">
+      <defs>
+        <linearGradient id="g1" x1=".15" y1="0" x2=".85" y2="1"><stop offset="0" stop-color="#e1e3e4"/><stop offset="1" stop-color="#a9adb0"/></linearGradient>
+        <linearGradient id="g2" x1=".15" y1="0" x2=".85" y2="1"><stop offset="0" stop-color="#c8cbcd"/><stop offset="1" stop-color="#8e9295"/></linearGradient>
+        <linearGradient id="g3" x1=".15" y1="0" x2=".85" y2="1"><stop offset="0" stop-color="#a9adb0"/><stop offset="1" stop-color="#6f7376"/></linearGradient>
+        <linearGradient id="g4" x1=".15" y1="0" x2=".85" y2="1"><stop offset="0" stop-color="#8c9093"/><stop offset="1" stop-color="#4f5356"/></linearGradient>
+        <linearGradient id="fade" x1="0" x2="1"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".18" stop-color="#fff"/><stop offset=".82" stop-color="#fff"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient><mask id="m"><rect width="800" height="540" fill="url(#fade)"/></mask>
+        <linearGradient id="ridge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#16191b"/><stop offset="1" stop-color="#050606"/></linearGradient>
+        <clipPath id="c1"><path id="p1" d="M366 262C364 240 381 226 401 226C422 226 438 240 436 262C435 284 420 300 401 300C381 300 367 284 366 262Z"/></clipPath>
+        <clipPath id="c2"><path id="p2" d="M296 338C293 309 346 292 402 292C460 292 504 309 502 336C500 362 454 376 400 376C344 376 299 366 296 338Z"/></clipPath>
+        <clipPath id="c3"><path id="p3" d="M246 408C242 376 318 360 402 360C492 360 556 375 554 402C552 430 482 444 400 444C314 444 250 436 246 408Z"/></clipPath>
+        <clipPath id="c4"><path id="p4" d="M186 478C182 444 266 428 400 427C534 426 616 442 614 471C612 499 522 512 400 512C276 512 190 506 186 478Z"/></clipPath>
+      </defs>
+      <g fill="#cfd6da">
+        <circle cx="90" cy="70" r="1.4" opacity=".5"/><circle cx="180" cy="140" r="1" opacity=".4"/><circle cx="260" cy="48" r="1.2" opacity=".45"/>
+        <circle cx="560" cy="60" r="1.3" opacity=".5"/><circle cx="650" cy="130" r="1" opacity=".35"/><circle cx="720" cy="44" r="1.5" opacity=".5"/>
+        <circle cx="470" cy="110" r="1" opacity=".3"/><circle cx="120" cy="220" r="1" opacity=".3"/><circle cx="700" cy="230" r="1.1" opacity=".35"/>
+      </g>
+      <g mask="url(#m)"><path d="M0 404C90 370 170 386 250 360C330 334 380 352 450 340C540 324 620 362 700 350C750 342 780 356 800 362V540H0Z" fill="#0e1112"/>
+      <path d="M0 446C110 420 220 438 330 430C460 420 560 448 680 432C730 426 770 430 800 436V540H0Z" fill="#080a0b"/>
+      <path d="M0 500C160 488 300 494 400 498C520 502 660 490 800 496V540H0Z" fill="url(#ridge)"/></g>
+      <ellipse cx="452" cy="512" rx="250" ry="15" fill="#000" opacity=".75"/>
+
+      <use href="#p4" fill="url(#g4)"/>
+      <g clip-path="url(#c4)"><ellipse cx="460" cy="522" rx="260" ry="46" fill="#000" opacity=".32"/><ellipse cx="330" cy="430" rx="150" ry="16" fill="#fff" opacity=".1"/></g>
+      <ellipse cx="408" cy="440" rx="150" ry="9" fill="#000" opacity=".45"/>
+
+      <use href="#p3" fill="url(#g3)"/>
+      <g clip-path="url(#c3)"><ellipse cx="456" cy="452" rx="200" ry="40" fill="#000" opacity=".3"/><ellipse cx="350" cy="362" rx="110" ry="13" fill="#fff" opacity=".12"/></g>
+      <ellipse cx="406" cy="372" rx="100" ry="7" fill="#000" opacity=".45"/>
+
+      <use href="#p2" fill="url(#g2)"/>
+      <g clip-path="url(#c2)"><ellipse cx="444" cy="384" rx="140" ry="34" fill="#000" opacity=".28"/><ellipse cx="370" cy="294" rx="80" ry="11" fill="#fff" opacity=".14"/></g>
+      <ellipse cx="404" cy="296" rx="36" ry="5" fill="#000" opacity=".4"/>
+
+      <use href="#p1" fill="url(#g1)"/>
+      <g clip-path="url(#c1)"><ellipse cx="420" cy="300" rx="40" ry="22" fill="#000" opacity=".22"/><ellipse cx="388" cy="236" rx="22" ry="10" fill="#fff" opacity=".2"/></g>
+    </svg>
+    <h1 class="word" id="h-hero">CAIRN</h1>
+    <p class="tag">Built to outlast its creator.</p>
+    <p class="lede">An experimental post-quantum Layer-1 with a fixed supply of 100,000,000&nbsp;CRN, enforced by every node, that no party, its founder included, can inflate.</p>
+    <div class="cta">
+      <a class="btn p" href="#protocol">How it works</a>
+      <a class="btn s" href="#research">Help us break it</a>
+    </div>
+    <p class="note">Research prototype. Nothing is deployed, and experimental tokens have no monetary value.</p>
+  </div>
+</section>
+
+<section class="band alt" id="principles" aria-labelledby="h-pr">
+  <div class="in two pr">
+    <div class="cairn" id="cairn" aria-hidden="true"></div>
+    <div>
+      <h2 id="h-pr">Five principles, stacked to last</h2>
+      <p class="lede">A cairn is built by many hands and keeps pointing the way long after its builders leave. Cairn the protocol is held to the same standard, stacked from the foundation up.</p>
+      <ul class="pl" id="pl"></ul>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="protocol" aria-labelledby="h-pt">
+  <div class="in">
+    <h2 id="h-pt">Post-quantum from genesis, final in one round of votes</h2>
+    <p class="lede">Every layer uses standardised primitives, binds its signatures to their context, and assumes peers may lie.</p>
+    <div class="figs">
+      <div><b>165/165</b><span>official NIST ACVP vectors passed for ML-DSA-44, 65 and 87</span></div>
+      <div><b>&gt;&#8202;2/3</b><span>of stake must precommit before a block is final</span></div>
+      <div><b>~60&nbsp;ms</b><span>median finality, 4 and 7 validators on localhost</span></div>
+      <div><b>0 forks</b><span>across hundreds of finalized blocks in live tests</span></div>
+    </div>
+    <div class="layers" id="layers"></div>
+  </div>
+</section>
+
+<section class="band alt" id="supply" aria-labelledby="h-su">
+  <div class="in">
+    <h2 id="h-su">A hard cap that code checks, not a promise</h2>
+    <p class="big">100,000,000 <small>CRN, ever</small></p>
+    <p class="lede">1 CRN = 100,000,000 pebbles, the smallest unit. Every node computes the permitted reward from block height alone and rejects any block that mints a different amount. A separate ceiling rejects anything past the cap, whatever the schedule says.</p>
+    <div class="chartbox">
+      <div class="key"><span style="--c:#6d7174">Minted each year, peaking at 1.55% (bar height not on the % axis)</span><span style="--c:var(--acc)">Cumulative share of issuable supply minted (% axis)</span></div>
+      <svg id="chart" role="img" aria-label="Schedule G: yearly issuance declines in a straight line from 1.55% of issuable supply in year 1 to zero after year 128, while cumulative issuance rises to 100%."></svg>
+    </div>
+    <p class="small">Schedule G, provisional: year 1 mints 1.55% of the issuable supply, and the reward falls in equal yearly steps for 128 years, then stops for good. No tail emission. Because the reward is a function of height, block-time drift cannot change the cap.</p>
+    <ul class="rules" id="rules"></ul>
+    <p class="caveat"><b>The honest fork caveat.</b> These rules hold for everyone who runs this software. Anyone can fork open-source code and run different rules, but that is a different asset; it cannot change the supply of CRN as defined by nodes enforcing these rules. We will never call the cap impossible to change, only unchangeable by any privileged party within the protocol.</p>
+  </div>
+</section>
+
+<section class="band" id="status" aria-labelledby="h-st">
+  <div class="in">
+    <h2 id="h-st">What is proven, and what is not yet</h2>
+    <p class="lede">Cairn is a release-candidate research prototype in pure Python. Each claim below names its evidence; everything we cannot yet show is listed too.</p>
+    <ol class="steps" id="steps"></ol>
+    <div class="cols">
+      <div><h3>Claimed, with evidence</h3><ul class="claims" id="claims"></ul></div>
+      <div><h3>Explicitly not claimed</h3><ul class="nots" id="nots"></ul></div>
+    </div>
+  </div>
+</section>
+
+<section class="band alt" id="research" aria-labelledby="h-re">
+  <div class="in">
+    <h2 id="h-re">We want critique and disproof, not investment</h2>
+    <p class="lede">Cairn has no ICO, no venture funding and no marketing budget. The aim is a protocol a community can run without its founder, which first means a protocol that survives hostile review. These are the questions we most want answered.</p>
+    <ul class="qs" id="qs"></ul>
+    <p class="small" style="margin-top:28px">Every result is reproducible from a hash-locked install: tests, model checks, ACVP vectors, live finality, fuzzing and the soak harness. Security reports go to the contact in SECURITY.md in the source repository.</p>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <div class="in">
+    <div>
+      <a class="brand" href="#top"><svg viewBox="0 0 64 64" aria-hidden="true"><ellipse cx="32" cy="50" rx="25" ry="6.5" fill="#7c8083"/><ellipse cx="32" cy="40" rx="18" ry="6" fill="#9a9ea1"/><ellipse cx="32" cy="30.5" rx="12" ry="5.5" fill="#b9bdc0"/><circle cx="32" cy="20" r="5" fill="#cfd2d4"/></svg>CAIRN</a>
+      <p>Built to be checked, and built to outlast its creator. Open source under the MIT License.</p>
+    </div>
+    <p>Cairn is a research prototype. Nothing here is an offer, a security, investment advice or a promise of value. Parameters marked provisional are not final, no mainnet exists, and no experimental or testnet balance confers any claim to future CRN.</p>
+  </div>
+</footer>
+
+<script>
+{
+const $=id=>document.getElementById(id);
+
+const pillars=[
+  ["Monetary permanence","A finite, independently verifiable monetary supply.","100,000,000 CRN, checked by every node. No mint key exists anywhere in the code.","#6e7275",96],
+  ["Cryptographic evolution","Security designed to adapt across generations.","Post-quantum signatures from block one. A suite registry can retire an algorithm while every old block stays verifiable.","#868a8d",84],
+  ["Historical compression","Verify the past without permanently carrying all of it.","State lives in a Merkle trie; new nodes sync from a checkpoint and verify each finalized block's quorum certificate. Supply stays provable after pruning.","#9b9fa2",72],
+  ["Individual sovereignty","Private ownership and personal financial records.","Your keys, your coins. Personal receipts with selective disclosure are prototyped; shielded transfers stay research-gated until their proofs are sound.","#b1b5b7",61],
+  ["Scientific contribution","Original mathematical and cryptographic research.","Every claim ships with its evidence: model checks, NIST conformance vectors, fuzzing and a public vulnerability register.","#c6c9cb",52]
+];
+$('cairn').innerHTML='<div class="st k" style="background:#d6d8d9"></div>'+
+  pillars.slice().reverse().map(p=>`<div class="st" style="width:${p[4]}%;background:${p[3]}">${p[0]}</div>`).join('');
+$('pl').innerHTML=pillars.map(p=>`<li><i style="background:${p[3]}"></i><div><h3>${p[0]}</h3><p><b>${p[1]}</b>${p[2]}</p></div></li>`).join('');
+
+const layers=[
+  ["Signatures","<em>ML-DSA-44/65</em> (FIPS 204, lattice-based) signs transactions and consensus votes, with <em>SLH-DSA-128s</em> (FIPS 205, hash-based) as a conservative backup. Every signature binds network id, protocol version, suite and context, so nothing can be replayed across them."],
+  ["Consensus","Tendermint-style BFT with rotating proposers, prevotes and precommits. A block is final on a <em>strictly greater than 2/3</em> stake certificate, so any two quorums overlap. A locked validator changes its vote only for a verified prevote certificate. Double-signing produces slashable evidence, and a persistent guard prevents it across restarts."],
+  ["State and execution","A path-compressed Jellyfish Merkle trie over SHA-384 commits every balance, nonce and stake. Each block: verify signatures, execute, mint exactly the permitted issuance, check the supply invariant, commit the new root."],
+  ["Sync","A new node starts from a checkpoint anchor, then verifies every finalized block against its quorum certificate for the validator set at that height. Peers are never trusted for finalized history."],
+  ["Transport","Gossip over mutually authenticated TLS 1.3 with certificate pinning and the network id bound in ALPN, plus rate limits and connection caps. Disclosed: its key exchange is classical ECDHE today; a hybrid post-quantum transport is future work."]
+];
+$('layers').innerHTML=layers.map(l=>`<div class="layer"><h3>${l[0]}</h3><p>${l[1]}</p></div>`).join('');
+
+const rules=[
+  ["Exactly 100,000,000 CRN","The hard maximum native supply."],
+  ["8 decimal places","All amounts are whole pebbles; nothing smaller exists."],
+  ["No perpetual inflation","The schedule reaches zero and stays there."],
+  ["No tail emission","Issuance ends in year 128, permanently."],
+  ["No administrative mint","The only mint path is the scheduled block reward. There is no admin or owner key."],
+  ["Governance cannot raise the cap","No in-protocol mechanism changes it."],
+  ["No other layer can mint","Bridges and L2s may only lock real CRN, never create it."],
+  ["Slashing only burns","Penalties reduce supply; they never add to it."]
+];
+$('rules').innerHTML=rules.map(r=>`<li><b>${r[0]}</b><span>${r[1]}</span></li>`).join('');
+
+const steps=[
+  ["Phases IV to VI","Post-quantum prototype built in isolation",0],
+  ["Phase VII","Live BFT finality over TCP; issuance enforced by consensus",0],
+  ["Phase VIII","Release candidate: NIST ACVP, TLS 1.3, fuzzing, hash-locked builds",0],
+  ["Phase IX, now","Recovery, fault injection and a 72-hour soak test",1]
+];
+$('steps').innerHTML=steps.map(s=>`<li${s[2]?' class="now"':''}><b>${s[0]}</b><span>${s[1]}</span></li>`).join('');
+
+const claims=[
+  ["Supply can never exceed 100M CRN","Two independent layers: a hard ceiling and a per-block invariant."],
+  ["Issuance is fixed by height","A pure integer function, checked against a machine-generated 200-year table."],
+  ["BFT finalizes safely over a real network","No forks with 4 or 7 validators; bounded model check passes 13 of 13 cases, including every unlocking attack."],
+  ["ML-DSA conforms to FIPS 204","Official NIST ACVP vectors: 165 of 165 for key generation, signing and verification."],
+  ["Peers cannot spoof finalized history","Checkpoint anchor plus per-height quorum-certificate verification."]
+];
+$('claims').innerHTML=claims.map(c=>`<li><b>${c[0]}</b><span>${c[1]}</span></li>`).join('');
+const nots=["Any deployment or mainnet","72-hour reliability (soak test in progress)","Performance over a wide-area network","A constant-time production signer","Quantum-resistant transport (key exchange is classical)","SLH-DSA conformance against ACVP vectors","A full formal proof of consensus safety","Final economics or genesis allocation","A completed external audit"];
+$('nots').innerHTML=nots.map(n=>`<li>${n}</li>`).join('');
+
+const qs=[
+  ["Consensus safety","Is verified-certificate unlocking sound across rounds, partitions and validator-set changes? Is there a fork under one-third Byzantine stake that we missed?"],
+  ["Monetary integrity","Is there any mint path beyond the permitted reward and the cap: recovery, snapshots, slashing, modules, boundaries or overflow?"],
+  ["Post-quantum usage","Domain separation, safe suite transitions, side-channel exposure, and the boundary with the classical transport."],
+  ["Sync and weak subjectivity","Is checkpoint-anchored, certificate-verified sync enough for a fresh node joining a low-stake network?"],
+  ["Permissionless launch","How do we start credibly without a trusted identity attester, and keep operators, not just keys, decentralised?"]
+];
+$('qs').innerHTML=qs.map(q=>`<li><b>${q[0]}</b><span>${q[1]}</span></li>`).join('');
+
+/* Schedule G chart: year y mints (L-y)/T of issuable supply, T = L(L+1)/2 */
+const svg=$('chart'),L=128,T=L*(L+1)/2;
+const cum=Y=>(Y*L-Y*(Y-1)/2)/T;
+function draw(){
+  const w=svg.clientWidth,h=svg.clientHeight; if(!w) return;
+  const l=44,r=Math.min(110,Math.max(66,w*.2)),t=16,b=34,pw=w-l-r,ph=h-t-b,bh=ph*.4;
+  const x=Y=>l+pw*Y/L, y=v=>t+ph*(1-v);
+  let s='';
+  [0,.25,.5,.75,1].forEach(v=>{s+=`<line x1="${l}" x2="${l+pw}" y1="${y(v)}" y2="${y(v)}" stroke="#202325"/>`+
+    `<text x="${l-8}" y="${y(v)+4}" text-anchor="end" font-size="12" fill="#8c9093">${v*100}%</text>`});
+  const bw=pw/L;
+  for(let i=0;i<L;i++){const hh=bh*(L-i)/L;s+=`<rect x="${x(i)+.15*bw}" y="${t+ph-hh}" width="${Math.max(.6,bw*.7)}" height="${hh}" fill="#6d7174"/>`}
+  let d='';for(let Y=0;Y<=L;Y++)d+=(Y?'L':'M')+x(Y).toFixed(1)+' '+y(cum(Y)).toFixed(1);
+  s+=`<path d="${d}" fill="none" stroke="var(--acc)" stroke-width="2.5"/>`;
+  const step=w<520?64:32;
+  for(let Y=0;Y<=L;Y+=step)s+=`<text x="${x(Y)}" y="${h-10}" text-anchor="${Y==0?'start':Y==L?'end':'middle'}" font-size="12" fill="#8c9093">${Y==0?'Year 0':Y}</text>`;
+  [32,64].forEach(Y=>{const v=cum(Y);s+=`<circle cx="${x(Y)}" cy="${y(v)}" r="4" fill="var(--acc)"/><text x="${x(Y)+8}" y="${y(v)+18}" font-size="13" fill="#dfe1e2">${(v*100).toFixed(1)}% by year ${Y}</text>`});
+  s+=`<circle cx="${x(L)}" cy="${y(1)}" r="4" fill="var(--acc)"/><text x="${x(L)+8}" y="${y(1)+4}" font-size="13" fill="#dfe1e2">100%</text><text x="${x(L)+8}" y="${y(1)+22}" font-size="12" fill="#8c9093">issuance</text><text x="${x(L)+8}" y="${y(1)+38}" font-size="12" fill="#8c9093">ends</text>`;
+  s+=`<text x="${x(1)}" y="${t+ph-bh-8}" font-size="12" fill="#a4a8ab">${w<520?'1.55%/yr':'1.55% minted in year 1'}</text>`;
+  svg.innerHTML=s;
+}
+const ro=new ResizeObserver(draw);ro.observe(svg);
+}
+</script>
+</body>
+</html>
