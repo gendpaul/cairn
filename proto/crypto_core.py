@@ -77,6 +77,7 @@ DOMAIN = {
     "gov":      b"crn-gov-v1",
     "receipt":  b"crn-receipt-v1",
     "release":  b"crn-release-v1",
+    "p2p":      b"crn-p2p-auth-v1",     # peer-identity handshake (proto.transport, open admission)
 }
 
 # Correction (PHASE_III_CORRECTIONS #10): the signed preimage must bind the

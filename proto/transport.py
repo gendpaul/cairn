@@ -87,3 +87,54 @@ def peer_fingerprint(ssl_object) -> str | None:
     """SHA-256 fingerprint of the authenticated peer's certificate (post-handshake)."""
     der = ssl_object.getpeercert(binary_form=True)
     return hashlib.sha256(der).hexdigest() if der else None
+
+
+# ================================================================ OPEN (permissionless) admission
+# Phase IX completion §3. The pinned mode above requires every peer's certificate to be installed
+# in advance — fine between a fixed validator set, impossible for permissionless full nodes (the
+# 21.6 h soak had to reuse another node's certificate to add one). In OPEN mode:
+#   * every node generates its OWN transport certificate (generate_self_signed) and its own node
+#     identity key (ML-DSA, post-quantum); no private credential is ever shared;
+#   * TLS 1.3 still encrypts every connection, but certificates are not checked against a list;
+#   * peers authenticate at the application layer: each side signs a transcript binding the network
+#     id, BOTH fresh nonces and the SERVER'S TLS certificate fingerprint with its node identity key.
+#     Binding the server certificate is what defeats a relaying man-in-the-middle: a MITM must
+#     present its own certificate to the client, so the client's signature names the MITM's
+#     fingerprint and the real server rejects it (and vice versa for the server's signature).
+#   * an identity is just a key — free to create — so it NEVER confers consensus weight. Validator
+#     eligibility comes only from stake in the validator set; peer identity only drives connection
+#     admission (reserved validator slots, per-IP limits, bans).
+# Disclosure: confidentiality still rests on TLS's classical key exchange; the identity binding is
+# post-quantum (ML-DSA). Pinned mode remains available for validator-to-validator links.
+
+AUTH_VERSION = 1
+
+
+def open_server_context(cert_pem: bytes, key_pem: bytes, network_id: str) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3; ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(_write_tmp(cert_pem, ".crt"), _write_tmp(key_pem, ".key"))
+    ctx.verify_mode = ssl.CERT_NONE                 # identity is proven in the auth handshake instead
+    ctx.set_alpn_protocols([ALPN_PREFIX + network_id])
+    return ctx
+
+
+def open_client_context(network_id: str) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3; ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE                 # server cert is bound by the auth transcript
+    ctx.set_alpn_protocols([ALPN_PREFIX + network_id])
+    return ctx
+
+
+def cert_fingerprint(cert_pem: bytes) -> str:
+    c = x509.load_pem_x509_certificate(cert_pem)
+    return hashlib.sha256(c.public_bytes(serialization.Encoding.DER)).hexdigest()
+
+
+def auth_transcript(network_id: str, server_fp: str, nonce_client: str, nonce_server: str, role: str) -> bytes:
+    """Bytes a peer signs. role = 'c' (the dialing side) or 's' (the accepting side)."""
+    from . import codec
+    return codec.encode({"v": AUTH_VERSION, "net": network_id, "fp": server_fp,
+                         "nc": nonce_client, "ns": nonce_server, "role": role})

@@ -138,6 +138,7 @@ class TestLagServeGate(unittest.TestCase):
         cv = ConsensusValidator(nd, vals[0][0], vals[0][1], vals[0][2], stakes, "127.0.0.1", 0, [], reg,
                                 serve_sync=False)
         cv.certstore = cs
+        cv._test_vals = vals
         return cv
 
     def _q(self, status_h):
@@ -164,6 +165,89 @@ class TestLagServeGate(unittest.TestCase):
             cv._serve_lagging(q, 5)
             self.assertEqual(q.qsize(), 1, "a peer still voting at 5 after the grace is served")
             self.assertEqual([it["height"] for it in q.get_nowait()["items"]], [5])
+            cv.certstore.close(); cv.node.close()
+
+    def test_far_behind_peer_left_to_its_own_sync(self):
+        """A peer >= SYNC_LAG behind is caught up by its targeted sync loop; an unsolicited lag push
+        would only race with (and throttle) that request (crash-recovery smoke finding)."""
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._ahead(d)
+            q = self._q(1)                                   # peer at 1, voting at 2; we are at 5
+            cv._serve_lagging(q, 2)
+            self.assertEqual(q.qsize(), 0)
+            self.assertEqual(cv.stats.get("lag_skip_syncing"), 1)
+            cv.certstore.close(); cv.node.close()
+
+    def test_throttled_request_gets_busy_not_silence(self):
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._ahead(d)
+            q = self._q(1); q.sync_inflight = 1              # a reply is already in flight
+            asyncio.run(cv._serve_request(q, {"t": "get_blocks", "frm": 2, "to": 5, "rid": 7}))
+            m = q.get_nowait()
+            self.assertEqual((m["t"], m["rid"]), ("busy", 7))
+            self.assertLess(m["retry"], 1.0)
+            cv.certstore.close(); cv.node.close()
+
+    def test_pruned_history_is_advertised_and_not_requested(self):
+        """V-044 retention: after prune_below the node advertises its new lowest height, and a
+        syncing peer does not ask it for pruned ranges."""
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._ahead(d)                              # certstore holds heights 1..5
+            removed = cv.certstore.prune_below(4)
+            self.assertEqual(removed, 3)
+            self.assertEqual(cv.certstore.span(), (4, 5))
+            cv._lo_cache = (0.0, 1)                          # force refresh
+            self.assertEqual(cv._status_msg()["lo"], 4)
+            # requesting side: a peer that advertises lo=4 is not a candidate for height 1
+            from .bft_net import ConsensusValidator as CV
+            req = CV.__new__(CV); req.__dict__.update(cv.__dict__)
+            req.node = type("N", (), {"height": lambda self: 0})()
+            req._req = None; req.halted = None; req._peer_busy = {}; req.stats = {}
+            q = self._q(5); q.srv = True; q.lo = 4; q.addr = "x"
+            req.peers = {"x": (None, q)}
+            req._request_next()
+            self.assertEqual(q.qsize(), 0)
+            self.assertEqual(req.stats.get("sync_no_peer"), 1)
+            cv.certstore.close(); cv.node.close()
+
+    def test_gossip_targets(self):
+        """V-047 partial: a validator does not push transactions to full nodes; nobody pushes
+        proposals/votes/transactions to a peer deep in sync; nothing is echoed to its sender."""
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._ahead(d)                              # a validator at height 5
+            cv.SYNC_GOSSIP_SKIP = 2
+            def peer(role, h):
+                q = self._q(h); q.role = role; q.status_seen = True; return q
+            val, full, deep, src = peer("v", 5), peer("f", 5), peer("f", 1), peer("v", 5)
+            cv.peers = {i: (None, q) for i, q in enumerate((val, full, deep, src))}
+            asyncio.run(cv._bcast({"t": "tx", "d": {}}, exclude=src))
+            self.assertEqual([q.qsize() for q in (val, full, deep, src)], [1, 0, 0, 0])
+            asyncio.run(cv._bcast({"t": "vote"}, exclude=src))
+            self.assertEqual([q.qsize() for q in (val, full, deep, src)], [2, 1, 0, 0])
+            cv.me = "not-a-validator"                        # a full node relays transactions to all
+            asyncio.run(cv._bcast({"t": "tx", "d": {}}, exclude=src))
+            self.assertEqual([q.qsize() for q in (val, full, deep, src)], [3, 2, 0, 0])
+            cv.certstore.close(); cv.node.close()
+
+    def test_past_height_vote_triggers_serve_through_message_handling(self):
+        """V-038 WIRING: a correctly signed vote for an already-committed height, arriving through
+        normal message handling, must hand that peer the missing commit. (The mechanism test above
+        calls _serve_lagging directly and so cannot detect a disconnected call site.)"""
+        import json
+        from .bft import PRECOMMIT
+        from .bft_net import vote_bytes
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._ahead(d)                              # committed 1..5
+            cv._start_height()                               # engine now at height 6
+            a1, pk1, sk1 = cv._test_vals[1]
+            sig = cv.reg.sign(SUITE, "vote", sk1, vote_bytes(5, 0, PRECOMMIT, "ab" * 12))
+            m = {"t": "vote", "h": 5, "r": 0, "s": PRECOMMIT, "b": "ab" * 12, "v": a1,
+                 "pk": pk1.hex(), "sig": sig.hex()}
+            q = self._q(4)                                   # that peer reported height 4: stuck
+            asyncio.run(cv._on_msg(json.dumps(m).encode(), m, q))
+            self.assertEqual(cv.stats.get("lag_serves"), 1)
+            frame = q.get_nowait()
+            self.assertEqual([it["height"] for it in frame["items"]], [5])
             cv.certstore.close(); cv.node.close()
 
 
