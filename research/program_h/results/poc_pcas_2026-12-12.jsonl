@@ -1,0 +1,22 @@
+{"machine": "Linux-6.6.87.1-microsoft-standard-WSL2-x86_64-with-glibc2.39", "python": "3.12.3"}
+{
+ "1_ml_only_accepts_honest": true,
+ "1_ml_only_accepts_forged_long_range": true,
+ "2_ecc_accepts_honest": [
+  true,
+  30
+ ],
+ "2_ecc_rejects_forged_long_range_no_ckpts": true,
+ "2_ecc_rejects_forged_with_adversary_slh_keys": true,
+ "3_tail_fork_after_last_prebreak_ckpt_ACCEPTED_too": [
+  true,
+  30
+ ],
+ "3_unrecoverable_heights": "31..47 (after last pre-break checkpoint)",
+ "4_succession_valid": true,
+ "4_adversary_succession_rejected": true,
+ "4_succession_cert_bytes": 23606,
+ "4_succession_sign_s_total": 0.82,
+ "4_succession_verify_ms": 0.8,
+ "build_s": 4.38
+}
