@@ -116,6 +116,55 @@ class TestPacedNetwork(unittest.TestCase):
             common = min(hs)
             ids = {cv.finalized[common][0] for cv in cvs if common in cv.finalized}
             self.assertEqual(len(ids), 1, "same block at the common height")
+            # V-045: a healthy network must not re-send blocks on ordinary late/relayed votes
+            # (before the fix: ~1.5 re-sends per second per node)
+            serves = sum(cv.stats.get("lag_serves", 0) for cv in cvs)
+            self.assertLessEqual(serves, 2, {"lag_serves": serves, "heights": hs})
+
+
+class TestLagServeGate(unittest.TestCase):
+    """V-045: _serve_lagging serves only a peer that has not reported the height, after a grace."""
+
+    def _ahead(self, d):
+        from .test_live_sync import _mk_vals, _build_chain
+        from .certstore import CertStore
+        from . import finality
+        vals = _mk_vals(4)
+        policy = ScheduleGPolicy(sum(1_000_000 * PEB // 4 + 100 for _ in range(4)))
+        cs_path, _root, genesis, _gs, _a, _b = _build_chain(d, vals, 5, policy)
+        stakes = {v[0]: 100 for v in vals}
+        nd = Node(os.path.join(d, "a.db"), stakes, reg, policy=policy); nd.genesis(genesis)
+        cs = CertStore(cs_path); finality.sync_from_dicts(nd, cs.get_range(1, 5), reg)
+        cv = ConsensusValidator(nd, vals[0][0], vals[0][1], vals[0][2], stakes, "127.0.0.1", 0, [], reg,
+                                serve_sync=False)
+        cv.certstore = cs
+        return cv
+
+    def _q(self, status_h):
+        q = asyncio.Queue(); q.status_h = status_h; return q
+
+    def test_peer_that_has_the_height_is_not_served(self):
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._ahead(d)
+            q = self._q(5)                                   # peer already reported height 5
+            cv._serve_lagging(q, 5)
+            self.assertEqual(q.qsize(), 0)
+            self.assertEqual(cv.stats.get("lag_skip_has"), 1)
+            cv.certstore.close(); cv.node.close()
+
+    def test_grace_then_served(self):
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._ahead(d)
+            q = self._q(4)                                   # peer stuck at 4, voting at 5
+            cv._commit_t[5] = time.monotonic()               # we committed 5 just now
+            cv._serve_lagging(q, 5)
+            self.assertEqual(q.qsize(), 0, "late vote right after our commit: not stuck yet")
+            self.assertEqual(cv.stats.get("lag_skip_grace"), 1)
+            cv._commit_t[5] = time.monotonic() - cv.LAG_GRACE - 0.1   # its next-round vote, later
+            cv._serve_lagging(q, 5)
+            self.assertEqual(q.qsize(), 1, "a peer still voting at 5 after the grace is served")
+            self.assertEqual([it["height"] for it in q.get_nowait()["items"]], [5])
+            cv.certstore.close(); cv.node.close()
 
 
 if __name__ == "__main__":

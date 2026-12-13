@@ -88,6 +88,7 @@ class ConsensusValidator:
         # by the same amount so non-proposers wait for it. Later rounds are not paced.
         self.block_interval = float(block_interval)
         self._t_height_start = 0.0; self._paced_for = None
+        self._commit_t = {}                              # height -> monotonic commit time (V-045)
         # bind outbound connections to `host` as source address, so every packet a validator
         # sends is attributable to its IP (used by the kernel-level fault harness). Off by default.
         self.bind_src = bind_src
@@ -321,7 +322,10 @@ class ConsensusValidator:
         try:
             self.node.apply_block(blk)                     # V-010 enforcement runs here
             self.node.record_final(blk.height, blk.new_root)
-            lat = time.perf_counter() - self._t_round_start.get(blk.height, time.perf_counter())
+            self._commit_t[blk.height] = time.monotonic()  # V-045 lag-serve grace
+            if len(self._commit_t) > 512:
+                for k in sorted(self._commit_t)[:-256]: del self._commit_t[k]
+            lat =time.perf_counter() - self._t_round_start.get(blk.height, time.perf_counter())
             self.finalized[blk.height] = (bid, lat)
             self.stats["committed"] += 1; self.fin_txs += len(blk.txs)
             for tx in blk.txs: self.mempool.pop((tx.frm, tx.nonce), None)
@@ -502,6 +506,7 @@ class ConsensusValidator:
             return
 
     MAX_SYNC_BYTES = 4_000_000   # per sync reply; well under the 8 MB frame limit (V-039)
+    LAG_GRACE = 1.5              # s after our commit before a past-height vote counts as "stuck" (V-045)
 
     def _serve_range(self, q, a, b, stat):
         """Queue at most ONE outstanding sync reply per connection, capped in bytes. A peer that
@@ -525,6 +530,17 @@ class ConsensusValidator:
         it the finality certificate(s) it is missing, as Tendermint does with its last commit. Rate
         limited per connection and height. Gaps >= SYNC_LAG are also covered by the sync loop."""
         if self.certstore is None or q is None: return
+        # V-045: a late vote is normal (the slowest validator's precommit lands after quorum) and
+        # votes are RELAYED, so the connection it arrived on is usually not the voter and not stuck.
+        # Serving on every past-height vote re-sent a full block + certificate ~1.5x/s per node in
+        # the 72h soak. Serve only a peer that has NOT reported this height, and only once the grace
+        # period after our own commit has passed: a genuinely stuck peer keeps voting at h every
+        # round timeout, so it is still served, one grace period later.
+        if getattr(q, "status_h", 0) >= h:
+            self.stats["lag_skip_has"] = self.stats.get("lag_skip_has", 0) + 1; return
+        t_c = self._commit_t.get(h)
+        if t_c is not None and time.monotonic() - t_c < self.LAG_GRACE:
+            self.stats["lag_skip_grace"] = self.stats.get("lag_skip_grace", 0) + 1; return
         now = time.monotonic(); last_h, last_t = getattr(q, "last_lag_serve", (None, 0.0))
         if last_h == h and now - last_t < 1.0: return
         q.last_lag_serve = (h, now)

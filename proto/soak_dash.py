@@ -91,8 +91,17 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, json.dumps(body), "application/json")
         if u.path == "/api/metrics":
             mp = int(parse_qs(u.query).get("max", ["1500"])[0])
-            return self._send(200, json.dumps(_all_jsonl(os.path.join(d, "metrics.jsonl"), mp)),
-                              "application/json")
+            rows = _all_jsonl(os.path.join(d, "metrics.jsonl"), mp)
+            extra = _all_jsonl(os.path.join(d, "metrics_extra.jsonl"), 10**9)
+            if extra:   # nodes added to a running soak (proto.soak_addnode): merge by nearest sample time
+                import bisect
+                ts = [e["t"] for e in extra]
+                for r in rows:
+                    k = bisect.bisect_left(ts, r["t"])
+                    best = min((j for j in (k - 1, k) if 0 <= j < len(extra)), key=lambda j: abs(ts[j] - r["t"]))
+                    if abs(ts[best] - r["t"]) <= 90:
+                        r.setdefault("nodes", {}).update(extra[best]["nodes"])
+            return self._send(200, json.dumps(rows), "application/json")
         self._send(404, "not found", "text/plain")
 
 

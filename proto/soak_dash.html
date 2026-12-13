@@ -9,7 +9,7 @@
   color-scheme: light;
   --page: #f9f9f9; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
   --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
-  --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --s5:#ee7fac; --s6:#008a17; --s7:#6a4ce2;
+  --s1:#257de0; --s2:#f47230; --s3:#00b894; --s4:#f2a600; --s5:#ee7fac; --s6:#008a17; --s7:#6a4ce2; --s8:#ec4647;
   --good:#0aac23; --warning:#fbb315; --serious:#f18a59; --critical:#dc3c3d; --good-text:#006c10;
 }
 @media (prefers-color-scheme: dark) {
@@ -17,7 +17,7 @@
     color-scheme: dark;
     --page:#0b0b0b; --surface-1:#191919; --text-primary:#efefef; --text-secondary:#9c9c9c;
     --grid:#303030; --axis:#474747; --border: rgba(255,255,255,0.10);
-    --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --s5:#e24d8b; --s6:#0aac23; --s7:#9887ef;
+    --s1:#338ced; --s2:#e76624; --s3:#00a888; --s4:#d28e05; --s5:#e24d8b; --s6:#0aac23; --s7:#9887ef; --s8:#eb6263;
     --good-text:#53c556;
   }
 }
@@ -113,6 +113,9 @@ section { margin-top: 12px; }
 
 <script>
 const SERIES = ["--s1","--s2","--s3","--s4","--s5","--s6","--s7"];
+// v0-v6: categorical slots 1-7; v8 (validator added live): slot 8; v7 (full node added live): neutral gray, dashed
+const nodeVar = i => i < 7 ? SERIES[i] : (i === 8 ? "--s8" : "--text-secondary");
+const nodeDash = i => i === 7 ? "5 4" : null;
 const css = v => getComputedStyle(document.querySelector('.viz-root')).getPropertyValue(v).trim();
 const PEB = 1e8;
 let LIVE = null, METRICS = [];
@@ -140,10 +143,11 @@ function lineChart(el, cfg) {
   let xs = [], ys = [];
   series.forEach(s => s.pts.forEach(p => { xs.push(p[0]); if (p[1] != null) ys.push(p[1]); }));
   const head = `<h2>${esc(cfg.title)}</h2>` + (cfg.legend && series.length > 1 ?
-     `<div class="legend">${series.map(s => `<span><i style="background:${s.color}"></i>${esc(s.name)}</span>`).join("")}</div>` : "");
+     `<div class="legend">${series.map(s => `<span><i style="background:${s.dash ? `repeating-linear-gradient(90deg, ${s.color} 0 5px, transparent 5px 9px)` : s.color}"></i>${esc(s.name)}</span>`).join("")}</div>` : "");
   if (!xs.length || !ys.length) { el.innerHTML = head + `<div class="sub" style="height:${H}px">No data yet.</div>`; return; }
   const x0 = Math.min(...xs), x1 = Math.max(Math.max(...xs), x0 + 1e-6);
   let y0 = cfg.zero === false ? Math.min(...ys) : Math.min(0, ...ys), y1 = Math.max(...ys);
+  if (y1 - y0 < 1e-9) y1 = y0 + 4;                      // flat/empty data: avoid fractional ticks
   const yt = niceTicks(y0, y1); y0 = yt[0]; y1 = yt[yt.length-1];
   const X = v => m.l + (v - x0) / (x1 - x0) * (W - m.l - m.r);
   const Y = v => m.t + (1 - (v - y0) / (y1 - y0 || 1)) * (H - m.t - m.b);
@@ -160,7 +164,7 @@ function lineChart(el, cfg) {
   series.forEach(s => {
     let d = "", pen = false;
     s.pts.forEach(p => { if (p[1] == null) { pen = false; return; } d += (pen ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[1]).toFixed(1); pen = true; });
-    g += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    g += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"${s.dash ? ` stroke-dasharray="${s.dash}"` : ""}/>`;
   });
   // direct end labels for <= 4 series (legend still present for >= 2)
   if (series.length <= 4) series.forEach(s => { const last = [...s.pts].reverse().find(p => p[1] != null);
@@ -185,7 +189,7 @@ function lineChart(el, cfg) {
 }
 
 // ---------- rendering ----------
-function nodeName(i, run) { const r = (run.roles || [])[i] || ""; return `v${i}` + (r === "joiner" ? " (joiner)" : ""); }
+function nodeName(i, run) { const r = (run.roles || [])[i] || ""; return `v${i}` + (r === "joiner" ? " (joiner)" : i === 7 ? " (full node, added)" : i === 8 ? " (validator, added)" : ""); }
 
 function renderLive() {
   const L = LIVE, run = L.run || {}, now = L.now;
@@ -244,7 +248,7 @@ function renderLive() {
     let health = age > 30 ? statusBadge("warning", `no report for ${fmt(age)} s`)
       : (s.apply_fail ? statusBadge("critical", `${s.apply_fail} apply failures`)
       : (n.syncing ? statusBadge("warning", "catching up") : statusBadge("good", "OK")));
-    return `<tr><td class="l"><span class="dot" style="background:var(${SERIES[n.idx % 7]})"></span> v${n.idx}</td>
+    return `<tr><td class="l"><span class="dot" style="background:var(${nodeVar(n.idx)})"></span> v${n.idx}</td>
       <td class="l">${esc(n.role)}</td><td class="l">${n.in_set ? "yes" : "no (observer)"}</td>
       <td>${fmt(n.height)}</td><td>${fmt(behind)}</td><td>${fmt(n.peers)}</td><td>${fmt(s.round_changes || 0)}</td>
       <td>${fmt(s.synced_blocks || 0)}</td><td>${fmt((n.rss||0)/1e6)} MB</td><td>${fmt((n.disk||0)/1e9, 2)} GB</td>
@@ -266,7 +270,7 @@ function renderCharts() {
   const js = evs.find(e => e.kind === "join_phase_start"); if (js) markers.push({x: js.el/3600, label: "joiners start"});
   const pa = evs.find(e => e.kind === "promotion_active"); if (pa) markers.push({x: pa.el/3600, label: `validators ${run.n_init}→${run.n_init + run.n_join}`});
   const ids = [...new Set(M.flatMap(r => Object.keys(r.nodes || {})))].map(Number).sort((a,b)=>a-b);
-  const per = (key, f = v => v) => ids.map(i => ({name: nodeName(i, run), color: css(SERIES[i % 7]),
+  const per = (key, f = v => v) => ids.map(i => ({name: nodeName(i, run), color: css(nodeVar(i)), dash: nodeDash(i),
       pts: M.map(r => { const n = (r.nodes||{})[i]; return [hrs(r), n && n[key] != null ? f(n[key], r) : null]; }).filter(p => p[1] != null || true)}));
   lineChart(document.getElementById("c_tip"), {title: "Chain height (finalized blocks)", series: [{name: "height", color: css("--s1"), pts: M.map(r => [hrs(r), r.tip])}],
     yfmt: v => fmt(v), markers});
