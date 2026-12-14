@@ -39,11 +39,15 @@ def tx_from_dict(d):
     return Tx(d["frm"], d["to"], d["amount"], d["nonce"], d["fee"], d["suite"],
               bytes.fromhex(d["pk"]), bytes.fromhex(d["sig"]), d.get("kind", "transfer"))
 def block_to_dict(b: Block):
-    return {"height": b.height, "parent": b.parent_root.hex(), "proposer": b.proposer,
-            "reward": b.reward, "txs": [tx_to_dict(t) for t in b.txs], "new_root": b.new_root.hex()}
+    d = {"height": b.height, "parent": b.parent_root.hex(), "proposer": b.proposer,
+         "reward": b.reward, "txs": [tx_to_dict(t) for t in b.txs], "new_root": b.new_root.hex()}
+    if b.commit: d["commit"] = b.commit          # V-030; absent when empty
+    if b.evidence: d["evidence"] = b.evidence
+    return d
 def block_from_dict(d):
     return Block(d["height"], bytes.fromhex(d["parent"]), d["proposer"], d["reward"],
-                 [tx_from_dict(t) for t in d["txs"]], bytes.fromhex(d["new_root"]))
+                 [tx_from_dict(t) for t in d["txs"]], bytes.fromhex(d["new_root"]),
+                 d.get("commit") or [], d.get("evidence") or [])
 
 
 class Peer:

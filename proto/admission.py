@@ -25,18 +25,38 @@ Selection (deterministic, no randomness):
 Supply: bond/unbond/release only move value between balance, stake and the unbonding queue.
 Total supply is unchanged (checked by test_admission: supply == sum(bal + stake + unbonding)).
 
+Accountability (V-030, all inside block execution, so every node applies it at the same height):
+  - DOUBLE-SIGN: a block may carry evidence (two conflicting signed votes). The penalty is a fraction
+    of the offender's VOTING WEIGHT AT THE INFRACTION, burned from its stake and then from its
+    unbonding queue, so unbonding first does not escape it. The key is tombstoned: it never
+    validates again and can be punished only once.
+  - DOWNTIME: every `commit_every`-th block must carry the precommit certificate of the block
+    `commit_lag` heights earlier. A validator absent from too many of these in its window is jailed:
+    out of the set until it sends an UNJAIL tx after `jail_blocks`. No stake is burned by default.
+  - A jailed or tombstoned validator leaves the set `delay` blocks later, without waiting for the
+    epoch boundary. Other validators' weights do not change.
+
 PROVISIONAL: every parameter is a testnet value, not a mainnet decision.
 """
 from __future__ import annotations
 from dataclasses import dataclass, asdict
+import hashlib
 from . import codec
+from . import evidence as evd
 
 K_CANDS = b"sys:adm:cands"      # sorted list of addresses with stake > 0
 K_UNB = b"sys:adm:unb"          # [[release_h, addr, amount], ...] in release order
-K_VSET = b"sys:adm:vset"        # [[effective_h, {addr: weight}], ...] (current + pending only)
+K_VSET = b"sys:adm:vset"        # [[effective_h, {addr: weight}], ...] (evidence window .. pending)
+K_PARAMS = b"sys:adm:params"    # the parameters, so the state root commits to them
+K_GSUP = b"sys:adm:gsup"        # genesis supply (the issuance schedule derives from it)
+K_CHAIN = b"sys:adm:chain"      # chain id (hash of genesis), bound into every vote
+K_BIDS = b"sys:adm:bids"        # [[height, block id], ...] for the last commit_lag blocks
+K_LIVE = b"sys:adm:live"        # {addr: [samples seen, samples missed]} for the current set
+K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1]
+K_BURN = b"sys:adm:burned"      # total burned by slashing
 
-KIND_TRANSFER, KIND_BOND, KIND_UNBOND = "transfer", "bond", "unbond"
-KINDS = (KIND_TRANSFER, KIND_BOND, KIND_UNBOND)
+KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL = "transfer", "bond", "unbond", "unjail"
+KINDS = (KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL)
 
 
 class AdmissionError(Exception): pass
@@ -49,15 +69,30 @@ class AdmissionParams:
     min_bond: int = 100         # pebbles; minimum stake of a candidate (bounds the candidate list)
     max_validators: int = 100   # cap on set size
     unbond_delay: int = 300     # blocks an unbonded amount stays slashable before release
+    # accountability (V-030)
+    double_sign_bps: int = 500  # penalty, in 1/10000 of the voting weight at the infraction
+    evidence_max_age: int = 100 # evidence older than this many blocks is not accepted
+    commit_every: int = 10      # every k-th block carries a commit record (1 = every block)
+    commit_lag: int = 2         # it certifies the block this many heights earlier
+    live_window: int = 100      # commit records per liveness window (per validator)
+    min_signed_bps: int = 1000  # must appear in at least this fraction of the window
+    downtime_bps: int = 0       # stake burned on jailing (default: none, only removal)
+    jail_blocks: int = 600      # earliest unjail after this many blocks
 
     def validate(self):
         if self.epoch < 2: raise ValueError("epoch must be >= 2")
         if not 1 <= self.delay < self.epoch: raise ValueError("need 1 <= delay < epoch")
         if self.min_bond < 1: raise ValueError("min_bond must be >= 1")
         if self.max_validators < 1: raise ValueError("max_validators must be >= 1")
-        if self.unbond_delay < self.epoch + self.delay:
-            raise ValueError("unbond_delay must be >= epoch + delay (stake must stay slashable "
-                             "for as long as its voting weight can be in force)")
+        if self.evidence_max_age < 1: raise ValueError("evidence_max_age must be >= 1")
+        if self.unbond_delay < self.epoch + self.delay + self.evidence_max_age:
+            # stake unbonded at u can still vote until u + epoch + delay, and evidence of that vote
+            # may arrive evidence_max_age later: it must still be in the queue then
+            raise ValueError("unbond_delay must be >= epoch + delay + evidence_max_age")
+        for k in ("double_sign_bps", "min_signed_bps", "downtime_bps"):
+            if not 0 <= getattr(self, k) <= 10_000: raise ValueError(f"{k} must be in 0..10000")
+        if self.commit_every < 1 or self.commit_lag < 1: raise ValueError("commit_every/commit_lag must be >= 1")
+        if self.live_window < 1 or self.jail_blocks < 1: raise ValueError("live_window/jail_blocks must be >= 1")
         return self
 
     def to_dict(self): return asdict(self)
@@ -77,6 +112,26 @@ def schedule(state) -> list:    return _get(state, K_VSET, [])
 def unbonding_total(state) -> int:
     return sum(a for _h, _v, a in unbonding(state))
 
+def chain_id(state):            return _get(state, K_CHAIN, None)
+def stored_params(state):
+    d = _get(state, K_PARAMS, None)
+    return AdmissionParams.from_dict(d) if d else None
+def burned(state) -> int:       return _get(state, K_BURN, 0)
+def liveness(state) -> dict:    return _get(state, K_LIVE, {})
+def jail_info(state, addr):     return tuple(_get(state, K_JAIL + addr.encode(), [0, 0]))
+def is_jailed(state, addr) -> bool:
+    until, tomb = jail_info(state, addr)
+    return bool(until or tomb)          # `until` stays set until an UNJAIL tx clears it
+def _set_jail(state, addr, until, tomb): state._w(K_JAIL + addr.encode(), codec.encode([until, tomb]))
+
+def set_at(state, height) -> dict:
+    """The voting set in force at `height`, from the trie (covers the evidence window)."""
+    hit = None
+    for eff, s in schedule(state):
+        if eff <= height: hit = s
+    if hit is None: raise AdmissionError(f"no validator set recorded for height {height}")
+    return hit
+
 def _set_cands(state, cands): state._w(K_CANDS, codec.encode(sorted(set(cands))))
 
 
@@ -90,6 +145,7 @@ def _debit_fee_and_nonce(state, frm, nonce, need_bal, fee, fee_to):
 def apply_bond(state, frm, amount, nonce, fee, fee_to, p: AdmissionParams):
     if amount <= 0 or fee < 0: raise AdmissionError("bond amount must be positive")
     a = _debit_fee_and_nonce(state, frm, nonce, amount, fee, fee_to)
+    if jail_info(state, frm)[1]: raise AdmissionError("tombstoned for double-signing: cannot bond")
     if a["stake"] + amount < p.min_bond: raise AdmissionError("stake below min_bond")
     a["bal"] -= amount + fee; a["stake"] += amount; a["nonce"] = nonce
     state._put_acct(frm, a)
@@ -113,11 +169,106 @@ def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
         _set_cands(state, [x for x in candidates(state) if x != frm])
 
 
+def apply_unjail(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionParams):
+    if amount != 0 or fee < 0: raise AdmissionError("unjail carries no amount")
+    a = _debit_fee_and_nonce(state, frm, nonce, 0, fee, fee_to)
+    until, tomb = jail_info(state, frm)
+    if tomb: raise AdmissionError("tombstoned for double-signing: cannot unjail")
+    if not until: raise AdmissionError("not jailed")
+    if height < until: raise AdmissionError(f"jailed until height {until}")
+    if a["stake"] < p.min_bond: raise AdmissionError("stake below min_bond")
+    a["bal"] -= fee; a["nonce"] = nonce; state._put_acct(frm, a)
+    if fee:
+        f = state._get_acct(fee_to); f["bal"] += fee; state._put_acct(fee_to, f)
+    _set_jail(state, frm, 0, 0)
+
+
+# ---- accountability (V-030) ----
+def burn_bonded(state, addr, amount: int) -> int:
+    """Burn up to `amount` of addr's bonded value: stake first, then its unbonding entries (latest
+    release first). Supply falls by exactly what is burned; nothing is ever minted or paid out."""
+    left = max(0, amount)
+    a = state._get_acct(addr)
+    take = min(left, a["stake"])
+    if take:
+        a["stake"] -= take; state._put_acct(addr, a); left -= take
+        if a["stake"] == 0: _set_cands(state, [x for x in candidates(state) if x != addr])
+    if left:
+        q = unbonding(state); out = []
+        for rel, who, amt in reversed(q):
+            if who == addr and left:
+                t = min(left, amt); amt -= t; left -= t
+                if not amt: continue
+            out.append([rel, who, amt])
+        out.reverse()
+        if out != q: state._w(K_UNB, codec.encode(out))
+    done = max(0, amount) - left
+    if done:
+        state._set_supply(state.supply() - done)
+        state._w(K_BURN, codec.encode(burned(state) + done))
+    return done
+
+def evidence_error(reg, state, ev, height, p: AdmissionParams):
+    """None if `ev` may be included in the block at `height` on this state, else the reason."""
+    try:
+        _check_evidence(reg, state, ev, height, p); return None
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+
+def _check_evidence(reg, state, ev, height, p):
+    if not isinstance(ev, dict) or not isinstance(ev.get("a"), dict): raise AdmissionError("evidence: wrong fields")
+    h, v = ev["a"].get("h"), ev["a"].get("v")            # cheap state checks before any signature work
+    if not isinstance(h, int) or not height - p.evidence_max_age <= h < height:
+        raise AdmissionError("evidence outside the accepted age")
+    vset = set_at(state, h)
+    if not isinstance(v, str) or v not in vset: raise AdmissionError("evidence against a non-validator")
+    if jail_info(state, v)[1]: raise AdmissionError("already tombstoned")
+    evd.check_evidence(reg, ev, chain_id(state))
+    return v, vset[v]
+
+def commit_target(height: int, p: AdmissionParams) -> int:
+    """The height whose precommits the block at `height` must record, or 0 if it must carry none."""
+    t = height - p.commit_lag
+    return t if height % p.commit_every == 0 and t >= 1 else 0
+
+def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set:
+    """Apply a block's evidence and commit record. Raises if either is invalid, absent when required
+    or present when not. Returns the validators that must now leave the set."""
+    out = set(); h = blk.height
+    if len(blk.evidence) > evd.MAX_EVIDENCE_PER_BLOCK: raise AdmissionError("too much evidence")
+    for ev in blk.evidence:
+        v, weight = _check_evidence(reg, state, ev, h, p)
+        burn_bonded(state, v, weight * p.double_sign_bps // 10_000)
+        _set_jail(state, v, h, 1); out.add(v)            # a repeat in this block now fails the check
+    target = commit_target(h, p)
+    if not target:
+        if blk.commit: raise AdmissionError("unexpected commit record")
+    else:
+        want = next((b for x, b in _get(state, K_BIDS, []) if x == target), None)
+        vset = set_at(state, target)
+        signed = evd.check_commit(reg, blk.commit, target, want, vset, chain_id(state))
+        old = liveness(state); new = {}
+        need = -(-p.live_window * p.min_signed_bps // 10_000)          # ceil
+        for v in sorted(vset):
+            if is_jailed(state, v): continue             # on its way out: nothing more to count
+            seen, missed = old.get(v, [0, 0])
+            seen += 1; missed += v not in signed
+            if missed > p.live_window - need:            # can no longer reach the minimum
+                burn_bonded(state, v, vset[v] * p.downtime_bps // 10_000)
+                _set_jail(state, v, h + p.jail_blocks, 0); out.add(v)
+            elif seen < p.live_window:
+                new[v] = [seen, missed]                  # a full window starts afresh
+        state._w(K_LIVE, codec.encode(new))
+    state._w(K_BIDS, codec.encode((_get(state, K_BIDS, []) + [[h, bid]])[-p.commit_lag:]))
+    return out
+
+
 # ---- set selection ----
 def select(state, current: dict, p: AdmissionParams) -> dict:
     """The deterministic set function. `current` is the set most recently scheduled."""
     ranked = []
     for addr in candidates(state):
+        if is_jailed(state, addr): continue
         s = state._get_acct(addr)["stake"]
         if s >= p.min_bond: ranked.append((-s, addr))
     ranked.sort()
@@ -133,9 +284,11 @@ def select(state, current: dict, p: AdmissionParams) -> dict:
     return out
 
 
-def end_block(state, height: int, p: AdmissionParams):
-    """Run after a block's transactions: release matured unbonding, then (at an epoch boundary)
-    schedule the next set. Deterministic in (state, height, params)."""
+def end_block(state, height: int, p: AdmissionParams, removed=()):
+    """Run after a block's transactions and accountability: release matured unbonding, then schedule
+    the next set at an epoch boundary, or at once if validators were `removed`. At most one entry per
+    block, and the activation delay is constant, so effective heights are strictly increasing.
+    Deterministic in (state, height, params)."""
     q = unbonding(state)
     if q and q[0][0] <= height:
         keep = []
@@ -145,24 +298,35 @@ def end_block(state, height: int, p: AdmissionParams):
             else:
                 keep.append([rel, addr, amt])
         state._w(K_UNB, codec.encode(keep))
+    if height % p.epoch != 0 and not removed:
+        return
+    sched = schedule(state)
+    current = sched[-1][1] if sched else {}
     if height % p.epoch == 0:
-        sched = schedule(state)
-        current = sched[-1][1] if sched else {}
         new = select(state, current, p)
-        if new and new != current:
-            eff = height + p.delay
-            live = [e for e in sched if e[0] > height] or sched[-1:]   # keep the set in force + pending
-            state._w(K_VSET, codec.encode(live[-1:] + [[eff, new]]))
+    else:
+        new = {a: w for a, w in current.items() if a not in removed}
+    if new and new != current:
+        # keep every set that evidence or a commit record can still refer to, plus anything pending
+        horizon = height - max(p.evidence_max_age, p.commit_lag)
+        first = max([i for i, e in enumerate(sched) if e[0] <= horizon], default=0)
+        state._w(K_VSET, codec.encode(sched[first:] + [[height + p.delay, new]]))
 
 
-def genesis_set(state, p: AdmissionParams) -> dict:
+def genesis_set(state, p: AdmissionParams, tag: str = "") -> dict:
     """At genesis: every genesis stakeholder becomes a candidate; the initial set is the ranked
-    selection (no entry cap: there are no incumbents) effective from height 1."""
+    selection (no entry cap: there are no incumbents) effective from height 1. The chain id commits
+    to the allocations, the parameters, the first set and `tag`; use a new tag when relaunching an
+    otherwise identical genesis, so old votes cannot count on the new chain."""
     holders = [k for k in _genesis_holders(state)]
     _set_cands(state, holders)
     s = select(state, {}, p)
     if not s: raise ValueError("admission genesis: no account has stake >= min_bond")
     state._w(K_VSET, codec.encode([[1, s]]))
+    state._w(K_PARAMS, codec.encode(p.to_dict()))
+    state._w(K_GSUP, codec.encode(state.supply()))
+    state._w(K_CHAIN, codec.encode(hashlib.sha256(
+        codec.encode(["cairn-chain-v1", tag, state.root()])).hexdigest()))
     return s
 
 def _genesis_holders(state):

@@ -34,6 +34,7 @@ class Node:
         self.policy = policy or self._policy_from_meta()
         a = self._meta("admission", None)                  # V-031: on-chain admission, fixed at genesis
         self.admission = adm.AdmissionParams.from_dict(a) if a else None
+        self.chain_id = adm.chain_id(self.state) if self.admission else None   # bound into votes (V-058)
         if self.admission is not None:
             self.adopt_set_for(self.height() + 1)
 
@@ -96,8 +97,10 @@ class Node:
     def finalized_height(self): return self._meta("final_h", 0)
 
     # ---- genesis ----
-    def genesis(self, allocations: list[tuple], admission: "adm.AdmissionParams | None" = None):
-        """`admission`: enable on-chain validator admission (V-031). The parameters are fixed in the
+    def genesis(self, allocations: list[tuple], admission: "adm.AdmissionParams | None" = None,
+                tag: str = ""):
+        """`tag`: distinguishes relaunches of an identical genesis (enters the chain id).
+        `admission`: enable on-chain validator admission (V-031). The parameters are fixed in the
         genesis record, and the initial set is computed from the genesis stakes, not supplied."""
         if self.height() != 0: return
         total = sum(bal + stake for _, bal, stake in allocations)
@@ -115,8 +118,8 @@ class Node:
         hist = None
         if admission is not None:
             admission.validate()
-            first = adm.genesis_set(self.state, admission)
-            self.admission = admission
+            first = adm.genesis_set(self.state, admission, tag)
+            self.admission = admission; self.chain_id = adm.chain_id(self.state)
             self.db.execute("INSERT INTO meta(k,v) VALUES('admission',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                             (codec.encode(admission.to_dict()),))
             self.db.commit()                               # genesis is idempotent (height 0 re-runs)
@@ -264,7 +267,15 @@ class Node:
         n.db.commit()
         n.state = State()
         n._load()
+        g = adm._get(n.state, adm.K_GSUP, None)
+        if g is not None: n._set_meta("genesis_supply", g)   # else the node cannot know the issuance schedule
         n.policy = n.policy or n._policy_from_meta()
+        p = adm.stored_params(n.state)
+        if p is not None:                                # admission chain: rules, chain id and sets
+            n.admission = p; n.chain_id = adm.chain_id(n.state)          # all come from the state
+            n._set_meta("admission", p.to_dict())
+            n._set_meta("vset_transitions", [[e[0], dict(e[1])] for e in adm.schedule(n.state)])
+            n.adopt_set_for(height + 1)
         # V-010: a snapshot's supply must satisfy cap + scheduled ceiling, AND the loaded
         # state must actually hash to the claimed root (checked by caller via recover_and_verify).
         if n.policy is not None:

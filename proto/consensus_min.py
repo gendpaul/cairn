@@ -14,18 +14,19 @@ remains research). No randomness beacon is assumed secure here (see report).
 from __future__ import annotations
 import hashlib
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from . import codec
 from .crypto_core import SuiteRegistry, address
 from .txmodel import State
 from . import admission as adm
+from .evidence import block_id
 
 
 @dataclass
 class Tx:
     frm: str; to: str; amount: int; nonce: int; fee: int
     suite_id: int; pubkey: bytes; sig: bytes = b""
-    kind: str = adm.KIND_TRANSFER        # transfer | bond | unbond (V-031)
+    kind: str = adm.KIND_TRANSFER        # transfer | bond | unbond | unjail (V-031/V-030)
     def signing_bytes(self):
         d = {"frm": self.frm, "to": self.to, "amount": self.amount,
              "nonce": self.nonce, "fee": self.fee}
@@ -89,6 +90,8 @@ def apply_tx(reg, state: State, tx: Tx, height: int, fee_to: str, admission=None
         adm.apply_bond(state, tx.frm, tx.amount, tx.nonce, tx.fee, fee_to, admission)
     elif tx.kind == adm.KIND_UNBOND:
         adm.apply_unbond(state, tx.frm, tx.amount, tx.nonce, tx.fee, fee_to, height, admission)
+    elif tx.kind == adm.KIND_UNJAIL:
+        adm.apply_unjail(state, tx.frm, tx.amount, tx.nonce, tx.fee, fee_to, height, admission)
     else:
         raise ValueError(f"unknown tx kind {tx.kind!r}")
 
@@ -98,6 +101,8 @@ class Block:
     height: int; parent_root: bytes; proposer: str; reward: int
     txs: list = field(default_factory=list)
     new_root: bytes = b""
+    commit: list = field(default_factory=list)      # precommits of an earlier block (V-030 liveness)
+    evidence: list = field(default_factory=list)    # double-sign evidence (V-030)
 
 
 def proposer_for(height: int, validators: list[str]) -> str:
@@ -133,9 +138,18 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
         if not verify_tx(reg, tx):
             raise ValueError("invalid signature / address mismatch")
         apply_tx(reg, state, tx, blk.height, blk.proposer, admission)
-    # 3) end of block: unbonding releases and (at an epoch boundary) the next validator set
-    if admission is not None:
-        adm.end_block(state, blk.height, admission)
+    if admission is None:
+        if blk.commit or blk.evidence:
+            raise ValueError("commit/evidence are not enabled on this chain")
+        return
+    # 3) accountability (V-030). After the txs, so building a block (which trial-applies txs on the
+    #    parent state) and executing it see the same state; before the unbonding release, so evidence
+    #    still reaches stake maturing in this very block.
+    if blk.new_root:
+        blk = replace(blk, new_root=b"")             # the voted id is that of the pre-execution form
+    removed = adm.process_accountability(reg, state, blk, block_id(blk), admission)
+    # 4) end of block: unbonding releases and the next validator set
+    adm.end_block(state, blk.height, admission, removed)
 
 
 class FinalityTracker:

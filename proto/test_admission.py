@@ -25,7 +25,10 @@ from .p2p import tx_to_dict, tx_from_dict, block_to_dict
 from .txmodel import StateError
 
 reg = SuiteRegistry()
-P = AdmissionParams(epoch=4, delay=2, min_bond=100, max_validators=10, unbond_delay=8)
+# commit_every is out of reach: these tests build blocks by hand, and commit records (V-030) have their
+# own suite, test_slashing. TestLiveAdmission runs with the default records.
+P = AdmissionParams(epoch=4, delay=2, min_bond=100, max_validators=10, unbond_delay=8, evidence_max_age=2,
+                    commit_every=10**6)
 
 
 def _keys(n):
@@ -226,7 +229,7 @@ class TestAdmissionRules(unittest.TestCase):
             self.assertEqual(set(n.validators), {v[0] for v in VALS})
 
     def test_max_validators_ranking_is_deterministic(self):
-        p = AdmissionParams(epoch=4, delay=2, min_bond=100, max_validators=5, unbond_delay=8)
+        p = AdmissionParams(epoch=4, delay=2, min_bond=100, max_validators=5, unbond_delay=8, evidence_max_age=2)
         with tempfile.TemporaryDirectory() as d:
             n = _node(d, "a.db", admission=p)
             _advance(n, 1, [_tx(USERS[0], 110, 1, kind="bond")])
@@ -262,12 +265,12 @@ class TestSyncAcrossOnChainTransition(unittest.TestCase):
     against the set in force at that height; a certificate from the outgoing set is refused."""
     KEYS = {k[0]: k for k in VALS + USERS}
 
-    def _cert(self, h, bid, signers):
+    def _cert(self, h, bid, signers, chain):
         out = []
         for a in signers:
             k = self.KEYS[a]
             out.append({"h": h, "r": 0, "s": PRECOMMIT, "b": bid, "v": a, "pk": k[1].hex(),
-                        "sig": reg.sign(SUITE, "vote", k[2], vote_bytes(h, 0, PRECOMMIT, bid)).hex()})
+                        "sig": reg.sign(SUITE, "vote", k[2], vote_bytes(h, 0, PRECOMMIT, bid, chain)).hex()})
         return out
 
     def test_sync(self):
@@ -279,7 +282,7 @@ class TestSyncAcrossOnChainTransition(unittest.TestCase):
                 blk = _block(src, plan.get(h, []))
                 pre = Block(blk.height, blk.parent_root, blk.proposer, blk.reward, blk.txs)
                 bid = block_id(pre)
-                items.append((pre, self._cert(h, bid, list(src.validator_set_at(h)))))
+                items.append((pre, self._cert(h, bid, list(src.validator_set_at(h)), src.chain_id)))
                 src.apply_block(blk)
             self.assertIn(USERS[0][0], src.validator_set_at(6)); self.assertNotIn(VALS[3][0], src.validator_set_at(6))
             dst = _node(d, "dst.db")
@@ -289,9 +292,9 @@ class TestSyncAcrossOnChainTransition(unittest.TestCase):
             # an outgoing-set certificate for a post-transition height is refused
             blk7 = items[6][0]
             signers = [VALS[1][0], VALS[2][0], VALS[3][0]]            # >2/3 of the OLD set only
-            old = self._cert(7, block_id(blk7), signers)
-            self.assertTrue(verify_finality_cert(7, block_id(blk7), old, dst.validator_set_at(5), reg))
-            self.assertFalse(verify_finality_cert(7, block_id(blk7), old, dst.validator_set_at(7), reg))
+            old = self._cert(7, block_id(blk7), signers, dst.chain_id)
+            self.assertTrue(verify_finality_cert(7, block_id(blk7), old, dst.validator_set_at(5), reg, dst.chain_id))
+            self.assertFalse(verify_finality_cert(7, block_id(blk7), old, dst.validator_set_at(7), reg, dst.chain_id))
 
 
 class TestLiveAdmission(unittest.TestCase):
@@ -299,7 +302,7 @@ class TestLiveAdmission(unittest.TestCase):
     admitted by the chain; genesis validator v3 unbonds and is removed by the chain. Nothing outside
     the chain tells any node about either change."""
     def test_live(self):
-        p = AdmissionParams(epoch=20, delay=2, min_bond=100, max_validators=10, unbond_delay=60)
+        p = AdmissionParams(epoch=20, delay=2, min_bond=100, max_validators=10, unbond_delay=60, evidence_max_age=30)
         keys = VALS + [USERS[2]]
         ports = [7860 + i for i in range(5)]
 

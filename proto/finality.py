@@ -13,34 +13,42 @@ from .bft_net import vote_bytes, SUITE, block_id
 from .p2p import block_from_dict
 
 
-def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, reg) -> bool:
-    """True iff cert_votes is a valid >2/3 precommit QC for `bid` at `height` under `vset_stakes`.
-    Each vote dict: {h,r,s,b,v,pk,sig}. Dedup by validator; only validators in the set count;
-    each signature independently verified over the canonical precommit preimage."""
+def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, reg,
+                         chain=None) -> bool:
+    """True iff cert_votes contains a >2/3 precommit quorum for `bid` at `height` under `vset_stakes`,
+    ALL IN ONE ROUND. Each vote dict: {h,r,s,b,v,pk,sig}. Dedup by validator; only validators in the
+    set count; each signature independently verified over the canonical precommit preimage.
+
+    V-055: the round requirement was missing. Precommits for B from different rounds do not show that
+    B was decided: their signers may have unlocked since and finalized another block. Under an
+    adversarial network they can exist for a block that lost, with every validator honest."""
     total = sum(vset_stakes.values())
     if total <= 0:
         return False
     if not isinstance(cert_votes, list) or len(cert_votes) > 2 * len(vset_stakes):
         return False                                     # V-041: bound work on oversized certificates
-    seen = {}; tried = set()
+    rounds = {}                                          # round -> {validator: vote}, first one wins
     for m in cert_votes:
-        v = m.get("v")
-        if v not in vset_stakes or v in seen or v in tried:
-            continue                                     # unknown, duplicate, or already-failed validator
-        tried.add(v)                                     # (at most ONE signature check per validator)
+        if not isinstance(m, dict): continue
+        v, r = m.get("v"), m.get("r")
+        if not isinstance(v, str) or v not in vset_stakes or not isinstance(r, int): continue
         if m.get("s") != PRECOMMIT or m.get("h") != height or m.get("b") != bid:
             continue                                     # wrong step/height/block
+        rounds.setdefault(r, {}).setdefault(v, m)
+    # at most one round can hold a quorum worth checking: the one claiming the most stake. This keeps
+    # the V-041 bound of ONE signature check per validator.
+    best = max(rounds, key=lambda r: sum(vset_stakes[v] for v in rounds[r]), default=None)
+    if best is None: return False
+    ok = 0
+    for v, m in rounds[best].items():
         try:
             pk = bytes.fromhex(m["pk"])
-            if address(SUITE, pk) != v:
-                continue                                 # pubkey must match the claimed validator
-            if not reg.verify(SUITE, "vote", pk, vote_bytes(m["h"], m["r"], PRECOMMIT, m["b"]),
-                              bytes.fromhex(m["sig"])):
-                continue                                 # signature invalid
+            if address(SUITE, pk) == v and reg.verify(SUITE, "vote", pk,
+                    vote_bytes(height, best, PRECOMMIT, bid, chain), bytes.fromhex(m["sig"])):
+                ok += vset_stakes[v]
         except Exception:
             continue
-        seen[v] = vset_stakes[v]
-    return sum(seen.values()) * 3 > total * 2            # STRICTLY > 2/3
+    return ok * 3 > total * 2                            # STRICTLY > 2/3
 
 
 def incremental_sync(node, items, vset_by_height, reg) -> int:
@@ -54,7 +62,8 @@ def incremental_sync(node, items, vset_by_height, reg) -> int:
         if blk.height != node.height() + 1:
             break                                        # must be contiguous
         vset = vset_by_height(blk.height)
-        if not verify_finality_cert(blk.height, block_id(blk), cert, vset, reg):
+        if not verify_finality_cert(blk.height, block_id(blk), cert, vset, reg,
+                                    getattr(node, "chain_id", None)):
             break                                        # unverified certificate -> refuse
         if hasattr(node, "adopt_set_for"):
             node.adopt_set_for(blk.height)               # V-031: historical set for proposer check

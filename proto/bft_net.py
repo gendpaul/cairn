@@ -19,16 +19,11 @@ from .bft import Engine, Proposal, Vote, QC, PROPOSE, PREVOTE, PRECOMMIT, COMMIT
 from .consensus_min import Block, Tx, verify_tx, overlay, apply_tx
 from .node import Node
 from .p2p import tx_from_dict, tx_to_dict, block_to_dict, block_from_dict
+from . import admission as adm
+from .evidence import (SUITE, vote_bytes, proposal_bytes, block_id, verify_sig, strict_vote,
+                       make_evidence, MAX_EVIDENCE_PER_BLOCK)
 
-SUITE = 0x0001
 STEP_RANK = {PREVOTE: 1, PRECOMMIT: 2}
-
-
-def vote_bytes(height, rnd, step, block_hash):
-    return codec.encode({"h": height, "r": rnd, "s": step, "b": block_hash or ""})
-
-def block_id(blk: Block) -> str:
-    return hashlib.sha256(codec.encode(block_to_dict(blk))).hexdigest()[:24]
 
 
 class RawFrame(Mapping):
@@ -152,6 +147,14 @@ class ConsensusValidator:
         self.finalized = {}                              # height -> (block_id, latency)
         self.fin_txs = 0                                 # count of finalized transactions
         self.slashable = []
+        # V-030 accountability. `_votes`: every distinct vote of the last VOTE_KEEP heights (late votes
+        # included), for commit records and double-sign detection. `_evpool`: offender -> evidence not
+        # yet in a block (one per offender: the first one tombstones the key), persisted across restarts.
+        self.chain = getattr(node, "chain_id", None)
+        self._votes = {}; self._vsets = {}
+        lag = node.admission.commit_lag if node.admission is not None else 0
+        self.VOTE_KEEP = 8 + lag     # heights of votes retained for evidence and commit records
+        self._evpath = node.path + ".evidence"; self._evpool = self._load_evidence()
         self.round_deadline = 0
         self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
                       "evidence": 0, "bad_sig": 0, "recv": 0, "peers": 0,
@@ -272,13 +275,120 @@ class ConsensusValidator:
             except asyncio.QueueFull: self.stats["bcast_drops"] += 1   # bounded: drop under backpressure
 
     # ---------- signing ----------
-    def _sign_vote(self, rnd, step, bh):
-        return self.reg.sign(SUITE, "vote", self.sk, vote_bytes(self.node.height() + 1, rnd, step, bh))
+    VOTES_PER_VALIDATOR = 64     # per height: bounds memory against a validator signing many rounds
+
+    def _sign_vote(self, rnd, step, bh, height=None):
+        h = self.node.height() + 1 if height is None else height
+        return self.reg.sign(SUITE, "vote", self.sk, vote_bytes(h, rnd, step, bh, self.chain))
     def _verify_vote(self, m) -> bool:
-        pk = bytes.fromhex(m["pk"])
-        if address(SUITE, pk) != m["v"]: return False
-        return self.reg.verify(SUITE, "vote", pk, vote_bytes(m["h"], m["r"], m["s"], m["b"] or ""),
-                               bytes.fromhex(m["sig"]))
+        if m["b"] == "" or m["s"] not in STEP_RANK: return False     # NIL is null on the wire, only
+        return verify_sig(self.reg, m["v"], m["pk"],
+                          vote_bytes(m["h"], m["r"], m["s"], m["b"], self.chain), m["sig"])
+
+    def _known_validator(self, v, h) -> bool:
+        """Is v a validator now, or in the set in force at the (recent) height h? Votes and proposals
+        around a set change may come from a validator that just left or is just joining."""
+        if v in self.stakes: return True
+        cur = self.node.height()
+        if self.node.admission is None or not isinstance(h, int) or abs(h - cur) > self.VOTE_KEEP:
+            return False
+        if h not in self._vsets: self._vsets[h] = self.node.validator_set_at(h)
+        return v in self._vsets[h]
+
+    # ---------- accountability (V-030) ----------
+    def _note_vote(self, m):
+        """Retain a verified vote; return new evidence if it conflicts with one we hold."""
+        if self.node.admission is None: return None
+        h = m["h"]; cur = self.node.height() + 1
+        if not cur - self.VOTE_KEEP < h <= cur: return None
+        d = self._votes.setdefault(h, {}); k = (m["v"], m["r"], m["s"])
+        old = d.get(k)
+        if old is None:
+            if sum(1 for x in d if x[0] == m["v"]) < self.VOTES_PER_VALIDATOR: d[k] = m
+            return None
+        if old["b"] == m["b"]: return None
+        return make_evidence(old, m)
+
+    def _pool_evidence(self, ev, q=None) -> bool:
+        """Validate evidence against our state and keep it. True if it is new to us (so: relay it)."""
+        if self.node.admission is None: return False
+        try: v, h = ev["a"]["v"], ev["a"]["h"]
+        except Exception: v = h = None
+        if v in self._evpool: return False
+        at = max(self.node.height(), h if isinstance(h, int) and h <= self.node.height() + 1 else 0) + 1
+        err = adm.evidence_error(self.reg, self.node.state, ev, at, self.node.admission)
+        if err:
+            self.stats["ev_rejected"] = self.stats.get("ev_rejected", 0) + 1
+            if "signature" in err: self._penalize(q, 25, "bad_evidence")    # never true of an honest relay
+            return False
+        self._evpool[v] = ev; self._save_evidence()
+        self.stats["ev_pooled"] = self.stats.get("ev_pooled", 0) + 1
+        return True
+
+    def _load_evidence(self) -> dict:
+        try:
+            with open(self._evpath) as f: return {e["a"]["v"]: e for e in json.load(f)}
+        except Exception: return {}
+
+    def _save_evidence(self):
+        try:
+            with open(self._evpath + ".tmp", "w") as f: json.dump(list(self._evpool.values()), f)
+            os.replace(self._evpath + ".tmp", self._evpath)
+        except Exception: self.stats["ev_save_fail"] = self.stats.get("ev_save_fail", 0) + 1
+
+    def _prune_evidence(self):
+        """After a block: drop evidence that can no longer be included (punished or expired)."""
+        p = self.node.admission; h = self.node.height() + 1
+        drop = [v for v, e in self._evpool.items() if e["a"]["h"] < h - p.evidence_max_age
+                or adm.jail_info(self.node.state, v)[1]]
+        if drop:
+            for v in drop: del self._evpool[v]
+            self._save_evidence()
+
+    def _select_evidence(self, height) -> list:
+        out = []
+        for v in sorted(self._evpool):
+            if len(out) >= MAX_EVIDENCE_PER_BLOCK: break
+            if adm.evidence_error(self.reg, self.node.state, self._evpool[v], height, self.node.admission) is None:
+                out.append(self._evpool[v])
+        return out
+
+    def _commit_record(self, height):
+        """The commit record the block at `height` must carry: [] if none, None if we cannot supply
+        it. Prefers the round with a quorum and every vote we hold for it, late ones included, so slow
+        validators are credited. Falls back to the stored certificate (after a restart or sync)."""
+        t = adm.commit_target(height, self.node.admission)
+        if not t: return []
+        bid = next((b for x, b in adm._get(self.node.state, adm.K_BIDS, []) if x == t), None)
+        vset = self.node.validator_set_at(t); rounds = {}
+        votes = list(self._votes.get(t, {}).values())
+        if self.certstore is not None:
+            row = self.certstore.get(t)
+            if row and row["bid"] == bid: votes += row["cert"]
+        for m in votes:
+            if m["s"] == PRECOMMIT and m["b"] == bid and m["v"] in vset:
+                rounds.setdefault(m["r"], {})[m["v"]] = strict_vote(m)
+        best = max(rounds.values(), key=lambda d: sum(vset[v] for v in d), default={})
+        if sum(vset[v] for v in best) * 3 <= sum(vset.values()) * 2: return None
+        return [best[v] for v in sorted(best)]
+
+    async def _resend_commit_votes(self):
+        """Restart recovery. If a block needs a commit record that no running node holds any more (all
+        of them lost power, and with it the unsynced certificate store), no valid block can be
+        proposed. Every validator's own precommit IS durable, in its signing log, so when a round fails
+        at such a height each validator signs that same vote again and gossips it."""
+        e = self.engine
+        if self.node.admission is None or self.halted or e is None: return
+        t = adm.commit_target(e.height, self.node.admission)
+        if not t or self.me not in self.node.validator_set_at(t): return
+        for (h, r, s), b in list(self.guard.signed.items()):
+            if h == t and s == PRECOMMIT and b:
+                vm = self._vote_msg(h, r, s, b); vm["again"] = e.round      # distinct bytes: not deduplicated
+                self._note_vote(vm); await self._bcast(vm)
+
+    def _vote_msg(self, h, r, s, b):
+        return {"t": "vote", "h": h, "r": r, "s": s, "b": b, "v": self.me, "pk": self.pk.hex(),
+                "sig": self._sign_vote(r, s, b, h).hex()}
 
     # ---------- height lifecycle ----------
     def _adopt_scheduled_set(self, h):
@@ -297,7 +407,11 @@ class ConsensusValidator:
         h = self.node.height() + 1
         self._adopt_scheduled_set(h)
         self._t_height_start = time.monotonic()
-        self.engine = Engine(self.me, h, self.stakes)
+        self.engine = Engine(self.me, h, self.stakes, weighted=self.node.admission is not None)
+        self._vsets = {}
+        if self.node.admission is not None:
+            for k in [k for k in self._votes if k <= h - self.VOTE_KEEP]: del self._votes[k]
+            if self._evpool: self._prune_evidence()
         self.signed_pv = {}                              # QC evidence is per-height
         self.signed_pc = {}                              # finality-cert evidence is per-height
         # bound memory: drop stale candidate blocks, timing marks, finalized window, guard, dedup
@@ -330,6 +444,8 @@ class ConsensusValidator:
             self.stats["round_changes"] = self.stats.get("round_changes", 0) + 1
             self.round_deadline = time.monotonic() + self.round_timeout
             self._propose_if_proposer()
+            if self.node.admission is not None and e.round >= 1:
+                asyncio.ensure_future(self._resend_commit_votes())
 
     def _propose_if_proposer(self):
         """If we are the proposer for the engine's current round and awaiting a proposal, build a
@@ -345,9 +461,21 @@ class ConsensusValidator:
                     self._paced_for = e.height
                     asyncio.get_running_loop().call_later(wait, self._paced_propose, e.height)
                 return
-        blk = Block(e.height, self.node.stored_root(), self.me,
-                    reward=self.node.policy.permitted_reward(e.height), txs=self._select_txs())
-        bid = block_id(blk); self.blocks[bid] = blk
+        commit = []; evid = []
+        if self.node.admission is not None:
+            commit = self._commit_record(e.height)
+            if commit is None:                           # cannot build a valid block: let the round pass
+                self.stats["prop_no_commit"] = self.stats.get("prop_no_commit", 0) + 1; return
+            evid = self._select_evidence(e.height)
+        mk = lambda txs, ev: Block(e.height, self.node.stored_root(), self.me,
+                                   reward=self.node.policy.permitted_reward(e.height), txs=txs,
+                                   commit=commit, evidence=ev)
+        blk = mk(self._select_txs(), evid); bid = block_id(blk)
+        if evid and not self._proposal_valid(bid, blk):  # never let bad evidence cost us the slot
+            self.stats["prop_self_invalid"] = self.stats.get("prop_self_invalid", 0) + 1
+            self._evpool.clear(); self._save_evidence()
+            blk = mk(self._select_txs(), []); bid = block_id(blk)
+        self.blocks[bid] = blk
         e.propose(bid)
 
     def _paced_propose(self, h):
@@ -367,7 +495,10 @@ class ConsensusValidator:
                 if blk is not None:
                     self.stats["proposals"] += 1
                     msg = {"t": "prop", "r": m.round, "bid": m.block_hash,
-                           "blk": block_to_dict(blk), "v": self.me, "vr": m.valid_round}
+                           "blk": block_to_dict(blk), "v": self.me, "vr": m.valid_round,
+                           "pk": self.pk.hex(),          # V-054: proposals are signed
+                           "sig": self.reg.sign(SUITE, "vote", self.sk, proposal_bytes(
+                               blk.height, m.round, m.block_hash, m.valid_round, self.chain)).hex()}
                     if m.valid_round >= 0 and m.qc is not None:
                         # attach the SIGNED prevotes backing the QC so receivers verify it (V-022)
                         sigs = [self.signed_pv[(m.qc.round, v, m.qc.block_hash)] for v in m.qc.voters
@@ -397,10 +528,9 @@ class ConsensusValidator:
             # record-before-sign order is what makes the guard restart-safe). Previously the error
             # escaped into the connection handler and silently dropped the peer connection.
             self._storage_halt("vote_log_write_failed", ex); return
-        sig = self._sign_vote(v.round, v.step, bh)
         self.stats["prevotes" if v.step == PREVOTE else "precommits"] += 1
-        vm = {"t": "vote", "h": self.engine.height, "r": v.round, "s": v.step,
-              "b": bh, "v": self.me, "pk": self.pk.hex(), "sig": sig.hex()}
+        vm = self._vote_msg(self.engine.height, v.round, v.step, bh)
+        self._note_vote(vm)
         if v.step == PREVOTE and bh:
             self.signed_pv[(v.round, self.me, bh)] = vm   # retain own signed prevote for QC evidence
         elif v.step == PRECOMMIT and bh:
@@ -684,8 +814,25 @@ class ConsensusValidator:
                 return                                     # never relay an unverifiable tx
             self.mempool[(tx.frm, tx.nonce)] = tx
             await self._bcast(RawFrame(t, bytes(raw)), exclude=q); return
+        if t == "evid":
+            # relayed only if it is valid on our own state and new, so it cannot be used for flooding
+            if self._pool_evidence(m.get("e"), q): await self._bcast(RawFrame(t, bytes(raw)), exclude=q)
+            return
         if t == "prop":
-            blk = block_from_dict(m["blk"]); self.blocks[m["bid"]] = blk
+            blk = block_from_dict(m["blk"])
+            if not self._known_validator(m["v"], blk.height): return
+            # V-053: the id must be the hash of the body that came with it. Votes and certificates name
+            # only the id; unchecked, any peer could attach another body to an honest id and the nodes
+            # would finalize one id with different contents. V-054: and the proposer must have signed
+            # it; unsigned, any peer could fill the proposer's slot before the proposer did.
+            if blk.new_root or block_id(blk) != m["bid"]:
+                self.stats["prop_bad_id"] = self.stats.get("prop_bad_id", 0) + 1
+                self._penalize(q, 25, "prop_bad_id"); return
+            if not verify_sig(self.reg, m["v"], m.get("pk"), proposal_bytes(
+                    blk.height, m["r"], m["bid"], m.get("vr", -1), self.chain), m.get("sig")):
+                self.stats["prop_bad_sig"] = self.stats.get("prop_bad_sig", 0) + 1
+                self._penalize(q, 25, "prop_bad_sig"); return
+            self.blocks[m["bid"]] = blk
             if self.engine and blk.height != self.engine.height:
                 k = "drop_prop_future" if blk.height > self.engine.height else "drop_prop_past"
                 self.stats[k] = self.stats.get(k, 0) + 1          # V-035 instrumentation
@@ -707,16 +854,19 @@ class ConsensusValidator:
                 await self._pump_engine()
             await self._bcast(RawFrame(t, bytes(raw)), exclude=q); return
         if t == "vote":
-            if m["v"] not in self.stakes: return
+            if not self._known_validator(m["v"], m["h"]): return
             if not self._verify_vote(m):
                 self.stats["bad_sig"] += 1
                 self._penalize(q, 25, "bad_sig"); return   # authenticated votes only
+            ev = self._note_vote(m)                        # V-030: late (past-height) votes count too
+            if ev is not None and self._pool_evidence(ev):
+                await self._bcast({"t": "evid", "e": ev})
             if self.engine and m["h"] != self.engine.height:
                 k = "drop_vote_future" if m["h"] > self.engine.height else "drop_vote_past"
                 self.stats[k] = self.stats.get(k, 0) + 1          # V-035 instrumentation
                 if m["h"] < self.engine.height:
                     self._serve_lagging(q, m["h"])                # V-038: sender is stuck behind us
-            if self.engine and m["h"] == self.engine.height:
+            if self.engine and m["h"] == self.engine.height and m["v"] in self.stakes:
                 if m["s"] == PREVOTE and m["b"]:
                     # V-042: key by (round, validator, BLOCK). Keyed by (round, validator), an
                     # equivocator's second vote overwrote the first, silently stripping a vote

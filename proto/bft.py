@@ -27,6 +27,23 @@ def vset_id(stakes: dict) -> str:
     return hashlib.sha256(s.encode()).hexdigest()[:16]
 
 
+_PHI64 = 0x9E3779B97F4A7C15                  # 2^64 / golden ratio
+
+def weighted_proposer(stakes: dict, k: int) -> str:
+    """Stake-weighted deterministic proposer for slot k = height + round (V-056).
+    The golden-ratio sequence k*phi mod 1 is evenly spread, so over any run of N slots a validator
+    gets its stake share of them to within a few slots. There is no randomness to grind, and it is
+    stateless (nothing to sync). Consecutive slots are 0.382 of the stake apart, so a validator below
+    that share is never the proposer of two consecutive rounds."""
+    total = sum(stakes.values())
+    if total <= 0: raise ValueError("empty validator set")
+    x = (((k * _PHI64) & 0xFFFFFFFFFFFFFFFF) * total) >> 64
+    for v in sorted(stakes):
+        x -= stakes[v]
+        if x < 0: return v
+    raise AssertionError("unreachable")
+
+
 @dataclass(frozen=True)
 class QC:
     """Prevote quorum certificate: evidence that >2/3 stake prevoted `block_hash` at `round`.
@@ -46,8 +63,9 @@ class Vote:
 
 class Engine:
     """One validator's consensus state machine for a single height."""
-    def __init__(self, me: str, height: int, stakes: dict[str, int]):
+    def __init__(self, me: str, height: int, stakes: dict[str, int], weighted: bool = False):
         self.me = me; self.height = height; self.stakes = dict(stakes)
+        self.weighted = weighted             # stake-weighted proposer slots (chains with admission)
         self.total = sum(stakes.values()); self.vset = vset_id(self.stakes)
         self.round = 0; self.step = PROPOSE
         self.locked_value = NIL; self.locked_round = -1
@@ -66,6 +84,7 @@ class Engine:
     def _two_thirds(self, s): return s * 3 > self.total * 2     # STRICTLY > 2/3 (safety: quorums must overlap in >1/3)
 
     def proposer(self, rnd: int) -> str:
+        if self.weighted: return weighted_proposer(self.stakes, self.height + rnd)
         vs = sorted(self.stakes)
         return vs[(self.height + rnd) % len(vs)]
 

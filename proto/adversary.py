@@ -41,14 +41,14 @@ class AdversaryValidator(ConsensusValidator):
         if self.mode == "lag":
             await asyncio.sleep(self.lag_s)
             return await super()._emit_vote(v)
-        if self.mode == "equivocate" and v.block_hash:
+        if self.mode == "equivocate" and v.block_hash and self.me in self.stakes:
             # craft TWO conflicting signed votes for the SAME (h,r,s); send to disjoint peer halves.
             h = self.engine.height
             real = v.block_hash
-            fake = ("dead" * 6)[:24]                    # a different, bogus block id
+            fake = "dead" * 16                   # a different, bogus block id
             self.stats["prevotes" if v.step == PREVOTE else "precommits"] += 1
             for bh, parity in ((real, 0), (fake, 1)):
-                sig = self.reg.sign(SUITE, "vote", self.sk, vote_bytes(h, v.round, v.step, bh))
+                sig = self.reg.sign(SUITE, "vote", self.sk, vote_bytes(h, v.round, v.step, bh, self.chain))
                 vm = {"t": "vote", "h": h, "r": v.round, "s": v.step, "b": bh,
                       "v": self.me, "pk": self.pk.hex(), "sig": sig.hex()}
                 await self._bcast_subset(vm, parity)
@@ -78,7 +78,7 @@ class AdversaryValidator(ConsensusValidator):
         h = self.node.height() + 1
         from .bft import Engine
         import time as _t
-        self.engine = Engine(self.me, h, self.stakes)
+        self.engine = Engine(self.me, h, self.stakes, weighted=self.node.admission is not None)
         self.signed_pv = {}; self.signed_pc = {}
         self.engine.start_round(0)
         self._t_round_start[h] = _t.perf_counter()
