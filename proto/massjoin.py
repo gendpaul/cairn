@@ -185,6 +185,8 @@ class _StubNode:
     """Just enough of Node for a load-only client: a height counter."""
     def __init__(self, path, stakes):
         self.path = path; self.h = 0; self.validators = dict(stakes)
+        self.admission = None                              # load-only: no bond/unbond
+    def block_error(self, blk): return None                # load-only: never verifies (never votes)
     def height(self): return self.h
     def finalized_height(self): return self.h
     def _meta(self, k, default=None): return default

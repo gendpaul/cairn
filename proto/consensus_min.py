@@ -12,27 +12,85 @@ remains research). No randomness beacon is assumed secure here (see report).
   - explicit safety/liveness assumptions documented in INTEGRATED_CONSENSUS_REPORT.md
 """
 from __future__ import annotations
+import hashlib
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from . import codec
 from .crypto_core import SuiteRegistry, address
 from .txmodel import State
+from . import admission as adm
 
 
 @dataclass
 class Tx:
     frm: str; to: str; amount: int; nonce: int; fee: int
     suite_id: int; pubkey: bytes; sig: bytes = b""
+    kind: str = adm.KIND_TRANSFER        # transfer | bond | unbond (V-031)
     def signing_bytes(self):
-        return codec.encode({"frm": self.frm, "to": self.to, "amount": self.amount,
-                             "nonce": self.nonce, "fee": self.fee})
+        d = {"frm": self.frm, "to": self.to, "amount": self.amount,
+             "nonce": self.nonce, "fee": self.fee}
+        if self.kind != adm.KIND_TRANSFER:
+            d["kind"] = self.kind        # transfers keep their RC2 preimage byte-for-byte; any other
+        return codec.encode(d)           # kind signs a different preimage (no cross-kind replay)
 
 def sign_tx(reg: SuiteRegistry, tx: Tx, sk: bytes) -> Tx:
     tx.sig = reg.sign(tx.suite_id, "tx", sk, tx.signing_bytes()); return tx
 
+_VERIFIED: "OrderedDict[bytes, bool]" = OrderedDict()   # bounded memo of signature checks
+_VERIFIED_CAP = 100_000
+
 def verify_tx(reg: SuiteRegistry, tx: Tx) -> bool:
+    if tx.kind not in adm.KINDS:
+        return False
     if address(tx.suite_id, tx.pubkey) != tx.frm:      # address must bind the pubkey
         return False
-    return reg.verify(tx.suite_id, "tx", tx.pubkey, tx.signing_bytes(), tx.sig)
+    # V-052: blocks are now executed twice (trial before voting, then for real) and txs are
+    # checked on mempool entry. A positive result is memoised by the hash of everything the check
+    # covers, so each signature is verified once. Only successes are cached; nothing negative is.
+    key = hashlib.sha256(bytes([tx.suite_id & 0xFF]) + tx.pubkey + tx.signing_bytes() + tx.sig).digest()
+    if key in _VERIFIED:
+        return True
+    ok = reg.verify(tx.suite_id, "tx", tx.pubkey, tx.signing_bytes(), tx.sig)
+    if ok:
+        _VERIFIED[key] = True
+        while len(_VERIFIED) > _VERIFIED_CAP:
+            try: _VERIFIED.popitem(last=False)
+            except KeyError: break
+    return ok
+
+
+class _OverlayTree:
+    """Read-through, write-buffered view of a JMT: trial execution without touching the real
+    state (V-052). Only get/update are needed by block execution; root() is never computed here."""
+    def __init__(self, base): self._b = base; self._w = {}
+    def get(self, key):
+        v = self._w.get(key)
+        return v if v is not None else self._b.get(key)
+    def update(self, key, value): self._w[key] = value
+    def leaves(self):
+        out = dict(self._b.leaves()); out.update(self._w); return out
+
+
+def overlay(state: State) -> State:
+    """A State whose writes go to a scratch buffer over `state` (which is never modified)."""
+    return State(_OverlayTree(state.t))
+
+
+def apply_tx(reg, state: State, tx: Tx, height: int, fee_to: str, admission=None):
+    """Apply ONE transaction (signature already verified by the caller). Raises on any rule
+    violation. Shared by block execution and block building so both apply identical rules."""
+    if tx.kind == adm.KIND_TRANSFER:
+        state.apply_transfer(tx.frm, tx.to, tx.amount, tx.nonce, tx.fee, fee_to)
+    elif admission is None:
+        raise ValueError(f"{tx.kind} transactions are not enabled on this chain")
+    elif tx.to != tx.frm:
+        raise ValueError(f"{tx.kind}: 'to' must equal the sender")
+    elif tx.kind == adm.KIND_BOND:
+        adm.apply_bond(state, tx.frm, tx.amount, tx.nonce, tx.fee, fee_to, admission)
+    elif tx.kind == adm.KIND_UNBOND:
+        adm.apply_unbond(state, tx.frm, tx.amount, tx.nonce, tx.fee, fee_to, height, admission)
+    else:
+        raise ValueError(f"unknown tx kind {tx.kind!r}")
 
 
 @dataclass
@@ -47,7 +105,7 @@ def proposer_for(height: int, validators: list[str]) -> str:
 
 
 def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[str],
-                  policy=None) -> None:
+                  policy=None, admission=None) -> None:
     """Deterministically apply a block to `state`. Raises on any invalid tx/mint.
 
     V-010: issuance is NOT trusted from the block. The node computes the permitted reward
@@ -74,7 +132,10 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
         seen.add((tx.frm, tx.nonce))
         if not verify_tx(reg, tx):
             raise ValueError("invalid signature / address mismatch")
-        state.apply_transfer(tx.frm, tx.to, tx.amount, tx.nonce, tx.fee, blk.proposer)
+        apply_tx(reg, state, tx, blk.height, blk.proposer, admission)
+    # 3) end of block: unbonding releases and (at an epoch boundary) the next validator set
+    if admission is not None:
+        adm.end_block(state, blk.height, admission)
 
 
 class FinalityTracker:

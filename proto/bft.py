@@ -57,6 +57,7 @@ class Engine:
         self.precommits: dict[int, dict[str, str | None]] = {}
         self.proposals: dict[int, Proposal] = {}
         self._prop_sigok: dict = {}                                # round -> sig_ok for that proposal
+        self._prop_valid: dict = {}                                # round -> valid(v) of that proposal (V-052)
         self.equivocations: list = []
         self.outbox: list = []                                     # messages to broadcast
 
@@ -90,7 +91,7 @@ class Engine:
         # proposer dead, each of its heights needs round >= 1, so liveness collapsed.
         p = self.proposals.get(rnd)
         if p is not None:
-            self._enter_prevote_on_proposal(p, self._prop_sigok.get(rnd))
+            self._enter_prevote_on_proposal(p, self._prop_sigok.get(rnd), self._prop_valid.get(rnd, True))
         else:
             self._check_quorums()      # votes already received for this round may now apply
 
@@ -133,7 +134,9 @@ class Engine:
         self.outbox.append(p)
         self._enter_prevote_on_proposal(p)
 
-    def on_proposal(self, p: Proposal, sig_ok=None):
+    def on_proposal(self, p: Proposal, sig_ok=None, valid: bool = True):
+        """`valid`: the block-validity predicate valid(v) evaluated by the caller (V-052). An
+        invalid proposal is still recorded (equivocation detection) but is never prevoted."""
         if p.height != self.height: return
         if p.proposer != self.proposer(p.round): return          # wrong proposer -> ignore
         if p.round in self.proposals and self.proposals[p.round].block_hash != p.block_hash:
@@ -141,16 +144,21 @@ class Engine:
             return                                                # conflicting proposal -> ignore 2nd
         self.proposals[p.round] = p
         self._prop_sigok[p.round] = sig_ok   # keep QC-verification context for a deferred prevote
+        self._prop_valid[p.round] = bool(valid)
         if self.round == p.round and self.step == PROPOSE:
-            self._enter_prevote_on_proposal(p, sig_ok)
+            self._enter_prevote_on_proposal(p, sig_ok, valid)
 
-    def _enter_prevote_on_proposal(self, p: Proposal, sig_ok=None):
+    def _enter_prevote_on_proposal(self, p: Proposal, sig_ok=None, valid: bool = True):
         # Tendermint prevote rule (V-022-hardened): prevote the proposal iff
         #   (a) we are not locked, or locked on the same value; OR
         #   (b) the proposer claims valid_round vr >= our locked_round AND provides a VERIFIED
         #       prevote QC proving >2/3 prevoted this block at round vr.
         # An unsupported/forged/stale/cross-round valid_round claim does NOT unlock us.
-        if self.locked_value is NIL or self.locked_value == p.block_hash:
+        # V-052: Tendermint requires valid(v) for every prevote on a value. Without it a single
+        # inexecutable block could be finalized and halt every node at that height forever.
+        if not valid:
+            vote_val = NIL
+        elif self.locked_value is NIL or self.locked_value == p.block_hash:
             vote_val = p.block_hash
         elif (p.valid_round >= 0 and p.valid_round >= self.locked_round
               and self.verify_qc(p.qc, p.block_hash, p.valid_round, sig_ok)):

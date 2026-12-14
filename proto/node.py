@@ -10,8 +10,9 @@ import sqlite3
 from . import codec
 from .crypto_core import SuiteRegistry
 from .txmodel import State
-from .consensus_min import Block, execute_block, proposer_for, FinalityTracker
+from .consensus_min import Block, execute_block, proposer_for, FinalityTracker, overlay
 from . import monetary
+from . import admission as adm
 
 
 class Node:
@@ -31,6 +32,10 @@ class Node:
         self.finality = FinalityTracker(self.validators)
         self._explicit_policy = policy
         self.policy = policy or self._policy_from_meta()
+        a = self._meta("admission", None)                  # V-031: on-chain admission, fixed at genesis
+        self.admission = adm.AdmissionParams.from_dict(a) if a else None
+        if self.admission is not None:
+            self.adopt_set_for(self.height() + 1)
 
     def _policy_from_meta(self):
         """Reconstruct the consensus monetary policy from stored genesis supply (restart-safe)."""
@@ -91,7 +96,9 @@ class Node:
     def finalized_height(self): return self._meta("final_h", 0)
 
     # ---- genesis ----
-    def genesis(self, allocations: list[tuple]):
+    def genesis(self, allocations: list[tuple], admission: "adm.AdmissionParams | None" = None):
+        """`admission`: enable on-chain validator admission (V-031). The parameters are fixed in the
+        genesis record, and the initial set is computed from the genesis stakes, not supplied."""
         if self.height() != 0: return
         total = sum(bal + stake for _, bal, stake in allocations)
         monetary.validate_genesis_supply(total)          # V-010: genesis <= cap
@@ -105,7 +112,17 @@ class Node:
         self.db.commit()
         if self.policy is None:
             self.policy = self._explicit_policy or monetary.ScheduleGPolicy(total)
-        self._commit_block(0, self.state.root())
+        hist = None
+        if admission is not None:
+            admission.validate()
+            first = adm.genesis_set(self.state, admission)
+            self.admission = admission
+            self.db.execute("INSERT INTO meta(k,v) VALUES('admission',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                            (codec.encode(admission.to_dict()),))
+            self.db.commit()                               # genesis is idempotent (height 0 re-runs)
+            hist = [[1, first]]
+            self.validators = dict(first); self.finality = FinalityTracker(self.validators)
+        self._commit_block(0, self.state.root(), vset_hist=hist)
 
     def build_block(self, txs=None) -> Block:
         """Construct the next block with the CONSENSUS-correct reward (never a chosen value)."""
@@ -116,14 +133,38 @@ class Node:
     def genesis_supply(self) -> int:
         return self._meta("genesis_supply", 0)
 
-    # ---- apply a block (deterministic execution + atomic persist) ----
-    def apply_block(self, blk: Block) -> bytes:
+    # ---- block validity (V-052) ----
+    def check_block(self, blk: Block):
+        """Raise unless `blk` is a valid next block: contiguous, on our root, and it
+        EXECUTES (every tx, the reward, admission end-of-block, the supply invariant) on a scratch
+        overlay. The real state is never touched. This is Tendermint's valid(v) predicate:
+        validators prevote only blocks that pass it, so a finalized block always applies."""
         if blk.height != self.height() + 1:
             raise ValueError(f"non-contiguous block {blk.height} have {self.height()}")
         if blk.parent_root != self.stored_root():
             raise ValueError("parent root mismatch")
-        # execute on a checkpoint; if it raises, nothing persists
-        execute_block(self.reg, self.state, blk, set(self.validators), self.policy)
+        trial = overlay(self.state)
+        execute_block(self.reg, trial, blk, set(self.validator_set_at(blk.height)),
+                      self.policy, self.admission)       # raises the rule's own error type
+        if self.policy is not None:
+            monetary.check_supply_invariant(trial.supply(), blk.height, self.policy,
+                                            self.genesis_supply())
+
+    def block_error(self, blk: Block):
+        """None if `blk` is a valid next block, else the reason (string). Any exception counts
+        as invalid: a block we cannot evaluate is never prevoted."""
+        try:
+            self.check_block(blk); return None
+        except Exception as e:
+            return f"{type(e).__name__}: {e}"
+
+    # ---- apply a block (deterministic execution + atomic persist) ----
+    def apply_block(self, blk: Block) -> bytes:
+        self.adopt_set_for(blk.height)
+        # V-052: trial-execute first. A block that fails leaves the live in-memory state untouched
+        # (previously a mid-block failure left it partially mutated with no way back).
+        self.check_block(blk)
+        execute_block(self.reg, self.state, blk, set(self.validators), self.policy, self.admission)
         # V-010: independent supply invariant (<= cap, <= scheduled ceiling)
         monetary.check_supply_invariant(self.state.supply(), blk.height, self.policy,
                                         self.genesis_supply())
@@ -132,10 +173,21 @@ class Node:
             self.state.drain_dirty()                     # discard
             raise ValueError("state root mismatch (nondeterminism or invalid block)")
         blk.new_root = new_root
-        self._commit_block(blk.height, new_root)
+        hist = None
+        if self.admission is not None:
+            # mirror newly scheduled sets into the height-indexed history IN THE SAME TRANSACTION
+            # as the block, so a crash can never persist the block without its schedule
+            cur = self._meta("vset_transitions", []) or []
+            last = cur[-1][0] if cur else 0
+            new = [e for e in adm.schedule(self.state) if e[0] > last]
+            if new: hist = cur + [[e[0], dict(e[1])] for e in new]
+        if hist is None:
+            self._commit_block(blk.height, new_root)       # legacy call shape (no admission change)
+        else:
+            self._commit_block(blk.height, new_root, vset_hist=hist)
         return new_root
 
-    def _commit_block(self, height, root):
+    def _commit_block(self, height, root, vset_hist=None):
         dirty = self.state.drain_dirty()
         cur = self.db.cursor()
         try:
@@ -146,6 +198,9 @@ class Node:
             cur.execute("INSERT INTO meta(k,v) VALUES('height',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                         (codec.encode(height),))
             cur.execute("INSERT INTO meta(k,v) VALUES('root',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (root,))
+            if vset_hist is not None:
+                cur.execute("INSERT INTO meta(k,v) VALUES('vset_transitions',?) "
+                            "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (codec.encode(vset_hist),))
             self.db.commit()
         except Exception:
             self.db.rollback(); raise

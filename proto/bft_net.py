@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from . import codec
 from .crypto_core import SuiteRegistry, address
 from .bft import Engine, Proposal, Vote, QC, PROPOSE, PREVOTE, PRECOMMIT, COMMIT, NIL
-from .consensus_min import Block, Tx, verify_tx
+from .consensus_min import Block, Tx, verify_tx, overlay, apply_tx
 from .node import Node
 from .p2p import tx_from_dict, tx_to_dict, block_to_dict, block_from_dict
 
@@ -407,22 +407,48 @@ class ConsensusValidator:
             self.signed_pc[(v.round, self.me, bh)] = vm   # retain own signed precommit for finality cert
         await self._bcast(vm)
 
+    def _proposal_valid(self, bid, blk) -> bool:
+        """Tendermint valid(v) (V-052): the block must execute on our committed state. Evaluated
+        once per block id. A block that does not apply is prevoted NIL, never finalized."""
+        cache = self.__dict__.setdefault("_validity", {})
+        r = cache.get(bid)
+        if r is None:
+            err = self.node.block_error(blk)
+            r = err is None
+            if not r:
+                self.stats["prop_invalid"] = self.stats.get("prop_invalid", 0) + 1
+                if os.environ.get("CAIRN_DEBUG"):
+                    print(f"[{self.me[:8]}] INVALID PROPOSAL h={blk.height} bid={bid}: {err}", flush=True)
+            if len(cache) > 4096: cache.clear()
+            cache[bid] = r
+        return r
+
     def _select_txs(self, limit=200):
-        """Select a nonce-contiguous, validly-ordered batch per sender starting at each
-        sender's current on-chain nonce+1. Guarantees the proposed block applies cleanly
-        (no nonce gaps), so consensus never finalizes an inexecutable block."""
+        """Select a nonce-contiguous batch per sender starting at each sender's on-chain nonce+1,
+        and TRIAL-APPLY each tx on a scratch overlay (V-052): a tx that would fail (overspend, bond
+        below minimum, unbond above stake, disabled kind...) is left out together with the rest of
+        that sender's chain. The proposed block therefore always executes."""
         by_sender = {}
         for tx in self.mempool.values():
             by_sender.setdefault(tx.frm, []).append(tx)
         out = []
-        for frm, txs in by_sender.items():
+        trial = overlay(self.node.state)
+        h = self.node.height() + 1
+        for frm in sorted(by_sender):                      # deterministic order
+            txs = by_sender[frm]
             txs.sort(key=lambda t: t.nonce)
             want = self.node.state.nonce(frm) + 1
             for tx in txs:
                 if tx.nonce != want: break                 # stop at the first gap
+                try:
+                    apply_tx(self.reg, trial, tx, h, self.me, self.node.admission)
+                except Exception:
+                    self.stats["tx_skipped_invalid"] = self.stats.get("tx_skipped_invalid", 0) + 1
+                    self.mempool.pop((tx.frm, tx.nonce), None)
+                    break                                  # later txs of this sender depend on it
                 out.append(tx); want += 1
-                if len(out) >= limit: return out[:limit]
-        return out[:limit]
+                if len(out) >= limit: return out
+        return out
 
     def _finality_cert(self, bid) -> list:
         """The precommits for `bid` from a round that actually reached > 2/3 of stake (V-042). The
@@ -650,7 +676,13 @@ class ConsensusValidator:
         self.stats["recv"] += 1
         if t == "tx":
             tx = tx_from_dict(m["d"])
-            if verify_tx(self.reg, tx): self.mempool[(tx.frm, tx.nonce)] = tx
+            if tx.kind != "transfer" and self.node.admission is None:
+                self.stats["tx_kind_disabled"] = self.stats.get("tx_kind_disabled", 0) + 1
+                return                                     # bond/unbond not enabled on this chain
+            if not verify_tx(self.reg, tx):
+                self.stats["tx_bad_sig"] = self.stats.get("tx_bad_sig", 0) + 1
+                return                                     # never relay an unverifiable tx
+            self.mempool[(tx.frm, tx.nonce)] = tx
             await self._bcast(RawFrame(t, bytes(raw)), exclude=q); return
         if t == "prop":
             blk = block_from_dict(m["blk"]); self.blocks[m["bid"]] = blk
@@ -670,7 +702,8 @@ class ConsensusValidator:
                                 and sv.get("b") == qc.block_hash and self._verify_vote(sv)):
                             verified.add(sv["v"])
                     sig_ok = lambda v, _vs=verified: v in _vs
-                self.engine.on_proposal(Proposal(blk.height, m["r"], m["bid"], m["v"], vr, qc), sig_ok)
+                self.engine.on_proposal(Proposal(blk.height, m["r"], m["bid"], m["v"], vr, qc), sig_ok,
+                                        self._proposal_valid(m["bid"], blk))
                 await self._pump_engine()
             await self._bcast(RawFrame(t, bytes(raw)), exclude=q); return
         if t == "vote":

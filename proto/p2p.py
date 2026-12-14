@@ -30,11 +30,14 @@ def _h(b: bytes) -> str: return hashlib.sha256(b).hexdigest()[:16]
 
 # ---- wire serialization ----
 def tx_to_dict(t: Tx):
-    return {"frm": t.frm, "to": t.to, "amount": t.amount, "nonce": t.nonce, "fee": t.fee,
-            "suite": t.suite_id, "pk": t.pubkey.hex(), "sig": t.sig.hex()}
+    d = {"frm": t.frm, "to": t.to, "amount": t.amount, "nonce": t.nonce, "fee": t.fee,
+         "suite": t.suite_id, "pk": t.pubkey.hex(), "sig": t.sig.hex()}
+    if t.kind != "transfer":
+        d["kind"] = t.kind       # omitted for transfers: RC2 block ids are unchanged
+    return d
 def tx_from_dict(d):
     return Tx(d["frm"], d["to"], d["amount"], d["nonce"], d["fee"], d["suite"],
-              bytes.fromhex(d["pk"]), bytes.fromhex(d["sig"]))
+              bytes.fromhex(d["pk"]), bytes.fromhex(d["sig"]), d.get("kind", "transfer"))
 def block_to_dict(b: Block):
     return {"height": b.height, "parent": b.parent_root.hex(), "proposer": b.proposer,
             "reward": b.reward, "txs": [tx_to_dict(t) for t in b.txs], "new_root": b.new_root.hex()}
