@@ -164,7 +164,7 @@ class P2PNode:
                 tx = tx_from_dict(msg["d"])
             except Exception:
                 self.stats["dropped_bad"] += 1; return
-            if verify_tx(self.node.reg, tx):
+            if verify_tx(self.node.reg, tx, getattr(self.node, "chain_id", None)):
                 self.mempool[(tx.frm, tx.nonce)] = tx
                 await self._broadcast({"t": "tx", "d": msg["d"]}, exclude=peer.addr)   # gossip
         elif t == "block":

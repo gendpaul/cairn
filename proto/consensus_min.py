@@ -27,20 +27,24 @@ class Tx:
     frm: str; to: str; amount: int; nonce: int; fee: int
     suite_id: int; pubkey: bytes; sig: bytes = b""
     kind: str = adm.KIND_TRANSFER        # transfer | bond | unbond | unjail (V-031/V-030)
-    def signing_bytes(self):
+    def signing_bytes(self, chain=None):
         d = {"frm": self.frm, "to": self.to, "amount": self.amount,
              "nonce": self.nonce, "fee": self.fee}
         if self.kind != adm.KIND_TRANSFER:
             d["kind"] = self.kind        # transfers keep their RC2 preimage byte-for-byte; any other
-        return codec.encode(d)           # kind signs a different preimage (no cross-kind replay)
+                                         # kind signs a different preimage (no cross-kind replay)
+        if chain:
+            d["c"] = chain               # V-058: on an admission chain every tx names the chain (hash of
+        return codec.encode(d)           # genesis), so it is invalid on any other chain, relaunches included
 
-def sign_tx(reg: SuiteRegistry, tx: Tx, sk: bytes) -> Tx:
-    tx.sig = reg.sign(tx.suite_id, "tx", sk, tx.signing_bytes()); return tx
+def sign_tx(reg: SuiteRegistry, tx: Tx, sk: bytes, chain=None) -> Tx:
+    """`chain`: the chain id (Node.chain_id). Required on chains with admission; None elsewhere."""
+    tx.sig = reg.sign(tx.suite_id, "tx", sk, tx.signing_bytes(chain)); return tx
 
 _VERIFIED: "OrderedDict[bytes, bool]" = OrderedDict()   # bounded memo of signature checks
 _VERIFIED_CAP = 100_000
 
-def verify_tx(reg: SuiteRegistry, tx: Tx) -> bool:
+def verify_tx(reg: SuiteRegistry, tx: Tx, chain=None) -> bool:
     if tx.kind not in adm.KINDS:
         return False
     if address(tx.suite_id, tx.pubkey) != tx.frm:      # address must bind the pubkey
@@ -48,10 +52,12 @@ def verify_tx(reg: SuiteRegistry, tx: Tx) -> bool:
     # V-052: blocks are now executed twice (trial before voting, then for real) and txs are
     # checked on mempool entry. A positive result is memoised by the hash of everything the check
     # covers, so each signature is verified once. Only successes are cached; nothing negative is.
-    key = hashlib.sha256(bytes([tx.suite_id & 0xFF]) + tx.pubkey + tx.signing_bytes() + tx.sig).digest()
+    msg = tx.signing_bytes(chain)                      # the memo key covers the chain via msg
+    key = hashlib.sha256(tx.suite_id.to_bytes(2, "big") + len(tx.pubkey).to_bytes(4, "big")
+                         + tx.pubkey + len(msg).to_bytes(4, "big") + msg + tx.sig).digest()
     if key in _VERIFIED:
         return True
-    ok = reg.verify(tx.suite_id, "tx", tx.pubkey, tx.signing_bytes(), tx.sig)
+    ok = reg.verify(tx.suite_id, "tx", tx.pubkey, msg, tx.sig)
     if ok:
         _VERIFIED[key] = True
         while len(_VERIFIED) > _VERIFIED_CAP:
@@ -131,11 +137,12 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
         state.mint_issuance(blk.proposer, blk.reward)
     # 2) transfers, fees to proposer
     seen = set()
+    chain = adm.chain_id(state) if admission is not None else None
     for tx in blk.txs:
         if (tx.frm, tx.nonce) in seen:
             raise ValueError("duplicate tx in block")
         seen.add((tx.frm, tx.nonce))
-        if not verify_tx(reg, tx):
+        if not verify_tx(reg, tx, chain):
             raise ValueError("invalid signature / address mismatch")
         apply_tx(reg, state, tx, blk.height, blk.proposer, admission)
     if admission is None:

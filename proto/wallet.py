@@ -97,12 +97,13 @@ def cmd_send(ks, node_db, to, amount, fee, host="127.0.0.1", port=7200):
     n = _open_state(node_db)
     try:
         frm = d["address"]; nonce = n.state.nonce(frm) + 1; bal = n.state.balance(frm)
+        chain = n.chain_id                 # V-058: signed into the tx on chains with admission
     finally:
         n.close()
     amount = int(amount); fee = int(fee)
     if amount + fee > bal:
         print(f"insufficient balance: need {amount+fee}, have {bal}"); sys.exit(1)
-    tx = sign_tx(reg, Tx(frm, to, amount, nonce, fee, SUITE, bytes.fromhex(d["pubkey"])), sk)
+    tx = sign_tx(reg, Tx(frm, to, amount, nonce, fee, SUITE, bytes.fromhex(d["pubkey"])), sk, chain)
     async def _submit():
         r, w = await asyncio.open_connection(host, int(port))
         payload = json.dumps({"t": "tx", "d": tx_to_dict(tx)}).encode()

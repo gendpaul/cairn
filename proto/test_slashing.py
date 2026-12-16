@@ -40,7 +40,7 @@ SUP = sum(b + s for _, b, s in GEN)
 
 def _node(d, name="a.db", p=P, tag=""):
     n = Node(os.path.join(d, name), {}, reg, policy=ScheduleGPolicy(SUP))
-    n.genesis(GEN, admission=p, tag=tag); return n
+    n.genesis(GEN, admission=p, tag=tag); CUR["chain"] = n.chain_id; return n
 
 def _vote(k, h, r, s, b, chain):
     return {"t": "vote", "h": h, "r": r, "s": s, "b": b, "v": k[0], "pk": k[1].hex(),
@@ -49,8 +49,10 @@ def _vote(k, h, r, s, b, chain):
 def _ev(k, h, chain, b1="aa", b2="bb", r=0, s=PRECOMMIT):
     return make_evidence(_vote(k, h, r, s, b1, chain), _vote(k, h, r, s, b2, chain))
 
-def _tx(k, kind, amount, nonce):
-    return sign_tx(reg, Tx(k[0], k[0], amount, nonce, 0, SUITE, k[1], kind=kind), k[2])
+CUR = {}
+def _tx(k, kind, amount, nonce, chain="auto"):
+    return sign_tx(reg, Tx(k[0], k[0], amount, nonce, 0, SUITE, k[1], kind=kind), k[2],
+                   CUR.get("chain") if chain == "auto" else chain)
 
 class Chain:
     """Drives a Node, supplying the commit record each height requires (signed by `up`)."""
@@ -171,6 +173,81 @@ class TestDoubleSign(unittest.TestCase):
             self.assertIsNone(n.chain_id)
             b = Block(1, n.stored_root(), K[0][0], n.policy.permitted_reward(1), [], evidence=[_ev(K[3], 0, None)])
             self.assertIsNotNone(n.block_error(b))
+
+
+class TestV058TxChainBinding(unittest.TestCase):
+    """A transaction is valid only on the chain it was signed for."""
+    def _send(self, k, to, nonce, chain):
+        return sign_tx(reg, Tx(k[0], to, 5, nonce, 0, SUITE, k[1]), k[2], chain)
+
+    def test_replay_across_relaunch_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = _node(d, "old", tag="launch-1"); new = _node(d, "new", tag="launch-2")
+            self.assertNotEqual(old.chain_id, new.chain_id)
+            co, cn = Chain(old), Chain(new)
+            t = self._send(K[0], OUT[0], 1, old.chain_id)
+            co.step([t]); self.assertEqual(old.state.balance(OUT[0]), 1000 * PEB + 5)
+            self.assertIn("signature", cn.n.block_error(cn.block([t])), "replayed on the relaunch")
+            for chain in (None, new.chain_id.upper(), new.chain_id[:-1]):
+                self.assertIsNotNone(new.block_error(cn.block([self._send(K[0], OUT[0], 1, chain)])))
+            cn.step([self._send(K[0], OUT[0], 1, new.chain_id)])
+            self.assertEqual(new.state.balance(OUT[0]), 1000 * PEB + 5)
+            # stake operations too: an unbond signed for the old chain cannot withdraw on the new one
+            u = _tx(K[3], "unbond", W, 1, chain=old.chain_id)
+            self.assertIn("signature", new.block_error(cn.block([u])))
+
+    def test_mempool_refuses_and_does_not_relay(self):
+        async def go():
+            with tempfile.TemporaryDirectory() as d:
+                other = _node(d, "other", tag="elsewhere"); n = _node(d, "here")
+                cv = ConsensusValidator(n, *K[0], n.validator_set_at(1), "127.0.0.1", 0, [], reg)
+                from .p2p import tx_to_dict
+                for chain in (other.chain_id, None, n.chain_id):
+                    m = {"t": "tx", "d": tx_to_dict(self._send(K[1], OUT[0], 1, chain))}
+                    await cv._on_msg(json.dumps(m).encode(), m)
+                self.assertEqual(cv.stats.get("tx_bad_sig"), 2); self.assertEqual(len(cv.mempool), 1)
+        asyncio.run(go())
+
+    def test_chains_without_admission_unchanged(self):
+        """RC2-style chains: same preimage as before, and a tx signed with a chain id is refused."""
+        t = self._send(K[0], OUT[0], 1, None)
+        self.assertEqual(t.signing_bytes(), codec.encode({"frm": t.frm, "to": t.to, "amount": 5, "nonce": 1, "fee": 0}))
+        with tempfile.TemporaryDirectory() as d:
+            n = Node(os.path.join(d, "x"), {k[0]: W for k in K}, reg, policy=ScheduleGPolicy(SUP)); n.genesis(GEN)
+            mk = lambda tx: Block(1, n.stored_root(), K[0][0], n.policy.permitted_reward(1), [tx])
+            self.assertIsNone(n.block_error(mk(t)))
+            self.assertIsNotNone(n.block_error(mk(self._send(K[0], OUT[0], 1, "ab" * 32))))
+
+    def test_wallet_signs_for_the_node_chain(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d, "w.db"); cid = n.chain_id; n.close()
+            env = dict(os.environ, CAIRN_WALLET_PW="test-only")
+            ks = os.path.join(d, "ks.json")
+            subprocess.run([sys.executable, "-m", "proto.wallet", "new", ks], env=env, check=True, capture_output=True)
+            from . import wallet
+            got = {}
+            class Cap:
+                def __init__(s): s.buf = b""
+                def write(s, b): s.buf += b
+                async def drain(s): pass
+                def close(s): got["m"] = json.loads(s.buf[4:])
+            async def fake_open(*a, **k): return None, Cap()
+            old = wallet.asyncio.open_connection; wallet.asyncio.open_connection = fake_open
+            try:
+                os.environ["CAIRN_WALLET_PW"] = "test-only"
+                # fund the keystore address so the balance check passes
+                addr = json.load(open(ks))["address"]
+                n = Node(os.path.join(d, "w.db"), {}, reg, policy=ScheduleGPolicy(SUP))
+                a = n.state._get_acct(addr); a["bal"] = 10**6; n.state._put_acct(addr, a)
+                n._commit_block(n.height(), n.state.root()); n.close()
+                wallet.cmd_send(ks, os.path.join(d, "w.db"), OUT[0], 7, 0)
+            finally:
+                wallet.asyncio.open_connection = old; os.environ.pop("CAIRN_WALLET_PW", None)
+            from .p2p import tx_from_dict
+            from .consensus_min import verify_tx
+            tx = tx_from_dict(got["m"]["d"])
+            self.assertTrue(verify_tx(reg, tx, cid)); self.assertFalse(verify_tx(reg, tx, None))
 
 
 class TestDowntime(unittest.TestCase):

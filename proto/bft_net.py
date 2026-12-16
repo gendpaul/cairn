@@ -809,7 +809,7 @@ class ConsensusValidator:
             if tx.kind != "transfer" and self.node.admission is None:
                 self.stats["tx_kind_disabled"] = self.stats.get("tx_kind_disabled", 0) + 1
                 return                                     # bond/unbond not enabled on this chain
-            if not verify_tx(self.reg, tx):
+            if not verify_tx(self.reg, tx, self.chain):
                 self.stats["tx_bad_sig"] = self.stats.get("tx_bad_sig", 0) + 1
                 return                                     # never relay an unverifiable tx
             self.mempool[(tx.frm, tx.nonce)] = tx

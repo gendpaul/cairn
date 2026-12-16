@@ -43,13 +43,18 @@ GENESIS = [(v[0], 1_000 * PEB, 100) for v in VALS] + [(u[0], 1_000 * PEB, 0) for
 GSUP = sum(b + s for _, b, s in GENESIS)
 
 
-def _tx(k, amount, nonce, kind="transfer", to=None, fee=0):
-    return sign_tx(reg, Tx(k[0], to or k[0], amount, nonce, fee, SUITE, k[1], kind=kind), k[2])
+CHAIN = {}          # params -> chain id. Every node in these tests shares GENESIS, so the id depends
+                    # only on the parameters; _node records it, and _tx signs for it.
+
+def _tx(k, amount, nonce, kind="transfer", to=None, fee=0, chain="auto"):
+    if chain == "auto": chain = CHAIN.get("cur")
+    return sign_tx(reg, Tx(k[0], to or k[0], amount, nonce, fee, SUITE, k[1], kind=kind), k[2], chain)
 
 
 def _node(d, name, admission=P):
     n = Node(os.path.join(d, name), {v[0]: 100 for v in VALS}, reg, policy=ScheduleGPolicy(GSUP))
     n.genesis(GENESIS, admission=admission)
+    CHAIN["cur"] = n.chain_id
     return n
 
 
@@ -139,18 +144,18 @@ class TestV052BlockValidity(unittest.TestCase):
 
 class TestTxFormat(unittest.TestCase):
     def test_transfer_preimage_and_wire_unchanged(self):
-        t = _tx(USERS[0], 7, 1, to=USERS[1][0])
+        t = _tx(USERS[0], 7, 1, to=USERS[1][0], chain=None)
         self.assertEqual(t.signing_bytes(), codec.encode({"frm": t.frm, "to": t.to, "amount": 7, "nonce": 1, "fee": 0}))
         self.assertNotIn("kind", tx_to_dict(t))
         self.assertEqual(tx_from_dict(tx_to_dict(t)), t)
 
     def test_no_cross_kind_replay(self):
-        t = _tx(USERS[0], 500, 1, to=USERS[0][0])               # a signed transfer-to-self
+        t = _tx(USERS[0], 500, 1, to=USERS[0][0], chain=None)               # a signed transfer-to-self
         forged = Tx(t.frm, t.to, t.amount, t.nonce, t.fee, t.suite_id, t.pubkey, t.sig, kind="bond")
         self.assertTrue(verify_tx(reg, t))
         self.assertFalse(verify_tx(reg, forged))
         self.assertFalse(verify_tx(reg, Tx(t.frm, t.to, 1, 1, 0, SUITE, t.pubkey, t.sig, kind="mint")))
-        b = _tx(USERS[0], 500, 1, kind="bond")
+        b = _tx(USERS[0], 500, 1, kind="bond", chain=None)
         self.assertEqual(tx_from_dict(tx_to_dict(b)), b)
 
 
@@ -314,6 +319,7 @@ class TestLiveAdmission(unittest.TestCase):
                 cvs.append(ConsensusValidator(n, k[0], k[1], k[2], n.validator_set_at(1),
                                               "127.0.0.1", ports[i], boot, reg))
             joiner, leaver = keys[4], keys[3]
+            CHAIN["cur"] = cvs[0].node.chain_id
             bond = _tx(joiner, 120, 1, kind="bond"); unb = _tx(leaver, 100, 1, kind="unbond")
             for cv in cvs:
                 cv.mempool[(bond.frm, bond.nonce)] = bond; cv.mempool[(unb.frm, unb.nonce)] = unb
