@@ -12,6 +12,7 @@ include height+round+step+block_hash, so votes cannot be confused across heights
 """
 from __future__ import annotations
 import asyncio, json, os, random, sqlite3, threading, time, hashlib
+from collections import OrderedDict
 from collections.abc import Mapping
 from . import codec
 from .crypto_core import SuiteRegistry, address
@@ -206,7 +207,10 @@ class ConsensusValidator:
         self._req = None; self._req_seq = 0
         self._sync_mb = self.SYNC_REPLY_INIT
         self._peer_busy = {}                             # addr -> monotonic time until which we skip it
-        self._lo_cache = (0.0, 1)
+        self._lo_cache = (float("-inf"), 1)              # never fresh at start (monotonic may be < 10 s after boot)
+        self._cache = OrderedDict(); self._cache_bytes = 0   # V-047: recent gossip, served on "want"
+        self._wanted = {}                                # V-047: id -> [asked at, peer, other announcers]
+        self._want_n = {}                                # V-047: id(peer) -> outstanding requests to it
         self._holes = set()                              # V-051: committed heights with no stored certificate
         self._fill = None; self._fill_t = 0.0            # outstanding hole-fill request; last attempt
         self._hs_pending = 0; self._banned = {}; self._my_fp = None
@@ -264,12 +268,136 @@ class ConsensusValidator:
         wake = getattr(q, "wake", None)
         if wake is not None: wake.set()
 
-    async def _bcast(self, obj, exclude=None):
+    # ---------- V-047 bounded gossip ----------
+    GOSSIP_INV = True            # False: the old flood (every message, in full, to every peer)
+    GOSSIP_TYPES = ("prop", "vote", "tx", "evid")
+    FULL_PUSH = 8                # own messages go in full to all validators and to this many full nodes
+    CACHE_BYTES = 64_000_000     # recent gossip kept to answer "want"
+    HAS_CAP = 4096               # per-peer memory of what that peer already has
+    INV_MAX_IDS = 256            # per inv/want message
+    WANT_TIMEOUT = 0.5           # s before asking another announcer
+    WANTED_CAP = 8192
+    PEER_WANT_CAP = 512          # outstanding requests to any one peer: one peer cannot fill the table
+
+    @staticmethod
+    def _mid(raw: bytes) -> str:
+        return hashlib.sha256(raw).hexdigest()[:16]
+
+    def _mark_has(self, q, mid):
+        h = getattr(q, "has", None)
+        if h is None: h = q.has = OrderedDict()
+        h[mid] = None
+        if len(h) > self.HAS_CAP: h.popitem(last=False)
+
+    def _cache_put(self, mid, frame):
+        if mid in self._cache: return
+        self._cache[mid] = frame; self._cache_bytes += len(frame.raw)
+        while self._cache_bytes > self.CACHE_BYTES and self._cache:
+            _k, f = self._cache.popitem(last=False); self._cache_bytes -= len(f.raw)
+
+    def _gossip_ok(self, q, t, floor, tx_sink):
+        if floor is not None and getattr(q, "status_seen", False) and getattr(q, "status_h", 0) < floor:
+            self.stats["gossip_skip_syncing"] = self.stats.get("gossip_skip_syncing", 0) + 1
+            return False
+        if tx_sink and getattr(q, "role", None) == "f":
+            self.stats["gossip_skip_tx_full"] = self.stats.get("gossip_skip_tx_full", 0) + 1
+            return False
+        return True
+
+    def _send(self, q, obj, stat):
+        try: self._enqueue(q, obj); self.stats[stat] = self.stats.get(stat, 0) + 1; return True
+        except asyncio.QueueFull: self.stats["bcast_drops"] += 1; return False
+
+    async def _relay(self, t, raw: bytes, src, mid):
+        """V-047: pass on a message received from `src`. Peers get a short announcement ("inv") and
+        ask for the message only if they lack it ("want"), so each peer receives each message in full
+        about once, instead of once from every neighbour."""
+        if not self.GOSSIP_INV:
+            await self._bcast(RawFrame(t, raw), exclude=src, _legacy=True); return
+        self._cache_put(mid, RawFrame(t, raw))
+        floor = self.node.height() - self.SYNC_GOSSIP_SKIP if t in ("prop", "vote", "tx") else None
+        tx_sink = t == "tx" and self.me in self.stakes
+        for (_w, q) in list(self.peers.values()):
+            if q is src or mid in getattr(q, "has", ()): continue
+            if not self._gossip_ok(q, t, floor, tx_sink): continue
+            if self._send(q, {"t": "inv", "ids": [mid]}, "inv_sent"): self._mark_has(q, mid)
+
+    def _want_set(self, mid, q, now, alts):
+        self._wanted[mid] = [now, q, alts]; self._want_n[id(q)] = self._want_n.get(id(q), 0) + 1
+
+    def _want_drop(self, mid):
+        w = self._wanted.pop(mid, None)
+        if w is not None:
+            k = id(w[1]); n = self._want_n.get(k, 1) - 1
+            if n > 0: self._want_n[k] = n
+            else: self._want_n.pop(k, None)
+
+    async def _on_inv(self, m, q):
+        ids = [i for i in (m.get("ids") or [])[:self.INV_MAX_IDS] if isinstance(i, str) and len(i) == 16]
+        want = []; now = time.monotonic()
+        for mid in ids:
+            if q is not None: self._mark_has(q, mid)
+            if mid in self.seen: continue
+            w = self._wanted.get(mid)
+            if w is not None:
+                if q is not None and q is not w[1] and len(w[2]) < 8: w[2].append(q)
+                continue
+            if len(self._wanted) >= self.WANTED_CAP or self._want_n.get(id(q), 0) >= self.PEER_WANT_CAP:
+                self.stats["want_cap"] = self.stats.get("want_cap", 0) + 1; break
+            self._want_set(mid, q, now, []); want.append(mid)
+        if want and q is not None:
+            self._send(q, {"t": "want", "ids": want}, "want_sent")
+
+    async def _on_want(self, m, q):
+        if q is None: return
+        for mid in (m.get("ids") or [])[:self.INV_MAX_IDS]:
+            f = self._cache.get(mid) if isinstance(mid, str) else None
+            if f is None:
+                self.stats["want_miss"] = self.stats.get("want_miss", 0) + 1; continue
+            if mid in getattr(q, "served", ()):
+                continue                                 # at most once per peer per message
+            if self._send(q, f, "want_served"):
+                s = getattr(q, "served", None)
+                if s is None: s = q.served = OrderedDict()
+                s[mid] = None
+                if len(s) > self.HAS_CAP: s.popitem(last=False)
+
+    def _retry_wants(self, now):
+        live = {id(q) for (_w, q) in list(self.peers.values())}
+        for mid, w in list(self._wanted.items()):
+            if mid in self.seen: self._want_drop(mid); continue
+            if now - w[0] < self.WANT_TIMEOUT: continue
+            alts = [a for a in w[2] if id(a) in live and self._want_n.get(id(a), 0) < self.PEER_WANT_CAP]
+            self._want_drop(mid)
+            if not alts:
+                self.stats["want_expired"] = self.stats.get("want_expired", 0) + 1; continue
+            q = alts.pop(0); self._want_set(mid, q, now, alts)
+            self._send(q, {"t": "want", "ids": [mid]}, "want_retry")
+
+    async def _bcast(self, obj, exclude=None, _legacy=False):
         """Gossip to peers. V-046: never echo a relayed message back to the connection it came from,
         and do not push live consensus traffic (proposals, votes, transactions) to a peer that is
-        deep in history sync — it would discard them as future-height messages anyway."""
+        deep in history sync — it would discard them as future-height messages anyway.
+        V-047: our OWN gossip goes in full to every validator and to at most FULL_PUSH full nodes;
+        the other full nodes get an announcement and ask for it if they need it."""
         self.stats["bcasts"] = self.stats.get("bcasts", 0) + 1
         t = obj.get("t")
+        if self.GOSSIP_INV and not _legacy and t in self.GOSSIP_TYPES:
+            frame = obj if isinstance(obj, RawFrame) else RawFrame(t, json.dumps(obj).encode())
+            mid = self._mid(frame.raw); self.seen.add(mid); self._cache_put(mid, frame)
+            floor = self.node.height() - self.SYNC_GOSSIP_SKIP if t in ("prop", "vote", "tx") else None
+            tx_sink = t == "tx" and self.me in self.stakes
+            fulls = []
+            for (_w, q) in list(self.peers.values()):
+                if q is exclude or not self._gossip_ok(q, t, floor, tx_sink): continue
+                if getattr(q, "role", None) == "f": fulls.append(q); continue
+                if self._send(q, frame, "sent"): self._mark_has(q, mid)
+            random.shuffle(fulls)
+            for i, q in enumerate(fulls):
+                if i < self.FULL_PUSH: ok = self._send(q, frame, "sent")
+                else: ok = self._send(q, {"t": "inv", "ids": [mid]}, "inv_sent")
+                if ok: self._mark_has(q, mid)
+            return
         floor = self.node.height() - self.SYNC_GOSSIP_SKIP if t in ("prop", "vote", "tx") else None
         # V-047 (partial): only validators use mempool transactions (only they propose). A validator
         # is therefore a SINK for transactions: it does not push them on to full nodes, which would
@@ -850,9 +978,13 @@ class ConsensusValidator:
         # state and large payloads); handle them before the gossip dedup gate.
         if t in ("status", "get_blocks", "blocks", "busy"):
             await self._on_sync(m, q); return
-        mid = hashlib.sha256(raw).hexdigest()[:16]
+        if t == "inv": await self._on_inv(m, q); return          # V-047: point to point, not gossiped
+        if t == "want": await self._on_want(m, q); return
+        mid = self._mid(raw)
+        if q is not None: self._mark_has(q, mid)
         if mid in self.seen: return
         self.seen.add(mid)
+        if mid in self._wanted: self._want_drop(mid)
         self.stats["recv"] += 1
         if t == "tx":
             tx = tx_from_dict(m["d"])
@@ -863,10 +995,10 @@ class ConsensusValidator:
                 self.stats["tx_bad_sig"] = self.stats.get("tx_bad_sig", 0) + 1
                 return                                     # never relay an unverifiable tx
             self.mempool[(tx.frm, tx.nonce)] = tx
-            await self._bcast(RawFrame(t, bytes(raw)), exclude=q); return
+            await self._relay(t, bytes(raw), q, mid); return
         if t == "evid":
             # relayed only if it is valid on our own state and new, so it cannot be used for flooding
-            if self._pool_evidence(m.get("e"), q): await self._bcast(RawFrame(t, bytes(raw)), exclude=q)
+            if self._pool_evidence(m.get("e"), q): await self._relay(t, bytes(raw), q, mid)
             return
         if t == "prop":
             blk = block_from_dict(m["blk"])
@@ -902,7 +1034,7 @@ class ConsensusValidator:
                 self.engine.on_proposal(Proposal(blk.height, m["r"], m["bid"], m["v"], vr, qc), sig_ok,
                                         self._proposal_valid(m["bid"], blk))
                 await self._pump_engine()
-            await self._bcast(RawFrame(t, bytes(raw)), exclude=q); return
+            await self._relay(t, bytes(raw), q, mid); return
         if t == "vote":
             if not self._known_validator(m["v"], m["h"]): return
             if not self._verify_vote(m):
@@ -936,7 +1068,7 @@ class ConsensusValidator:
                 if len(self.engine.equivocations) > len(before):
                     self.slashable.append(self.engine.equivocations[-1]); self.stats["evidence"] += 1
                 await self._pump_engine()
-            await self._bcast(RawFrame(t, bytes(raw)), exclude=q); return
+            await self._relay(t, bytes(raw), q, mid); return
 
     # ---------- live QC-verified sync + catch-up (V-015/V-031; scalability V-046) ----------
     async def _on_sync(self, m, q):
@@ -1235,6 +1367,7 @@ class ConsensusValidator:
                         self._request_next()
                 else:
                     self.syncing = False
+                if self._wanted: self._retry_wants(now)          # V-047
                 f = self._fill
                 if f is not None and now - f["t"] > self.SYNC_REQ_TIMEOUT:
                     if f["addr"]: self._peer_busy[f["addr"]] = now + 5.0

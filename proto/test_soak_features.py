@@ -196,7 +196,7 @@ class TestLagServeGate(unittest.TestCase):
             removed = cv.certstore.prune_below(4)
             self.assertEqual(removed, 3)
             self.assertEqual(cv.certstore.span(), (4, 5))
-            cv._lo_cache = (0.0, 1)                          # force refresh
+            cv._lo_cache = (float("-inf"), 1)                # force refresh (0.0 is not "old" just after boot)
             self.assertEqual(cv._status_msg()["lo"], 4)
             # requesting side: a peer that advertises lo=4 is not a candidate for height 1
             from .bft_net import ConsensusValidator as CV
