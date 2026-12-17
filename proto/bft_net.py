@@ -207,6 +207,8 @@ class ConsensusValidator:
         self._sync_mb = self.SYNC_REPLY_INIT
         self._peer_busy = {}                             # addr -> monotonic time until which we skip it
         self._lo_cache = (0.0, 1)
+        self._holes = set()                              # V-051: committed heights with no stored certificate
+        self._fill = None; self._fill_t = 0.0            # outstanding hole-fill request; last attempt
         self._hs_pending = 0; self._banned = {}; self._my_fp = None
 
     # ---------- framing ----------
@@ -641,6 +643,23 @@ class ConsensusValidator:
         # block_id covers new_root, and apply_block fills new_root in place. The syncing peer
         # recomputes new_root itself, so the served block must match the hashed proposal.
         blk_dict = block_to_dict(blk) if self.certstore is not None else None
+        if self.certstore is not None:
+            # V-051: store the certificate BEFORE the ledger commit. The old order (ledger, then
+            # certificate) left a permanent hole when a crash fell between the two. Now a crash in
+            # between leaves a certificate one height ahead of the ledger, which is harmless: the
+            # block is finalized, and the node re-applies it on restart (the write is idempotent).
+            cert = self._finality_cert(bid)
+            if not cert:
+                # V-043: never persist (and later SERVE) a certificate we know is below quorum.
+                # V-051: remember the height, so the hole is filled from a peer that has it.
+                self.stats["cert_incomplete"] = self.stats.get("cert_incomplete", 0) + 1
+                self._holes.add(blk.height)
+            else:
+                try:
+                    self.certstore.put(blk.height, bid, blk_dict, cert)
+                except Exception as ex:
+                    self._cert_write_failed(ex); self._holes.add(blk.height)
+                if self.halted: return
         try:
             self.node.apply_block(blk, final=True)         # V-010 enforcement; V-050: one transaction
             self._commit_t[blk.height] = time.monotonic()  # V-045 lag-serve grace
@@ -650,23 +669,11 @@ class ConsensusValidator:
             self.finalized[blk.height] = (bid, lat)
             self.stats["committed"] += 1; self.fin_txs += len(blk.txs)
             for tx in blk.txs: self.mempool.pop((tx.frm, tx.nonce), None)
-            # persist (block, finality certificate) so a lagging/restarted peer can QC-verify-sync
-            if self.certstore is not None:
-                cert = self._finality_cert(bid)
-                if not cert:
-                    # V-043: never persist (and later SERVE) a certificate we know is below quorum;
-                    # a syncing peer would reject it anyway. Leave the height absent so peers sync it
-                    # from a node that holds a complete certificate.
-                    self.stats["cert_incomplete"] = self.stats.get("cert_incomplete", 0) + 1
-                else:
-                    try:
-                        self.certstore.put(blk.height, bid, blk_dict, cert)
-                    except Exception as ex:
-                        self._cert_write_failed(ex)
-                    if self.cert_retain and blk.height % 1000 == 0 and blk.height > self.cert_retain:
-                        try: self.stats["cert_pruned"] = self.stats.get("cert_pruned", 0) + \
-                                self.certstore.prune_below(blk.height - self.cert_retain)
-                        except Exception as ex: self._cert_write_failed(ex)
+            if self.certstore is not None and self.cert_retain and blk.height % 1000 == 0 \
+                    and blk.height > self.cert_retain:
+                try: self.stats["cert_pruned"] = self.stats.get("cert_pruned", 0) + \
+                        self.certstore.prune_below(blk.height - self.cert_retain)
+                except Exception as ex: self._cert_write_failed(ex)
             if blk.height % self.ckpt_every == 0:        # periodic bounded agreement checkpoint
                 self.checkpoints.append([blk.height, blk.new_root.hex(),
                                          self.stats["committed"], self.fin_txs, self.node.state.supply()])
@@ -832,6 +839,8 @@ class ConsensusValidator:
             self.peers.pop(addr, None); wtask.cancel()
             if self._req is not None and self._req["q"] is q:
                 self._req = None                         # outstanding request died with the connection
+            if self._fill is not None and self._fill["q"] is q:
+                self._fill = None                        # V-051: likewise a hole-fill request
             try: writer.close()
             except Exception: pass
 
@@ -943,6 +952,11 @@ class ConsensusValidator:
             await self._serve_request(q, m)
             return
         if t == "busy":
+            f = self._fill
+            if f is not None and m.get("rid") == f["rid"]:        # V-051 hole-fill request refused
+                self._fill = None
+                if f["addr"]: self._peer_busy[f["addr"]] = time.monotonic() + min(30.0, float(m.get("retry", 1.0)))
+                return
             # V-046 backpressure: the peer is over its serving budget (or does not keep that history).
             req = self._req
             if req is not None and m.get("rid") == req["rid"]:
@@ -954,8 +968,11 @@ class ConsensusValidator:
         if t == "blocks":
             # APPLY a range, independently QC-verifying every certificate before trusting a block.
             items = m.get("items", [])
-            if not items or self.halted: return
             rid = m.get("rid")
+            f = self._fill
+            if f is not None and rid is not None and rid == f["rid"]:
+                self._fill = None; self._fill_holes(items, f); return
+            if not items or self.halted: return
             if rid is not None:
                 # V-046 duplicate-response prevention: only the reply to OUR outstanding request is
                 # processed; a late/duplicate reply is dropped before any verification work.
@@ -1218,8 +1235,90 @@ class ConsensusValidator:
                         self._request_next()
                 else:
                     self.syncing = False
+                f = self._fill
+                if f is not None and now - f["t"] > self.SYNC_REQ_TIMEOUT:
+                    if f["addr"]: self._peer_busy[f["addr"]] = now + 5.0
+                    self._fill = None
+                if self._holes and not self.syncing and self._fill is None and now - self._fill_t >= self.FILL_EVERY:
+                    self._fill_t = now; self._request_fill(now)
             except Exception:
                 pass
+
+    # ---------- V-051 certificate holes ----------
+    FILL_WINDOW = 1000           # heights back from the tip that are checked and refilled
+    FILL_EVERY = 1.0             # s between hole-fill requests
+    FILL_BATCH = 16              # heights per request
+
+    def _fill_lo(self) -> int:
+        """Lowest height whose certificate this node can verify itself. On admission chains the
+        validator-set history is kept only back to the evidence horizon (admission.end_block)."""
+        tip = self.node.height(); lo = tip - self.FILL_WINDOW + 1
+        p = self.node.admission
+        if p is not None:
+            lo = max(lo, tip - max(p.evidence_max_age, p.commit_lag))
+        return max(1, lo)
+
+    def _scan_holes(self):
+        """Startup: find committed heights in the window with no stored certificate (a crash, a lost
+        write, or an incomplete certificate before the last restart)."""
+        if self.certstore is None: return
+        lo, hi = self._fill_lo(), self.node.height()
+        if hi < lo: return
+        have = {r[0] for r in self.certstore.db.execute(
+            "SELECT height FROM certs WHERE height BETWEEN ? AND ?", (lo, hi))}
+        found = set(range(lo, hi + 1)) - have
+        self._holes |= found
+        self.stats["cert_holes_found"] = self.stats.get("cert_holes_found", 0) + len(found)
+
+    def _request_fill(self, now):
+        if self.halted or self.certstore is None: return
+        lo = self._fill_lo()
+        old = {h for h in self._holes if h < lo}
+        if old:                                          # can no longer be verified here: give up, visibly
+            self._holes -= old
+            self.stats["cert_holes_expired"] = self.stats.get("cert_holes_expired", 0) + len(old)
+        if not self._holes: return
+        a = min(self._holes); b = a
+        while b + 1 in self._holes and b + 1 - a < self.FILL_BATCH: b += 1
+        cands = [q for (_w, q) in list(self.peers.values())
+                 if getattr(q, "status_h", 0) >= b and getattr(q, "srv", True)
+                 and getattr(q, "lo", 1) <= a and self._peer_busy.get(getattr(q, "addr", None), 0) <= now]
+        if not cands:
+            self.stats["cert_fill_no_peer"] = self.stats.get("cert_fill_no_peer", 0) + 1; return
+        q = random.choice(cands)
+        self._req_seq += 1; rid = self._req_seq
+        try:
+            self._enqueue(q, {"t": "get_blocks", "frm": a, "to": b, "rid": rid, "mb": self.SYNC_REPLY_INIT})
+        except asyncio.QueueFull:
+            return
+        self._fill = {"rid": rid, "q": q, "addr": getattr(q, "addr", None), "t": now}
+        self.stats["cert_fill_reqs"] = self.stats.get("cert_fill_reqs", 0) + 1
+
+    def _fill_holes(self, items, f):
+        """Store certificates for our holes, each verified exactly as a syncing peer would verify it
+        (>2/3 of the validator set at that height, bound to this chain). Nothing else is trusted."""
+        from .finality import verify_finality_cert
+        from .evidence import block_id
+        lo = self._fill_lo(); bad = False
+        for it in items:
+            try:
+                blk = block_from_dict(it["blk"]); h = blk.height; cert = it["cert"]
+            except Exception:
+                bad = True; continue
+            if h not in self._holes or h < lo or h > self.node.height():
+                continue
+            bid = block_id(blk)
+            if not verify_finality_cert(h, bid, cert, self.node.validator_set_at(h), self.reg, self.node.chain_id):
+                bad = True; continue
+            try:
+                self.certstore.put(h, bid, block_to_dict(blk), cert)
+            except Exception as ex:
+                self._cert_write_failed(ex); return
+            self._holes.discard(h)
+            self.stats["cert_holes_filled"] = self.stats.get("cert_holes_filled", 0) + 1
+        if bad:
+            self.stats["cert_fill_bad"] = self.stats.get("cert_fill_bad", 0) + 1
+            if f["addr"]: self._peer_busy[f["addr"]] = time.monotonic() + 30.0
 
     # ---------- V-044 storage protection ----------
     def _cert_write_failed(self, ex):
@@ -1382,6 +1481,7 @@ class ConsensusValidator:
                                                 ssl=sctx, ssl_handshake_timeout=T.HANDSHAKE_TIMEOUT)
         else:
             server = await asyncio.start_server(self._handle, self.host, self.port)
+        self._scan_holes()                                  # V-051: refill what a crash left out
         from .durable import VoteLogWriter
         self._votelog = VoteLogWriter(self.guard.path)      # V-050: vote-log fsync off the event loop
         await asyncio.sleep(self.warmup)                    # let peers connect (longer for TLS)
