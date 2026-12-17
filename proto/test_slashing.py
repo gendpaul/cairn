@@ -242,9 +242,11 @@ class TestV058TxChainBinding(unittest.TestCase):
                 n = Node(os.path.join(d, "w.db"), {}, reg, policy=ScheduleGPolicy(SUP))
                 a = n.state._get_acct(addr); a["bal"] = 10**6; n.state._put_acct(addr, a)
                 n._commit_block(n.height(), n.state.root()); n.close()
+                wallet.CONN["mode"] = "plain"          # the fake connection below is unencrypted
                 wallet.cmd_send(ks, os.path.join(d, "w.db"), OUT[0], 7, 0)
             finally:
                 wallet.asyncio.open_connection = old; os.environ.pop("CAIRN_WALLET_PW", None)
+                wallet.CONN["mode"] = "tls"
             from .p2p import tx_from_dict
             from .consensus_min import verify_tx
             tx = tx_from_dict(got["m"]["d"])

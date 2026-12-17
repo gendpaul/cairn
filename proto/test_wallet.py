@@ -80,7 +80,7 @@ class TestStakeCommands(unittest.TestCase):
     def run_cli(self, *a):
         self.n.db.commit(); return cli(*a)
     def submit(self, cmd, *a):
-        code, out = self.run_cli(cmd, self.ks, self.db, *a, "127.0.0.1", self.c.port)
+        code, out = self.run_cli(cmd, self.ks, self.db, *a, "127.0.0.1", self.c.port, "--plain")
         self.assertEqual(code, 0, out); tx = self.c.take(); self.assertIsNotNone(tx, out)
         self.assertTrue(verify_tx(reg, tx, self.n.chain_id), "signed for this chain"); return tx, out
     def status(self):
@@ -138,20 +138,20 @@ class TestStakeCommands(unittest.TestCase):
         adm._set_jail(self.n.state, self.addr, 1, 1); self.n._commit_block(self.n.height(), self.n.state.root())
         self.assertTrue(self.status().startswith("TOMBSTONED"))
         for a in (("bond", 100, 0), ("unjail", 0)):
-            code, out = self.run_cli(a[0], self.ks, self.db, *a[1:], "127.0.0.1", self.c.port)
+            code, out = self.run_cli(a[0], self.ks, self.db, *a[1:], "127.0.0.1", self.c.port, "--plain")
             self.assertEqual(code, 1); self.assertIn("tombstoned", out)
         tx, _ = self.submit("unbond", 500, 0); self.assertEqual(tx.kind, "unbond")
 
     def test_wrong_password_sends_nothing(self):
         env = dict(ENV, CAIRN_WALLET_PW="wrong")
         r = subprocess.run([sys.executable, "-m", "proto.wallet", "bond", self.ks, self.db, "500", "0",
-                            "127.0.0.1", str(self.c.port)], env=env, capture_output=True, text=True, timeout=120)
+                            "127.0.0.1", str(self.c.port), "--plain"], env=env, capture_output=True, text=True, timeout=120)
         self.assertNotEqual(r.returncode, 0); threading.Event().wait(0.3); self.assertEqual(self.c.got, [])
 
     def test_send_still_works(self):
         tx, out = self.submit("send", K[0][0], 7, 1)
         self.assertEqual((tx.kind, tx.to, tx.amount, tx.fee), ("transfer", K[0][0], 7, 1))
-        code, out = self.run_cli("send", self.ks, self.db, K[0][0], 2000 * PEB, 0, "127.0.0.1", self.c.port)
+        code, out = self.run_cli("send", self.ks, self.db, K[0][0], 2000 * PEB, 0, "127.0.0.1", self.c.port, "--plain")
         self.assertEqual(code, 1); self.assertIn("insufficient balance", out)
 
     def test_chain_without_admission(self):
@@ -193,13 +193,13 @@ class TestLiveWalletBond(unittest.TestCase):
                         out = (await p.communicate())[0].decode(); assert p.returncode == 0, out; return out
                     db = os.path.join(d, "n4.db")
                     await asyncio.sleep(3)
-                    log["bond_out"] = await run("bond", ks, db, W, 0, "127.0.0.1", ports[0])
+                    log["bond_out"] = await run("bond", ks, db, W, 0, "127.0.0.1", ports[0], "--plain")
                     while me.node.height() < 50 and addr not in me.node.validator_set_at(me.node.height() + 1):
                         await asyncio.sleep(0.2)
                     log["joined_at"] = me.node.height(); await asyncio.sleep(4)
                     log["status_in"] = await run("stake", ks, db)
                     log["pc_before_unbond"] = me.stats.get("precommits", 0)
-                    log["unbond_out"] = await run("unbond", ks, db, W, 0, "127.0.0.1", ports[1])
+                    log["unbond_out"] = await run("unbond", ks, db, W, 0, "127.0.0.1", ports[1], "--plain")
                     h0 = me.node.height()
                     while me.node.height() < h0 + 60 and addr in me.node.validator_set_at(me.node.height() + 1):
                         await asyncio.sleep(0.2)

@@ -17,6 +17,15 @@ Commands:
   python -m proto.wallet unjail  <keystore.json> <node.db> <fee> [host port]
   python -m proto.wallet receipt <keystore.json> <node.db> [out.json]
 
+Submitting (send/bond/unbond/unjail) goes to a node at [host port] (default 127.0.0.1 7200) over the
+node's encrypted, authenticated connection (TLS 1.3 + the ML-DSA greeting that open-mode nodes require):
+  --net NAME       network name the node must be on (default: accept the node's and print it)
+  --node-id crn1…  identity the node must prove (default: accept any and print it)
+  --plain          unencrypted legacy connection, for local test nodes run without TLS only
+The wallet greets the node with a throwaway key made for that one connection, never the account key.
+It reports a submission only after the node has proved its identity and admitted the connection; the
+node then relays the transaction. Inclusion in a block is NOT confirmed: check with `balance`.
+
 Amounts and fees are in pebbles (1 CRN = 100,000,000 pebbles). bond/unbond/unjail need a chain with
 on-chain validator admission. Bonding makes you a CANDIDATE; the chain decides at each epoch
 boundary whether you join the set, and your node must be running to validate. Bonded stake can be
@@ -28,11 +37,10 @@ chain's own rules, so a mistake is reported without spending a fee or a nonce.
   python -m proto.wallet recover <keystore.json>     # verify password decrypts the key
 """
 from __future__ import annotations
-import asyncio, getpass, hashlib, json, os, sys
+import asyncio, getpass, hashlib, json, os, ssl, sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from .crypto_core import SuiteRegistry, address, NETWORK_ID
 from .consensus_min import Tx, sign_tx
-from .p2p import tx_to_dict
 
 reg = SuiteRegistry()
 SUITE = 0x0001
@@ -45,7 +53,7 @@ def _kdf(pw: bytes, salt: bytes) -> bytes:
 def _encrypt(sk: bytes, pw: str) -> dict:
     salt = os.urandom(16); key = _kdf(pw.encode(), salt); nonce = os.urandom(12)
     ct = AESGCM(key).encrypt(nonce, sk, None)
-    return {"kdf": "scrypt-n32768-r8-p1", "salt": salt.hex(), "nonce": nonce.hex(), "ct": ct.hex()}
+    return {"kdf": "scrypt-n16384-r8-p1", "salt": salt.hex(), "nonce": nonce.hex(), "ct": ct.hex()}
 
 def _decrypt(enc: dict, pw: str) -> bytes:
     key = _kdf(pw.encode(), bytes.fromhex(enc["salt"]))
@@ -103,12 +111,145 @@ def cmd_balance(ks, node_db):
         print(f"status         : PENDING — last {h - fh} block(s) not yet finalized; "
               f"balance may change until finalized")
 
-def _submit(tx, host, port):
+# how transactions reach a node; set from the command line by main()
+CONN = {"mode": "tls", "net": None, "node_id": None}
+WALLET_SW = "cairn-wallet"
+FRAME_MAX = 8_000_000            # a node's own frame limit
+
+
+class SubmitError(Exception):
+    pass
+
+
+def _frame(obj) -> bytes:
+    d = json.dumps(obj).encode(); return len(d).to_bytes(4, "big") + d
+
+
+async def _read_frame(r, limit):
+    n = int.from_bytes(await r.readexactly(4), "big")
+    if n <= 0 or n > limit: raise SubmitError("the node sent a malformed frame")
+    return json.loads(await r.readexactly(n))
+
+
+def _client_ctx(net):
+    from . import transport as T
+    if net: return T.open_client_context(net)
+    # network not given: same settings without ALPN; the network is learnt from the node's greeting
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3; ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE          # the node's certificate is bound by the signed greeting below
+    return ctx
+
+
+async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> dict:
+    """Deliver `tx` to an open-mode node: TLS 1.3, then the mutual ML-DSA greeting of proto.transport
+    (each side signs the network, both nonces and the node's certificate fingerprint, which defeats a
+    relaying man in the middle), then wait until the node has admitted the connection (its first
+    status message) before sending. Returns what the node proved and reported."""
+    from . import transport as T
+    try:
+        r, w = await asyncio.wait_for(asyncio.open_connection(host, int(port), ssl=_client_ctx(net)), timeout)
+    except (OSError, asyncio.TimeoutError, ssl.SSLError) as e:
+        raise SubmitError(f"could not open an encrypted connection to {host}:{port} ({e.__class__.__name__}: {e})"
+                          " - is a node listening there with TLS? (use --plain only for a test node without TLS)")
+    try:
+        try:
+            ph = await asyncio.wait_for(_read_frame(r, 16384), T.HANDSHAKE_TIMEOUT)
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ValueError):
+            raise SubmitError("the node did not send a Cairn greeting (wrong port, or not an open-mode node)")
+        if (not isinstance(ph, dict) or ph.get("t") != "hello" or ph.get("v") != T.AUTH_VERSION
+                or not isinstance(ph.get("net"), str) or not isinstance(ph.get("n"), str) or len(ph["n"]) != 32
+                or not isinstance(ph.get("pk"), str)):
+            raise SubmitError("the node's greeting is not one this wallet understands")
+        if net is not None and ph["net"] != net:
+            raise SubmitError(f"the node is on network {ph['net']!r}, not {net!r}: nothing sent")
+        net = ph["net"]
+        try:
+            ppk = bytes.fromhex(ph["pk"])
+        except ValueError:
+            raise SubmitError("the node's greeting carries a malformed key")
+        pk, sk = reg.get(SUITE).keygen()        # throwaway identity for this connection only
+        nonce = os.urandom(16).hex()
+        w.write(_frame({"t": "hello", "v": T.AUTH_VERSION, "net": net, "pk": pk.hex(), "n": nonce,
+                        "sw": WALLET_SW}))
+        fp = T.peer_fingerprint(w.get_extra_info("ssl_object"))
+        if not fp: raise SubmitError("the node presented no certificate")
+        sig = reg.sign(SUITE, "p2p", sk, T.auth_transcript(net, fp, nonce, ph["n"], "c"))
+        w.write(_frame({"t": "auth", "sig": sig.hex()})); await w.drain()
+        try:
+            pa = await asyncio.wait_for(_read_frame(r, 16384), T.HANDSHAKE_TIMEOUT)
+            ok = (isinstance(pa, dict) and pa.get("t") == "auth" and
+                  reg.verify(SUITE, "p2p", ppk, T.auth_transcript(net, fp, nonce, ph["n"], "s"),
+                             bytes.fromhex(pa["sig"])))
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+            raise SubmitError("the node closed the connection during the greeting")
+        except (ValueError, KeyError, TypeError):
+            ok = False
+        if not ok:
+            raise SubmitError("the node failed to prove its identity for this connection "
+                              "(possible interception): nothing sent")
+        ident = address(SUITE, ppk)
+        if node_id is not None and ident != node_id:
+            raise SubmitError(f"the node proved identity {ident}, not the expected {node_id}: nothing sent")
+        # admitted? the node announces its height to every admitted peer about once a second
+        status = None
+        try:
+            async def first_status():
+                while True:
+                    m = await _read_frame(r, FRAME_MAX)
+                    if isinstance(m, dict) and m.get("t") == "status": return m
+            status = await asyncio.wait_for(first_status(), timeout)
+        except asyncio.IncompleteReadError:
+            raise SubmitError("the node closed the connection after the greeting: it may be full or limiting "
+                              "connections from your address; try again later or another node")
+        except asyncio.TimeoutError:
+            raise SubmitError("the node accepted the greeting but sent nothing for %.0f s: nothing sent" % timeout)
+        from .p2p import tx_to_dict
+        w.write(_frame({"t": "tx", "d": tx_to_dict(tx)})); await w.drain()
+        await asyncio.sleep(0.3)                 # let the frame leave before the close notification
+        h = status.get("h")
+        return {"mode": "tls", "net": net, "node": ident,
+                "height": h if isinstance(h, int) else None, "role": status.get("role")}
+    finally:
+        try:
+            w.close(); await asyncio.wait_for(w.wait_closed(), 2.0)
+        except Exception:
+            pass
+
+
+def _submit_plain(tx, host, port):
+    from .p2p import tx_to_dict
     async def go():
         r, w = await asyncio.open_connection(host, int(port))
         payload = json.dumps({"t": "tx", "d": tx_to_dict(tx)}).encode()
         w.write(len(payload).to_bytes(4, "big") + payload); await w.drain(); w.close()
-    asyncio.run(go())
+    try:
+        asyncio.run(go())
+    except OSError as e:
+        raise SubmitError(f"could not connect to {host}:{port} ({e})")
+    return {"mode": "plain"}
+
+
+def _submit(tx, host, port, conn=None):
+    c = CONN if conn is None else conn
+    try:
+        if c.get("mode") == "plain":
+            return _submit_plain(tx, host, port)
+        return asyncio.run(submit_open(tx, host, port, c.get("net"), c.get("node_id")))
+    except SubmitError as e:
+        print(f"not submitted: {e}"); sys.exit(1)
+    except (OSError, ValueError, asyncio.IncompleteReadError) as e:      # includes ssl.SSLError
+        print(f"not submitted: the connection to {host}:{port} failed ({e.__class__.__name__}: {e})"); sys.exit(1)
+
+
+def _delivered(info, host, port):
+    if info.get("mode") == "plain":
+        return f"sent UNENCRYPTED to {host}:{port} (no confirmation; legacy test mode)"
+    hh = f", node height {info['height']}" if info.get("height") is not None else ""
+    return (f"delivered over TLS to {host}:{port}: node {info['node']} on network {info['net']!r}{hh}; "
+            "the node relays it to the validators")
+
 
 def _build(ks, node_db, kind, to, amount, fee):
     """Sign a tx for the chain of `node_db`, after checking it against that node's state with the
@@ -133,26 +274,27 @@ def _build(ks, node_db, kind, to, amount, fee):
 
 def cmd_send(ks, node_db, to, amount, fee, host="127.0.0.1", port=7200):
     tx = _build(ks, node_db, "transfer", to, amount, fee)
-    _submit(tx, host, port)
+    info = _submit(tx, host, port)
     print(BANNER)
     print(f"submitted TESTNET tx: {tx.amount:,} peb {tx.frm[:12]}… -> {to[:12]}…  nonce={tx.nonce} fee={tx.fee}")
-    print(f"(gossiped to {host}:{port}; confirm with `balance` after the next block)")
+    print(_delivered(info, host, port))
+    print("not yet in a block: confirm with `balance` after the next blocks")
 
 def cmd_bond(ks, node_db, amount, fee, host="127.0.0.1", port=7200):
-    tx = _build(ks, node_db, "bond", None, amount, fee); _submit(tx, host, port)
-    print(BANNER)
+    tx = _build(ks, node_db, "bond", None, amount, fee); info = _submit(tx, host, port)
+    print(BANNER); print(_delivered(info, host, port))
     print(f"submitted bond of {tx.amount:,} peb (nonce {tx.nonce}, fee {tx.fee}) to {host}:{port}")
     print("you become a candidate; the chain decides at the next epoch boundary. Check with `stake`.")
 
 def cmd_unbond(ks, node_db, amount, fee, host="127.0.0.1", port=7200):
-    tx = _build(ks, node_db, "unbond", None, amount, fee); _submit(tx, host, port)
-    print(BANNER)
+    tx = _build(ks, node_db, "unbond", None, amount, fee); info = _submit(tx, host, port)
+    print(BANNER); print(_delivered(info, host, port))
     print(f"submitted unbond of {tx.amount:,} peb (nonce {tx.nonce}, fee {tx.fee}) to {host}:{port}")
     print("it stays slashable and returns to your balance after the unbonding delay. Check with `stake`.")
 
 def cmd_unjail(ks, node_db, fee, host="127.0.0.1", port=7200):
-    tx = _build(ks, node_db, "unjail", None, 0, fee); _submit(tx, host, port)
-    print(BANNER)
+    tx = _build(ks, node_db, "unjail", None, 0, fee); info = _submit(tx, host, port)
+    print(BANNER); print(_delivered(info, host, port))
     print(f"submitted unjail (nonce {tx.nonce}, fee {tx.fee}) to {host}:{port}")
     print("you become a candidate again; the chain decides at the next epoch boundary.")
 
@@ -248,7 +390,25 @@ def cmd_recover(ks):
     except Exception:
         print("recovery FAILED: wrong password or corrupt keystore"); sys.exit(1)
 
+def _take_options(a):
+    """Pull the connection options out of the argument list (they may appear anywhere)."""
+    rest, it = [], iter(a)
+    for x in it:
+        k, eq, v = x.partition("=")
+        if x == "--plain": CONN["mode"] = "plain"
+        elif k in ("--net", "--node-id"):
+            v = v if eq else next(it, None)
+            if not v: print(f"{k} needs a value"); sys.exit(1)
+            CONN["net" if k == "--net" else "node_id"] = v
+        elif x.startswith("--"): print(f"unknown option {x}"); sys.exit(1)
+        else: rest.append(x)
+    if CONN["mode"] == "plain" and (CONN["net"] or CONN["node_id"]):
+        print("--net/--node-id need the encrypted connection; drop --plain"); sys.exit(1)
+    return rest
+
+
 def main(a):
+    a = _take_options(a)
     if not a: print(__doc__); return
     c = a[0]
     {"new": lambda: cmd_new(a[1]), "address": lambda: cmd_address(a[1]),
