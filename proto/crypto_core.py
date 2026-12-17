@@ -78,6 +78,7 @@ DOMAIN = {
     "receipt":  b"crn-receipt-v1",
     "release":  b"crn-release-v1",
     "p2p":      b"crn-p2p-auth-v1",     # peer-identity handshake (proto.transport, open admission)
+    "peer":     b"crn-peer-record-v1",  # signed peer address record (proto.peerbook, V-014)
 }
 
 # Correction (PHASE_III_CORRECTIONS #10): the signed preimage must bind the

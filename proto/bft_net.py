@@ -21,6 +21,7 @@ from .consensus_min import Block, Tx, verify_tx, overlay, apply_tx
 from .node import Node
 from .p2p import tx_from_dict, tx_to_dict, block_to_dict, block_from_dict
 from . import admission as adm
+from . import peerbook as PB
 from .evidence import (SUITE, vote_bytes, proposal_bytes, block_id, verify_sig, strict_vote,
                        make_evidence, MAX_EVIDENCE_PER_BLOCK)
 
@@ -214,6 +215,12 @@ class ConsensusValidator:
         self._holes = set()                              # V-051: committed heights with no stored certificate
         self._fill = None; self._fill_t = 0.0            # outstanding hole-fill request; last attempt
         self._hs_pending = 0; self._banned = {}; self._my_fp = None
+        # V-014 discovery (open mode): address table, our signed record, discovered outbound dials
+        self.book = None; self._my_rec = None; self._my_rec_t = 0.0
+        self._outd = {}                                  # addr -> identity it must prove
+        self._dials = set()
+        # V-014 stale-tip alarm (every mode): no new block for stale_tip_s (None = derived)
+        self.stale = False; self.stale_tip_s = None; self._adv_h = -1; self._adv_t = time.monotonic()
 
     # ---------- framing ----------
     # Sending is DECOUPLED from receiving via a per-peer bounded outbound queue drained by a
@@ -845,6 +852,7 @@ class ConsensusValidator:
     MAX_PENDING_HANDSHAKES = 32  # unauthenticated connections held at once
     BAN_SCORE = 100              # misbehaviour score at which an identity is disconnected and banned
     BAN_SECONDS = 3600.0
+    MAX_PER_GROUP = 16           # non-validator inbound connections from one /16 (V-014)
 
     def _open_mode(self):
         return bool(self.tls) and self.tls.get("mode") == "open"
@@ -912,10 +920,27 @@ class ConsensusValidator:
                for q in peers): return deny("admit_duplicate")
         if ident in self.stakes: return True                     # reserved validator slot
         if inbound:
-            others = [q for q in peers if getattr(q, "inbound", False) and getattr(q, "ident", None) not in self.stakes]
-            if len(others) >= self.tls.get("max_inbound", self.MAX_INBOUND): return deny("admit_full")
+            others = [q for q in peers if getattr(q, "inbound", False) and not getattr(q, "evicted", False)
+                      and getattr(q, "ident", None) not in self.stakes]
             if sum(1 for q in others if getattr(q, "ip", None) == ip) >= self.tls.get("max_per_ip", self.MAX_PER_IP):
                 return deny("admit_ip_limit")
+            groups = {}
+            for q in others: groups.setdefault(PB.netgroup(getattr(q, "ip", "")), []).append(q)
+            mine = len(groups.get(PB.netgroup(ip), ()))
+            if mine >= self.tls.get("max_per_group", self.MAX_PER_GROUP): return deny("admit_group_limit")
+            if len(others) >= self.tls.get("max_inbound", self.MAX_INBOUND):
+                # V-014: full. Room is made only by taking the youngest connection of the most crowded
+                # subnet, and only for a newcomer from a less crowded one. Many slots held from a few
+                # subnets therefore cannot keep a newcomer from another subnet out.
+                big = max(groups.values(), key=len)
+                if mine + 1 >= len(big): return deny("admit_full")
+                victim = max(big, key=lambda q: getattr(q, "t0", 0.0))
+                victim.evicted = True; victim.kick = True
+                w = getattr(victim, "w", None)
+                if w is not None:
+                    try: w.close()
+                    except Exception: pass
+                self.stats["admit_evict"] = self.stats.get("admit_evict", 0) + 1
         return True
 
     def _penalize(self, q, pts, why):
@@ -943,9 +968,13 @@ class ConsensusValidator:
         # V-046: a tiny bounded low-priority queue for sync-history replies, a writer wake-up event,
         # and the connection's address (targeted requests / busy back-off are per peer)
         q.sq = asyncio.Queue(maxsize=2); q.wake = asyncio.Event(); q.addr = addr; q.status_seen = False
+        q.t0 = time.monotonic(); q.w = writer
         self.peers[addr] = (writer, q); self.stats["peers"] = max(self.stats["peers"], len(self.peers))
         self._set_keepalive(writer)
         wtask = asyncio.create_task(self._writer(writer, q))     # dedicated outbound writer
+        if self.book is not None:
+            if not inbound: self.book.good(addr, ident)          # V-014: it proved the identity we expected
+            self._peer_hello(q)
         try:
             while self.running:
                 # read with an idle timeout: a half-open connection (peer host gone, no FIN/RST)
@@ -978,6 +1007,7 @@ class ConsensusValidator:
         # state and large payloads); handle them before the gossip dedup gate.
         if t in ("status", "get_blocks", "blocks", "busy"):
             await self._on_sync(m, q); return
+        if t in ("addr", "getaddr"): self._on_addr(m, q); return  # V-014: point to point
         if t == "inv": await self._on_inv(m, q); return          # V-047: point to point, not gossiped
         if t == "want": await self._on_want(m, q); return
         mid = self._mid(raw)
@@ -1571,12 +1601,8 @@ class ConsensusValidator:
             try:
                 expected = None
                 if self._open_mode():
-                    from . import transport as T
                     expected = self.tls.get("expect", {}).get((h, p))   # optional identity pin
-                    cctx = T.open_client_context(self.tls["network"])
-                    coro = asyncio.open_connection(h, p, ssl=cctx, server_hostname="cairn",
-                                                   ssl_handshake_timeout=T.HANDSHAKE_TIMEOUT, **self._src_kw())
-                    limit = self.CONNECT_TIMEOUT + T.HANDSHAKE_TIMEOUT
+                    coro, limit = self._open_conn(h, p), None
                 elif self.tls:
                     from . import transport as T
                     peer_cert = self.tls["peer_certs"].get((h, p))
@@ -1588,7 +1614,7 @@ class ConsensusValidator:
                 else:
                     coro = asyncio.open_connection(h, p, **self._src_kw())
                     limit = self.CONNECT_TIMEOUT
-                r, w = await asyncio.wait_for(coro, limit)
+                r, w = await (coro if limit is None else asyncio.wait_for(coro, limit))
                 asyncio.create_task(self._handle(r, w, inbound=False, expected=expected))
                 backoff = 0.5
                 await asyncio.sleep(1.0)                          # let _handle register the peer
@@ -1598,6 +1624,180 @@ class ConsensusValidator:
                     import sys; print(f"[conn-err {h}:{p}] {type(e).__name__}: {e}", file=sys.stderr)
                 await asyncio.sleep(backoff * (0.5 + random.random()))   # jittered: no reconnect storms
                 backoff = min(backoff * 2, self.DIAL_BACKOFF_MAX)
+
+    async def _open_conn(self, h, p):
+        from . import transport as T
+        cctx = T.open_client_context(self.tls["network"])
+        return await asyncio.wait_for(
+            asyncio.open_connection(h, p, ssl=cctx, server_hostname="cairn",
+                                    ssl_handshake_timeout=T.HANDSHAKE_TIMEOUT, **self._src_kw()),
+            self.CONNECT_TIMEOUT + T.HANDSHAKE_TIMEOUT)
+
+    # ---------- V-014 discovery and eclipse resistance ----------
+    OUTBOUND = 8                 # discovered outbound connections (beyond the bootstrap list), one per /16
+    ADDR_MAX = 16                # records per addr message
+    ADDR_RATE = 0.1              # unsolicited records accepted per second per connection ...
+    ADDR_BURST = 4.0             # ... with this burst
+    ADDR_FRESH = 600             # s: a record this recent, newly learned, is passed on ...
+    ADDR_RELAY = 2               # ... to this many peers (how a node's announcement spreads)
+    ANCHORS = 2                  # outbound peers saved at shutdown and dialed first on restart
+    REC_EVERY = 3600.0           # s between re-signing (and re-announcing) our own record
+    BOOK_SAVE_EVERY = 600.0
+    STALE_TIP_MIN = 30.0         # s without a new block before the stale-tip alarm ...
+    STALE_TIP_ROUNDS = 10        # ... or this many round timeouts / block intervals, if longer
+
+    def _discovery_on(self):
+        return self._open_mode() and self.tls.get("discovery", True)
+
+    def _bump(self, k, n=1):
+        self.stats[k] = self.stats.get(k, 0) + n
+
+    def _sign_record(self):
+        host, port = self.tls.get("advertise", (self.host, self.port))
+        if not PB.addr_ok(host, port, self.tls.get("allow_local_addrs", False)):
+            self._my_rec = None; return                    # nothing routable to announce: listen only
+        self._my_rec = PB.make_record(self.reg, SUITE, self.sk, self.pk, self.tls["network"], host, port)
+        self._my_rec_t = time.time()
+
+    def _peer_hello(self, q):
+        """On every new connection: announce ourselves; on outbound ones also ask for addresses
+        (only the side that chose the connection asks, so an inbound attacker gets no getaddr)."""
+        if self._my_rec is not None: self._send(q, {"t": "addr", "recs": [self._my_rec]}, "addr_sent")
+        if not q.inbound:
+            q.getaddr_sent = True; self._send(q, {"t": "getaddr"}, "getaddr_sent")
+
+    def _on_addr(self, m, q):
+        if self.book is None or q is None: return
+        now = time.time()
+        if m.get("t") == "getaddr":
+            # answered once per connection, and only to a peer that dialed us (Bitcoin does the same:
+            # an outbound peer cannot map our table by asking repeatedly)
+            if getattr(q, "inbound", False) and not getattr(q, "getaddr_served", False):
+                q.getaddr_served = True
+                recs = self.book.sample(self.ADDR_MAX - 1, now)
+                if self._my_rec is not None: recs.append(self._my_rec)
+                self._send(q, {"t": "addr", "recs": recs, "re": 1}, "addr_sent")
+            return
+        recs = m.get("recs")
+        if not isinstance(recs, list) or len(recs) > self.ADDR_MAX:
+            self._penalize(q, 10, "addr_oversize"); return
+        solicited = bool(m.get("re")) and getattr(q, "getaddr_sent", False) and not getattr(q, "getaddr_done", False)
+        if solicited:
+            q.getaddr_done = True
+        else:
+            mono = time.monotonic()
+            tok = min(self.ADDR_BURST, getattr(q, "addr_tok", self.ADDR_BURST)
+                      + (mono - getattr(q, "addr_t", mono)) * self.ADDR_RATE)
+            q.addr_t = mono
+        fresh = []
+        for rec in recs:
+            if not solicited:
+                if tok < 1: self._bump("addr_rate_drop"); continue
+                tok -= 1
+            r = self.book.add(rec, getattr(q, "ip", ""), now)
+            self._bump("addr_" + r)
+            if r == "bad_sig": self._penalize(q, 20, "addr_bad_sig")
+            elif r == "added" and not solicited and now - rec["ts"] <= self.ADDR_FRESH: fresh.append(rec)
+        if not solicited: q.addr_tok = tok
+        if fresh and len(recs) <= 2:
+            others = [qq for (_w, qq) in list(self.peers.values()) if qq is not q]
+            for qq in self.book.rng.sample(others, min(self.ADDR_RELAY, len(others))):
+                self._send(qq, {"t": "addr", "recs": fresh}, "addr_relayed")
+
+    def _fill_outbound(self):
+        """Keep OUTBOUND discovered outbound connections (one more while the tip is stale), never two in
+        one /16 group, never to an address or identity we are already connected to."""
+        target = self.tls.get("outbound", self.OUTBOUND) + (1 if self.stale else 0)
+        if len(self._outd) >= target: return
+        outs = [q for (_w, q) in list(self.peers.values()) if not q.inbound]
+        groups = {PB.netgroup(q.ip) for q in outs} | {PB.netgroup(a.rsplit(":", 1)[0]) for a in self._outd}
+        addrs = set(self.peers) | set(self._outd) | {"%s:%d" % (h, p) for (h, p) in self.bootstrap}
+        mono = time.monotonic()
+        idents = ({q.ident for (_w, q) in list(self.peers.values())} | set(self._outd.values())
+                  | {i for i, t in self._banned.items() if t > mono})
+        e = self.book.select(exclude_groups=groups, exclude_addrs=addrs, exclude_idents=idents)
+        if e is None: return
+        self.book.attempt(e["addr"])
+        self._dial_disc(e["addr"], e["ident"])
+
+    def _dial_disc(self, addr, ident):
+        self._outd[addr] = ident; self._bump("disc_dials")
+        t = asyncio.create_task(self._dial_once(addr, ident))
+        self._dials.add(t); t.add_done_callback(self._dials.discard)
+
+    async def _dial_once(self, addr, ident):
+        h, p = addr.rsplit(":", 1)
+        try:
+            r, w = await self._open_conn(h, int(p))
+            await self._handle(r, w, inbound=False, expected=ident)
+        except Exception:
+            self._bump("disc_dial_fail")
+        finally:
+            self._outd.pop(addr, None)
+
+    def _stale_after(self):
+        if self.stale_tip_s: return float(self.stale_tip_s)
+        return max(self.STALE_TIP_MIN, self.STALE_TIP_ROUNDS * max(self.block_interval, self.round_timeout))
+
+    def _check_stale(self, now):
+        """Alarm when the chain has not advanced for _stale_after() s: a node that is cut off (eclipsed,
+        partitioned, or its peers all stuck) says so instead of silently showing an old tip."""
+        h = self.node.height()
+        if h > self._adv_h:
+            self._adv_h = h; self._adv_t = now
+            if self.stale:
+                self.stale = False; self._bump("stale_tip_cleared")
+            return
+        if not self.stale and self.halted is None and now - self._adv_t > self._stale_after():
+            self.stale = True; self._bump("stale_tip_alarms")
+            import sys
+            n_out = sum(1 for (_w, q) in list(self.peers.values()) if not q.inbound)
+            print(f"[cairn] STALE TIP: height {h} unchanged for {now - self._adv_t:.0f} s; "
+                  f"{n_out} outbound / {len(self.peers) - n_out} inbound peers; "
+                  f"best height announced {self._best_peer_h()}", file=sys.stderr)
+
+    async def _peer_loop(self):
+        last_save = time.monotonic(); self._adv_t = last_save
+        while self.running:
+            await asyncio.sleep(1.0)
+            now = time.monotonic()
+            self._check_stale(now)
+            if self.book is None: continue
+            if self._my_rec is None or time.time() - self._my_rec_t > self.REC_EVERY:
+                old = self._my_rec; self._sign_record()
+                if old is not None and self._my_rec is not None:
+                    for (_w, q) in list(self.peers.values()):
+                        self._send(q, {"t": "addr", "recs": [self._my_rec]}, "addr_sent")
+            self._fill_outbound()
+            if self.book.dirty and now - last_save > self.BOOK_SAVE_EVERY:
+                self._save_book(); last_save = now
+
+    def _save_book(self):
+        try: self.book.save(self.node.path + ".peers")
+        except OSError: self._bump("book_save_fail")
+
+    def _start_discovery(self):
+        self.book = PB.AddrBook.load(self.node.path + ".peers", self.reg, SUITE, self.tls["network"], self.me,
+                                     self.tls.get("allow_local_addrs", False))
+        self._sign_record()
+        boot = {"%s:%d" % (h, p) for (h, p) in self.bootstrap}
+        for a in PB.take_anchors(self.node.path + ".anchors")[:self.ANCHORS]:
+            try: addr, ident = "%s:%d" % (a["host"], int(a["port"])), a["ident"]
+            except Exception: continue
+            if addr not in boot and addr not in self._outd and isinstance(ident, str) and ident != self.me:
+                self._dial_disc(addr, ident); self._bump("anchor_dials")
+
+    def _stop_discovery(self):
+        """Save the longest-lived discovered outbound peers as anchors, and the address table."""
+        outs = sorted((q for (_w, q) in list(self.peers.values())
+                       if not q.inbound and q.addr in self._outd and q.ident), key=lambda q: q.t0)
+        anchors = [{"host": q.addr.rsplit(":", 1)[0], "port": int(q.addr.rsplit(":", 1)[1]), "ident": q.ident}
+                   for q in outs[:self.ANCHORS]]
+        try:
+            if anchors: PB.save_anchors(self.node.path + ".anchors", anchors)
+        except OSError:
+            self._bump("anchor_save_fail")
+        self._save_book()
 
     async def serve(self, duration):
         if self._open_mode():
@@ -1617,10 +1817,11 @@ class ConsensusValidator:
         self._scan_holes()                                  # V-051: refill what a crash left out
         from .durable import VoteLogWriter
         self._votelog = VoteLogWriter(self.guard.path)      # V-050: vote-log fsync off the event loop
+        if self._discovery_on(): self._start_discovery()    # V-014: address table, own record, anchors
         await asyncio.sleep(self.warmup)                    # let peers connect (longer for TLS)
         self._start_height(); await self._pump_engine()
         tasks = [asyncio.create_task(self._reconnect()), asyncio.create_task(self._timeout_loop()),
-                 asyncio.create_task(self._sync_loop())]
+                 asyncio.create_task(self._sync_loop()), asyncio.create_task(self._peer_loop())]
         if self.disk_guard is not None:
             tasks.append(asyncio.create_task(self._disk_loop()))
         if os.environ.get("CAIRN_DIAG"):
@@ -1632,6 +1833,8 @@ class ConsensusValidator:
         self.running = False
         for t in tasks: t.cancel()
         self._shut = True
+        if self.book is not None: self._stop_discovery()   # V-014: anchors + address table
+        for t in list(self._dials): t.cancel()
         if self._votelog is not None:
             self._votelog.close()
             self.stats["votelog_batches"] = self._votelog.batches; self.stats["votelog_records"] = self._votelog.records
