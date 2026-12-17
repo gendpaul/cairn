@@ -67,8 +67,8 @@ def incremental_sync(node, items, vset_by_height, reg) -> int:
             break                                        # unverified certificate -> refuse
         if hasattr(node, "adopt_set_for"):
             node.adopt_set_for(blk.height)               # V-031: historical set for proposer check
-        node.apply_block(blk)                            # V-010 monetary enforcement runs here
-        node.record_final(blk.height, blk.new_root)
+        node.apply_block(blk, final=True)                # V-010 enforcement; finality record in the
+                                                         # same transaction (V-050)
         applied += 1
     return applied
 

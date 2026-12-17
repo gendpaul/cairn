@@ -76,6 +76,7 @@ class DoubleSignGuard:
         safe liveness stall until the node has synced above H (V-030 / Phase IX §3)."""
     def __init__(self, path):
         self.path = path; self.signed = {}; self.high_water = 0; self.floor = 0
+        self.pending = set()                     # reserved, not yet durable (V-050)
         if os.path.exists(path):
             for line in open(path):
                 try:
@@ -94,6 +95,14 @@ class DoubleSignGuard:
         if h <= self.floor:
             return False                           # restore watermark: unknown past height -> refuse
         return True
+    def reserve(self, h, r, s, b):
+        """V-050: claim (h, r, s) in memory at once, so nothing conflicting can be queued while the
+        record is being made durable on the I/O thread. The vote is released only after that."""
+        self.signed[(h, r, s)] = b
+        if h > self.high_water: self.high_water = h
+        self.pending.add((h, r, s))
+    def line(self, h, r, s, b): return json.dumps([h, r, s, b]) + "\n"
+    def durable(self, h, r, s): self.pending.discard((h, r, s))
     def record(self, h, r, s, b):
         self.signed[(h, r, s)] = b
         if h > self.high_water: self.high_water = h
@@ -140,6 +149,9 @@ class ConsensusValidator:
         self.host = host; self.port = port; self.bootstrap = bootstrap
         self.peers = {}; self.seen = set(); self.mempool = {}
         self.guard = DoubleSignGuard(node.path + ".votes")
+        self._votelog = None                             # V-050 I/O thread, started by serve()
+        self._shut = False                               # serve() has ended: sign nothing more
+        self._pump_lock = None                           # serializes engine-output handling (V-050)
         self.running = True
         self.engine = None; self.blocks = {}            # block_id -> Block (candidates)
         self.signed_pv = {}                              # (round, validator) -> signed prevote dict (QC evidence)
@@ -382,7 +394,7 @@ class ConsensusValidator:
         t = adm.commit_target(e.height, self.node.admission)
         if not t or self.me not in self.node.validator_set_at(t): return
         for (h, r, s), b in list(self.guard.signed.items()):
-            if h == t and s == PRECOMMIT and b:
+            if h == t and s == PRECOMMIT and b and (h, r, s) not in self.guard.pending:
                 vm = self._vote_msg(h, r, s, b); vm["again"] = e.round      # distinct bytes: not deduplicated
                 self._note_vote(vm); await self._bcast(vm)
 
@@ -486,10 +498,28 @@ class ConsensusValidator:
         asyncio.ensure_future(self._pump_engine())
 
     async def _pump_engine(self):
-        """Drain engine.outbox: sign + gossip proposals/votes; apply decision."""
+        """Drain engine.outbox: sign + gossip proposals/votes; apply decision.
+
+        V-050: emitting a vote may now WAIT (its record is made durable on the I/O thread) while the
+        event loop keeps running. Messages that arrive meanwhile may add engine output, so the pump is
+        serialized by a lock and loops until the engine has nothing more to say. Order is kept: a
+        later vote is never sent before an earlier one, and a decision is applied only after our own
+        votes before it are durable and sent."""
         if not self.engine: return
-        self._on_round_change()
-        for m in self.engine.outbox:
+        if self._pump_lock is None: self._pump_lock = asyncio.Lock()
+        async with self._pump_lock:
+            for _ in range(10_000):                      # bounded: each pass consumes engine output
+                if not self.engine: return
+                self._on_round_change()
+                msgs = list(self.engine.outbox); self.engine.outbox.clear()
+                await self._emit_all(msgs)
+                if self.engine.decision and not self.halted and self.node.height() + 1 == self.engine.height:
+                    await self._commit(self.engine.decision, pump=False)
+                    continue
+                if not self.engine.outbox: return
+
+    async def _emit_all(self, msgs):
+        for m in msgs:
             if isinstance(m, Proposal):
                 blk = self.blocks.get(m.block_hash)
                 if blk is not None:
@@ -509,32 +539,44 @@ class ConsensusValidator:
                     await self._bcast(msg)
             else:  # Vote
                 await self._emit_vote(m)
-        self.engine.outbox.clear()
-        if self.engine.decision:
-            await self._commit(self.engine.decision)
 
     async def _emit_vote(self, v: Vote):
         bh = v.block_hash
-        if self.halted:
-            return                                         # V-044: a halted validator never signs
+        if self.halted or self._shut:
+            return                                         # V-044: a halted (or stopped) validator never signs
         if self.me not in self.stakes:
             return                                         # V-046: non-validators never sign or gossip votes
-        if not self.guard.can_sign(self.engine.height, v.round, v.step, bh or ""):
+        h = v.height                                       # V-050: never "the current height" after a wait
+        if not self.guard.can_sign(h, v.round, v.step, bh or ""):
             return                                         # refuse to equivocate (restart-safe)
         try:
-            self.guard.record(self.engine.height, v.round, v.step, bh or "")
+            if self._votelog is None:
+                self.guard.record(h, v.round, v.step, bh or "")
+            else:
+                # V-050: reserve in memory now, make durable on the I/O thread, sign and send only
+                # after the fsync. The loop serves everything else meanwhile.
+                self.guard.reserve(h, v.round, v.step, bh or "")
+                t0 = time.perf_counter()
+                await asyncio.wrap_future(self._votelog.submit(self.guard.line(h, v.round, v.step, bh or "")))
+                self.stats["vote_fsync_s"] = self.stats.get("vote_fsync_s", 0.0) + time.perf_counter() - t0
+                self.guard.durable(h, v.round, v.step)
         except Exception as ex:
+            if not self.running:
+                return                                     # shutting down: the vote is simply not sent
             # V-044: the vote record could not be made durable, so the vote is NOT signed (the
             # record-before-sign order is what makes the guard restart-safe). Previously the error
             # escaped into the connection handler and silently dropped the peer connection.
             self._storage_halt("vote_log_write_failed", ex); return
+        if self.halted or self._shut:
+            return                                         # halted or stopped while waiting: stay silent
         self.stats["prevotes" if v.step == PREVOTE else "precommits"] += 1
-        vm = self._vote_msg(self.engine.height, v.round, v.step, bh)
+        vm = self._vote_msg(h, v.round, v.step, bh)
         self._note_vote(vm)
-        if v.step == PREVOTE and bh:
-            self.signed_pv[(v.round, self.me, bh)] = vm   # retain own signed prevote for QC evidence
-        elif v.step == PRECOMMIT and bh:
-            self.signed_pc[(v.round, self.me, bh)] = vm   # retain own signed precommit for finality cert
+        if self.engine is not None and self.engine.height == h:
+            if v.step == PREVOTE and bh:
+                self.signed_pv[(v.round, self.me, bh)] = vm   # retain own signed prevote for QC evidence
+            elif v.step == PRECOMMIT and bh:
+                self.signed_pc[(v.round, self.me, bh)] = vm   # retain own signed precommit for finality cert
         await self._bcast(vm)
 
     def _proposal_valid(self, bid, blk) -> bool:
@@ -590,7 +632,7 @@ class ConsensusValidator:
                 return votes
         return []
 
-    async def _commit(self, bid):
+    async def _commit(self, bid, pump=True):
         if self.halted: return                             # V-044: never apply after a storage halt
         if self.node.height() + 1 != self.engine.height: return
         blk = self.blocks.get(bid)
@@ -600,8 +642,7 @@ class ConsensusValidator:
         # recomputes new_root itself, so the served block must match the hashed proposal.
         blk_dict = block_to_dict(blk) if self.certstore is not None else None
         try:
-            self.node.apply_block(blk)                     # V-010 enforcement runs here
-            self.node.record_final(blk.height, blk.new_root)
+            self.node.apply_block(blk, final=True)         # V-010 enforcement; V-050: one transaction
             self._commit_t[blk.height] = time.monotonic()  # V-045 lag-serve grace
             if len(self._commit_t) > 512:
                 for k in sorted(self._commit_t)[:-256]: del self._commit_t[k]
@@ -642,7 +683,7 @@ class ConsensusValidator:
                 print(f"[{self.me[:8]}] COMMIT APPLY FAILED h={self.engine.height}: {e!r}", flush=True)
             return
         self._start_height()                               # advance
-        await self._pump_engine()
+        if pump: await self._pump_engine()
 
     # ---------- message handling ----------
     # ---------- connection liveness (V-037) ----------
@@ -1341,6 +1382,8 @@ class ConsensusValidator:
                                                 ssl=sctx, ssl_handshake_timeout=T.HANDSHAKE_TIMEOUT)
         else:
             server = await asyncio.start_server(self._handle, self.host, self.port)
+        from .durable import VoteLogWriter
+        self._votelog = VoteLogWriter(self.guard.path)      # V-050: vote-log fsync off the event loop
         await asyncio.sleep(self.warmup)                    # let peers connect (longer for TLS)
         self._start_height(); await self._pump_engine()
         tasks = [asyncio.create_task(self._reconnect()), asyncio.create_task(self._timeout_loop()),
@@ -1355,6 +1398,11 @@ class ConsensusValidator:
             pass
         self.running = False
         for t in tasks: t.cancel()
+        self._shut = True
+        if self._votelog is not None:
+            self._votelog.close()
+            self.stats["votelog_batches"] = self._votelog.batches; self.stats["votelog_records"] = self._votelog.records
+            self._votelog = None
         for (w, q) in list(self.peers.values()):
             try: w.close()
             except Exception: pass

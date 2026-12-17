@@ -162,7 +162,9 @@ class Node:
             return f"{type(e).__name__}: {e}"
 
     # ---- apply a block (deterministic execution + atomic persist) ----
-    def apply_block(self, blk: Block) -> bytes:
+    def apply_block(self, blk: Block, final: bool = False) -> bytes:
+        """`final`: the block is finalized (it has a verified certificate). The finality record is then
+        written in the block's own transaction: one durable commit per block instead of two (V-050)."""
         self.adopt_set_for(blk.height)
         # V-052: trial-execute first. A block that fails leaves the live in-memory state untouched
         # (previously a mid-block failure left it partially mutated with no way back).
@@ -184,13 +186,13 @@ class Node:
             last = cur[-1][0] if cur else 0
             new = [e for e in adm.schedule(self.state) if e[0] > last]
             if new: hist = cur + [[e[0], dict(e[1])] for e in new]
-        if hist is None:
+        if hist is None and not final:
             self._commit_block(blk.height, new_root)       # legacy call shape (no admission change)
         else:
-            self._commit_block(blk.height, new_root, vset_hist=hist)
+            self._commit_block(blk.height, new_root, hist, final)
         return new_root
 
-    def _commit_block(self, height, root, vset_hist=None):
+    def _commit_block(self, height, root, vset_hist=None, final=False):
         dirty = self.state.drain_dirty()
         cur = self.db.cursor()
         try:
@@ -204,6 +206,10 @@ class Node:
             if vset_hist is not None:
                 cur.execute("INSERT INTO meta(k,v) VALUES('vset_transitions',?) "
                             "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (codec.encode(vset_hist),))
+            if final:
+                cur.execute("INSERT INTO meta(k,v) VALUES('final_h',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                            (codec.encode(height),))
+                cur.execute("INSERT INTO meta(k,v) VALUES('final_root',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (root,))
             self.db.commit()
         except Exception:
             self.db.rollback(); raise
