@@ -27,6 +27,7 @@ from .monetary import ScheduleGPolicy
 from .test_durable import K, ST, GEN, reg
 
 NET = "cairn-discovery-test"
+KEY = bytes(range(32))       # table placement key for unit tests (nodes use a random secret one)
 IDS = [(address(SUITE, pk), pk, sk) for pk, sk in (reg.get(SUITE).keygen() for _ in range(10))]
 
 
@@ -78,7 +79,7 @@ class TestRecords(unittest.TestCase):
 class TestAddrBook(unittest.TestCase):
     def _book(self, **kw):
         import random
-        return PB.AddrBook(reg, SUITE, NET, rng=random.Random(7), **kw)
+        return PB.AddrBook(reg, SUITE, NET, rng=random.Random(7), key=KEY, **kw)   # fixed placement: repeatable
 
     def test_one_source_subnet_fills_a_bounded_share(self):
         b = self._book(); now = time.time()
@@ -187,7 +188,7 @@ class _Q(asyncio.Queue):
 class TestMessages(unittest.TestCase):
     def _cv(self, d):
         cv = _cv(d, "x", IDS[7], "127.0.0.1", 8499, [])
-        cv._start_discovery(); return cv
+        cv._start_discovery(); cv.book.key = KEY; cv.book.rng.seed(7); return cv   # fixed placement: repeatable
 
     def test_addr_rules(self):
         with tempfile.TemporaryDirectory() as d:
