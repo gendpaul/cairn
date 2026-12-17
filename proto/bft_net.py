@@ -27,6 +27,21 @@ from .evidence import (SUITE, vote_bytes, proposal_bytes, block_id, verify_sig, 
 
 STEP_RANK = {PREVOTE: 1, PRECOMMIT: 2}
 
+# Software version announced in the connection greeting (RC3.1). Informational only: it is self-reported
+# and not signed, so nothing may ever be decided by it. It lets an operator see how far a rolling upgrade
+# has got. Older nodes send no "sw" field and ignore this one (the greeting is a dict; unknown keys are
+# not checked), so mixed versions interoperate.
+SOFTWARE_VERSION = "cairn-rc3.1"
+SW_MAX = 32
+
+
+def clean_sw(v) -> str:
+    """A peer's announced version, as shown to an operator: printable ASCII, at most SW_MAX characters;
+    anything else (absent, wrong type, too long, control characters) becomes ""."""
+    if not isinstance(v, str) or not (0 < len(v) <= SW_MAX) or not all(" " < c <= "~" for c in v):
+        return ""
+    return v
+
 
 class RawFrame(Mapping):
     """A wire message whose JSON encoding already exists (a relayed message's received bytes, or a
@@ -217,6 +232,7 @@ class ConsensusValidator:
         self._hs_pending = 0; self._banned = {}; self._my_fp = None
         # V-014 discovery (open mode): address table, our signed record, discovered outbound dials
         self.book = None; self._my_rec = None; self._my_rec_t = 0.0
+        self.software = SOFTWARE_VERSION                 # announced in the greeting (RC3.1)
         self._outd = {}                                  # addr -> identity it must prove
         self._dials = set()
         self._getaddr_t = float("-inf"); self._addr_cache = None
@@ -878,8 +894,9 @@ class ConsensusValidator:
         net = self.tls["network"]
         try:
             nonce = os.urandom(16).hex()
-            self._write_frame(writer, {"t": "hello", "v": T.AUTH_VERSION, "net": net,
-                                       "pk": self.pk.hex(), "n": nonce})
+            hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "pk": self.pk.hex(), "n": nonce}
+            if self.software: hello["sw"] = self.software
+            self._write_frame(writer, hello)
             await writer.drain()
             ph = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
             if (ph.get("t") != "hello" or ph.get("v") != T.AUTH_VERSION or ph.get("net") != net
@@ -898,6 +915,7 @@ class ConsensusValidator:
             if pa.get("t") != "auth" or not self.reg.verify(
                     SUITE, "p2p", ppk, T.auth_transcript(net, fp, nc, ns, theirs), bytes.fromhex(pa["sig"])):
                 raise ValueError("bad auth signature")
+            writer._cairn_sw = clean_sw(ph.get("sw"))           # informational; see SOFTWARE_VERSION
             return address(SUITE, ppk)
         except Exception:
             self.stats["auth_fail"] = self.stats.get("auth_fail", 0) + 1
@@ -969,7 +987,7 @@ class ConsensusValidator:
         # V-046: a tiny bounded low-priority queue for sync-history replies, a writer wake-up event,
         # and the connection's address (targeted requests / busy back-off are per peer)
         q.sq = asyncio.Queue(maxsize=2); q.wake = asyncio.Event(); q.addr = addr; q.status_seen = False
-        q.t0 = time.monotonic(); q.w = writer
+        q.t0 = time.monotonic(); q.w = writer; q.sw = getattr(writer, "_cairn_sw", "")
         self.peers[addr] = (writer, q); self.stats["peers"] = max(self.stats["peers"], len(self.peers))
         self._set_keepalive(writer)
         wtask = asyncio.create_task(self._writer(writer, q))     # dedicated outbound writer
@@ -1662,6 +1680,13 @@ class ConsensusValidator:
             self._my_rec = None; return                    # nothing routable to announce: listen only
         self._my_rec = PB.make_record(self.reg, SUITE, self.sk, self.pk, self.tls["network"], host, port)
         self._my_rec_t = time.time()
+
+    def peer_versions(self) -> dict:
+        """{announced software version: number of connected peers}; "" = announced none (pre-RC3.1)."""
+        out = {}
+        for (_w, q) in list(self.peers.values()):
+            k = getattr(q, "sw", ""); out[k] = out.get(k, 0) + 1
+        return out
 
     def _peer_hello(self, q):
         """On every new connection: announce ourselves; on outbound ones also ask for addresses
