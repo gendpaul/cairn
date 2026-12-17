@@ -176,8 +176,10 @@ def _tls(name, **extra):
 
 def _cv(d, name, me, host, port, boot, **kw):
     tls = _tls(name, **kw.pop("tls_extra", {}))
-    return ConsensusValidator(_node(os.path.join(d, name + ".db")), me[0], me[1], me[2], dict(ST),
-                              host, port, boot, reg, tls=tls, bind_src=True, **kw)
+    cv = ConsensusValidator(_node(os.path.join(d, name + ".db")), me[0], me[1], me[2], dict(ST),
+                            host, port, boot, reg, tls=tls, bind_src=True, **kw)
+    cv.GETADDR_RETRY = cv.GETADDR_EVERY = cv.ADDR_CACHE_S = 3.0   # the live tests last seconds, not hours
+    return cv
 
 
 class _Q(asyncio.Queue):
@@ -210,15 +212,39 @@ class TestMessages(unittest.TestCase):
             cv._on_addr({"t": "addr", "recs": recs * 3}, q3)
             self.assertEqual(q3.score, 30, "oversized addr message penalized")
 
-    def test_getaddr_only_inbound_once(self):
+    def test_getaddr_only_inbound_rate_limited_cached(self):
         with tempfile.TemporaryDirectory() as d:
             cv = self._cv(d)
+            for i in range(6):
+                cv.book.add(_rec(i, "127.%d.0.1" % (10 + i), 7000), "127.%d.0.1" % (60 + i))
             qo = _Q(inbound=False); cv._on_addr({"t": "getaddr"}, qo)
             self.assertTrue(qo.empty(), "an outbound peer cannot ask for our table")
             qi = _Q(inbound=True); cv._on_addr({"t": "getaddr"}, qi); cv._on_addr({"t": "getaddr"}, qi)
-            self.assertEqual(qi.qsize(), 1, "answered once per connection")
+            self.assertEqual(qi.qsize(), 1, "at most once per GETADDR_EVERY per connection")
             m = qi.get_nowait()
             self.assertEqual(m["re"], 1); self.assertIn(cv._my_rec, m["recs"])
+            for i in (6, 8, 9):                                # the table grows (IDS[7] is this node)...
+                cv.book.add(_rec(i, "127.%d.0.1" % (10 + i), 7000), "127.%d.0.1" % (60 + i))
+            qi.getaddr_t -= cv.GETADDR_EVERY                   # ... the same connection may ask again ...
+            qj = _Q(inbound=True); cv._on_addr({"t": "getaddr"}, qi); cv._on_addr({"t": "getaddr"}, qj)
+            a, b = qi.get_nowait(), qj.get_nowait()
+            self.assertEqual(a["recs"], m["recs"], "... but within ADDR_CACHE_S everyone gets the same answer")
+            self.assertEqual(b["recs"], m["recs"])
+            cv._addr_cache = (cv._addr_cache[0] - cv.ADDR_CACHE_S, cv._addr_cache[1])
+            qk = _Q(inbound=True); cv._on_addr({"t": "getaddr"}, qk)
+            self.assertEqual(len(qk.get_nowait()["recs"]), 10, "refreshed after ADDR_CACHE_S")
+
+    def test_short_of_peers_asks_again(self):
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._cv(d)
+            q = _Q(inbound=False, ip="127.43.5.5"); q.getaddr_sent = True; q.getaddr_done = True
+            cv.peers["127.43.5.5:1"] = (None, q)
+            cv._fill_outbound(); cv._fill_outbound()
+            self.assertEqual(q.qsize(), 1, "nothing to dial: one repeat getaddr, then wait GETADDR_RETRY")
+            self.assertEqual(q.get_nowait(), {"t": "getaddr"})
+            self.assertFalse(q.getaddr_done, "its answer is accepted as solicited")
+            cv._getaddr_t -= cv.GETADDR_RETRY; cv._fill_outbound()
+            self.assertEqual(q.qsize(), 1)
 
     def test_inbound_eviction_by_subnet(self):
         with tempfile.TemporaryDirectory() as d:

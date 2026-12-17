@@ -219,6 +219,7 @@ class ConsensusValidator:
         self.book = None; self._my_rec = None; self._my_rec_t = 0.0
         self._outd = {}                                  # addr -> identity it must prove
         self._dials = set()
+        self._getaddr_t = float("-inf"); self._addr_cache = None
         # V-014 stale-tip alarm (every mode): no new block for stale_tip_s (None = derived)
         self.stale = False; self.stale_tip_s = None; self._adv_h = -1; self._adv_t = time.monotonic()
 
@@ -1642,6 +1643,9 @@ class ConsensusValidator:
     ADDR_RELAY = 2               # ... to this many peers (how a node's announcement spreads)
     ANCHORS = 2                  # outbound peers saved at shutdown and dialed first on restart
     REC_EVERY = 3600.0           # s between re-signing (and re-announcing) our own record
+    GETADDR_RETRY = 60.0         # s between repeat address requests while short of peers
+    GETADDR_EVERY = 60.0         # s: an inbound connection's getaddr is answered at most this often
+    ADDR_CACHE_S = 300.0         # s the getaddr answer stays the same for every asker
     BOOK_SAVE_EVERY = 600.0
     STALE_TIP_MIN = 30.0         # s without a new block before the stale-tip alarm ...
     STALE_TIP_ROUNDS = 10        # ... or this many round timeouts / block intervals, if longer
@@ -1670,11 +1674,16 @@ class ConsensusValidator:
         if self.book is None or q is None: return
         now = time.time()
         if m.get("t") == "getaddr":
-            # answered once per connection, and only to a peer that dialed us (Bitcoin does the same:
-            # an outbound peer cannot map our table by asking repeatedly)
-            if getattr(q, "inbound", False) and not getattr(q, "getaddr_served", False):
-                q.getaddr_served = True
-                recs = self.book.sample(self.ADDR_MAX - 1, now)
+            # answered only to a peer that dialed us, at most once per GETADDR_EVERY per connection, and
+            # from a sample that is the same for everyone for ADDR_CACHE_S (Bitcoin Core caches its
+            # getaddr answer the same way): asking again, or from many connections, reveals no more of
+            # the table than one answer does.
+            mono = time.monotonic()
+            if getattr(q, "inbound", False) and mono - getattr(q, "getaddr_t", float("-inf")) >= self.GETADDR_EVERY:
+                q.getaddr_t = mono
+                if self._addr_cache is None or mono - self._addr_cache[0] >= self.ADDR_CACHE_S:
+                    self._addr_cache = (mono, self.book.sample(self.ADDR_MAX - 1, now))
+                recs = list(self._addr_cache[1])
                 if self._my_rec is not None: recs.append(self._my_rec)
                 self._send(q, {"t": "addr", "recs": recs, "re": 1}, "addr_sent")
             return
@@ -1716,7 +1725,15 @@ class ConsensusValidator:
         idents = ({q.ident for (_w, q) in list(self.peers.values())} | set(self._outd.values())
                   | {i for i, t in self._banned.items() if t > mono})
         e = self.book.select(exclude_groups=groups, exclude_addrs=addrs, exclude_idents=idents)
-        if e is None: return
+        if e is None:
+            # short of peers and nothing left to dial: ask an outbound peer for addresses again (its
+            # table may have been empty when we first asked, e.g. at network start)
+            if outs and mono - self._getaddr_t >= self.GETADDR_RETRY:
+                self._getaddr_t = mono
+                q = self.book.rng.choice(outs)
+                q.getaddr_sent = True; q.getaddr_done = False
+                self._send(q, {"t": "getaddr"}, "getaddr_sent")
+            return
         self.book.attempt(e["addr"])
         self._dial_disc(e["addr"], e["ident"])
 
