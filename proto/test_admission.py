@@ -162,7 +162,8 @@ class TestTxFormat(unittest.TestCase):
 class TestAdmissionRules(unittest.TestCase):
     def test_params_validated(self):
         for bad in [dict(epoch=1), dict(delay=0), dict(delay=4), dict(min_bond=0),
-                    dict(max_validators=0), dict(unbond_delay=5)]:
+                    dict(max_validators=0), dict(unbond_delay=5), dict(max_unbonding=0),
+                    dict(max_candidates=9)]:
             with self.assertRaises(ValueError):
                 AdmissionParams(**{**P.to_dict(), **bad}).validate()
 
@@ -263,6 +264,134 @@ class TestAdmissionRules(unittest.TestCase):
             self.assertEqual(r._meta("vset_transitions"), hist)
             self.assertEqual(r.validators, r.validator_set_at(r.height() + 1))
             self.assertTrue(r.recover_and_verify())
+
+
+class TestWithdrawalQueue(unittest.TestCase):
+    """The withdrawal queue costs bounded work per block, whatever its size, and keeps its meaning."""
+    def _rich(self, d, n_users=0, p=P):
+        """A chain where USERS[0] and `n_users` extra accounts each have 10,000 bonded."""
+        extra = [(address(SUITE, pk), pk, sk) for pk, sk in (reg.get(SUITE).keygen() for _ in range(n_users))]
+        gen = GENESIS + [(e[0], 1000 * PEB, 0) for e in extra]
+        n = Node(os.path.join(d, "q.db"), {}, reg, policy=ScheduleGPolicy(sum(b + s for _, b, s in gen)))
+        n.genesis(gen, admission=p); CHAIN["cur"] = n.chain_id
+        _advance(n, 1, [_tx(u, 10_000, 1, kind="bond") for u in [USERS[0]] + extra])
+        return n, extra
+
+    def test_minimum_size_and_per_account_cap(self):
+        with tempfile.TemporaryDirectory() as d:
+            n, _ = self._rich(d); u = USERS[0]; nonce = 2
+            self.assertIn("unbond below min_bond", n.block_error(_block(n, [_tx(u, 99, nonce, kind="unbond")])))
+            for i in range(6):                                   # h=2..7: six entries
+                _advance(n, 1, [_tx(u, 100, nonce, kind="unbond")]); nonce += 1
+            # h=8: two unbonds in ONE block merge into the 7th entry (the second is not refused by the cap)
+            _advance(n, 1, [_tx(u, 100, nonce, kind="unbond"), _tx(u, 200, nonce + 1, kind="unbond")]); nonce += 2
+            mine = adm.unbonding_of(n.state, u[0])
+            self.assertEqual(len(mine), 7); self.assertEqual(mine[-1], [8 + P.unbond_delay, 300])
+            err = n.block_error(_block(n, [_tx(u, 100, nonce, kind="unbond")]))   # h=9: an 8th is refused
+            self.assertIn("too many pending withdrawals (7); wait for one to be released (next at height 10)", err)
+            _advance(n, 1); _advance(n, 1)                      # h=10 releases the oldest
+            self.assertEqual(len(adm.unbonding_of(n.state, u[0])), 6)
+            self.assertIsNone(n.block_error(_block(n, [_tx(u, 100, nonce, kind="unbond")])))
+            # withdrawing everything is allowed even when it is below min_bond
+            p2 = AdmissionParams(**{**P.to_dict(), "min_bond": 100})
+            left = n.state.stake(u[0]); self.assertGreaterEqual(left, p2.min_bond)
+            self.assertIsNone(n.block_error(_block(n, [_tx(u, left, nonce, kind="unbond")])))
+            self.assertEqual(_held(n), n.state.supply())
+
+    def test_work_per_block_is_bounded(self):
+        with tempfile.TemporaryDirectory() as d:
+            n, extra = self._rich(d, n_users=40)
+            n.state.drain_dirty()
+            _advance(n, 1, [_tx(e, 10_000, 2, kind="unbond") for e in extra])
+            self.assertEqual(adm.unbonding_total(n.state), 40 * 10_000)
+            touched = []
+            for _ in range(5):                                   # ordinary blocks: the queue is not read
+                blk = _block(n); n.check_block(blk)
+                from .consensus_min import execute_block, overlay
+                t = overlay(n.state); execute_block(reg, t, blk, set(n.validator_set_at(blk.height)), n.policy, n.admission)
+                touched.append(len(t.t._w)); _advance(n, 1)
+            self.assertLessEqual(max(touched), 6, touched)
+            rel = adm.unbonding_of(n.state, extra[0][0])[0][0]
+            while n.height() < rel - 1: _advance(n)
+            bal = n.state.balance(extra[0][0]); _advance(n)      # the release block
+            self.assertEqual(n.state.balance(extra[0][0]), bal + 10_000)
+            self.assertEqual(adm.unbonding_total(n.state), 0)
+            self.assertEqual(_held(n), n.state.supply())
+
+    def test_no_leftover_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            n, _ = self._rich(d); u = USERS[0]; nonce = 2
+            for i in range(60):
+                _advance(n, 1, [_tx(u, 100, nonce, kind="unbond")] if i % 3 == 0 else []); nonce += i % 3 == 0
+            slots = [k for k in n.state.t.leaves() if k.startswith(adm.K_UNB_SLOT)]
+            self.assertLessEqual(len(slots), P.unbond_delay, "ring slots are reused")
+
+    def test_matches_a_simple_model(self):
+        """Random bonds, unbonds and slashes over 150 blocks, against a plain list with the old meaning."""
+        import random
+        rnd = random.Random(7)
+        with tempfile.TemporaryDirectory() as d:
+            n, extra = self._rich(d, n_users=5); accts = [USERS[0]] + extra
+            nonce = {a[0]: 2 for a in accts}
+            gv = {v[0] for v in VALS}
+            def blockof(txs):                                    # proposer: always a genesis validator, so
+                h = n.height() + 1                               # rewards and fees never reach the model's accounts
+                prop = min(a for a in n.validator_set_at(h) if a in gv)
+                return Block(h, n.stored_root(), prop, n.policy.permitted_reward(h), list(txs))
+            model_q = []; model_stake = {a[0]: 10_000 for a in accts}; model_bal = {a[0]: n.state.balance(a[0]) for a in accts}
+            for _ in range(150):
+                h = n.height() + 1; txs = []
+                for a in rnd.sample(accts, 2):
+                    k = rnd.choice(["bond", "unbond", "unbond"])
+                    amt = rnd.choice([100, 150, 400, model_stake[a[0]]])
+                    tx = _tx(a, amt, nonce[a[0]], kind=k)
+                    if n.block_error(blockof(txs + [tx])) is None:
+                        txs.append(tx); nonce[a[0]] += 1
+                        if k == "bond": model_stake[a[0]] += amt; model_bal[a[0]] -= amt
+                        else:
+                            model_stake[a[0]] -= amt
+                            for e in model_q:
+                                if e[0] == h + P.unbond_delay and e[1] == a[0]: e[2] += amt; break
+                            else: model_q.append([h + P.unbond_delay, a[0], amt])
+                n.apply_block(blockof(txs))
+                if rnd.random() < 0.1:                           # slash someone directly (the rule itself is tested elsewhere)
+                    v = rnd.choice(accts)[0]; amt = rnd.randint(1, 3000)
+                    left = amt - min(amt, model_stake[v]); model_stake[v] -= min(amt, model_stake[v])
+                    for e in sorted([e for e in model_q if e[1] == v], key=lambda e: -e[0]):
+                        t = min(left, e[2]); e[2] -= t; left -= t
+                    model_q = [e for e in model_q if e[2] > 0]
+                    adm.burn_bonded(n.state, v, amt, P); n._commit_block(n.height(), n.state.root())
+                for e in [e for e in model_q if e[0] <= n.height()]:
+                    model_bal[e[1]] += e[2]
+                model_q = [e for e in model_q if e[0] > n.height()]
+                for a in accts:
+                    self.assertEqual((n.state.stake(a[0]), n.state.balance(a[0])), (model_stake[a[0]], model_bal[a[0]]))
+                    self.assertEqual(adm.unbonding_of(n.state, a[0]),
+                                     sorted([[r, x] for r, v, x in model_q if v == a[0]]))
+                self.assertEqual(_held(n), n.state.supply())
+
+    def test_candidate_list_is_bounded(self):
+        p = AdmissionParams(**{**P.to_dict(), "max_validators": 4, "max_candidates": 5})
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d, "c.db", admission=p)                    # 4 genesis validators, 100 each
+            _advance(n, 1, [_tx(USERS[0], 300, 1, kind="bond")])  # 5th: list now full
+            self.assertIn("candidate list full (5): need more than 100",
+                          n.block_error(_block(n, [_tx(USERS[1], 100, 1, kind="bond")])))
+            _advance(n, 1, [_tx(USERS[1], 150, 1, kind="bond")])  # outbids the smallest
+            c = adm.candidates(n.state); self.assertEqual(len(c), 5); self.assertIn(USERS[1][0], c)
+            out = (set(v[0] for v in VALS) | {USERS[0][0]}) - set(c)
+            self.assertEqual(len(out), 1); gone = out.pop()
+            self.assertEqual(gone, max(v[0] for v in VALS), "smallest stake, ties broken by highest address")
+            self.assertEqual(n.state.stake(gone), 100, "it keeps its stake")
+            k = next(v for v in VALS if v[0] == gone)
+            self.assertIsNone(n.block_error(_block(n, [_tx(k, 100, 1, kind="unbond")])), "and can withdraw it")
+            self.assertEqual(_held(n), n.state.supply())
+
+    def test_genesis_respects_the_cap(self):
+        p = AdmissionParams(**{**P.to_dict(), "max_validators": 2, "max_candidates": 3})
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d, "g.db", admission=p)
+            self.assertEqual(len(adm.candidates(n.state)), 3)
 
 
 class TestSyncAcrossOnChainTransition(unittest.TestCase):

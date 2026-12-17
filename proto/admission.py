@@ -45,7 +45,9 @@ from . import codec
 from . import evidence as evd
 
 K_CANDS = b"sys:adm:cands"      # sorted list of addresses with stake > 0
-K_UNB = b"sys:adm:unb"          # [[release_h, addr, amount], ...] in release order
+K_UNB_SLOT = b"sys:adm:unb@"     # + str(release_h % unbond_delay) -> [[release_h, addr, amount], ...]
+K_UNB_OF = b"sys:adm:unbof:"     # + addr -> [[release_h, amount], ...] ascending
+K_UNB_TOT = b"sys:adm:unbtot"    # total amount waiting in the queue
 K_VSET = b"sys:adm:vset"        # [[effective_h, {addr: weight}], ...] (evidence window .. pending)
 K_PARAMS = b"sys:adm:params"    # the parameters, so the state root commits to them
 K_GSUP = b"sys:adm:gsup"        # genesis supply (the issuance schedule derives from it)
@@ -69,6 +71,8 @@ class AdmissionParams:
     min_bond: int = 100         # pebbles; minimum stake of a candidate (bounds the candidate list)
     max_validators: int = 100   # cap on set size
     unbond_delay: int = 300     # blocks an unbonded amount stays slashable before release
+    max_unbonding: int = 7      # pending withdrawals per account
+    max_candidates: int = 400   # candidate list size; when full, a newcomer must outbid the smallest
     # accountability (V-030)
     double_sign_bps: int = 500  # penalty, in 1/10000 of the voting weight at the infraction
     evidence_max_age: int = 100 # evidence older than this many blocks is not accepted
@@ -84,6 +88,8 @@ class AdmissionParams:
         if not 1 <= self.delay < self.epoch: raise ValueError("need 1 <= delay < epoch")
         if self.min_bond < 1: raise ValueError("min_bond must be >= 1")
         if self.max_validators < 1: raise ValueError("max_validators must be >= 1")
+        if self.max_unbonding < 1: raise ValueError("max_unbonding must be >= 1")
+        if self.max_candidates < self.max_validators: raise ValueError("max_candidates must be >= max_validators")
         if self.evidence_max_age < 1: raise ValueError("evidence_max_age must be >= 1")
         if self.unbond_delay < self.epoch + self.delay + self.evidence_max_age:
             # stake unbonded at u can still vote until u + epoch + delay, and evidence of that vote
@@ -106,11 +112,9 @@ def _get(state, key, default):
     return codec.decode(raw) if raw is not None else default
 
 def candidates(state) -> list:  return _get(state, K_CANDS, [])
-def unbonding(state) -> list:   return _get(state, K_UNB, [])
+def unbonding_of(state, addr) -> list: return _get(state, K_UNB_OF + addr.encode(), [])
+def unbonding_total(state) -> int:     return _get(state, K_UNB_TOT, 0)
 def schedule(state) -> list:    return _get(state, K_VSET, [])
-
-def unbonding_total(state) -> int:
-    return sum(a for _h, _v, a in unbonding(state))
 
 def chain_id(state):            return _get(state, K_CHAIN, None)
 def stored_params(state):
@@ -134,6 +138,56 @@ def set_at(state, height) -> dict:
 
 def _set_cands(state, cands): state._w(K_CANDS, codec.encode(sorted(set(cands))))
 
+# The withdrawal queue (bounded work per block). Pending release heights lie in (h, h + unbond_delay],
+# so they are distinct modulo unbond_delay: a ring of unbond_delay slots holds them, each block touches
+# only the slot that matures, and no key is left behind (the trie cannot delete). Each account also has
+# its own list, capped at max_unbonding, which slashing reads.
+def _slot_key(rel, p): return K_UNB_SLOT + str(rel % p.unbond_delay).encode()
+
+def _queue_add(state, addr, rel, amount, p):
+    mine = unbonding_of(state, addr)
+    if mine and mine[-1][0] == rel: mine[-1][1] += amount            # same block: one entry
+    else: mine.append([rel, amount])
+    state._w(K_UNB_OF + addr.encode(), codec.encode(mine))
+    slot = _get(state, _slot_key(rel, p), [])
+    for e in slot:
+        if e[0] == rel and e[1] == addr: e[2] += amount; break
+    else: slot.append([rel, addr, amount])
+    state._w(_slot_key(rel, p), codec.encode(slot))
+    state._w(K_UNB_TOT, codec.encode(unbonding_total(state) + amount))
+
+def _queue_take(state, addr, rel, amount, p):
+    """Remove `amount` of addr's entry maturing at `rel` (slashing)."""
+    mine = [[r, a - (amount if r == rel else 0)] for r, a in unbonding_of(state, addr)]
+    state._w(K_UNB_OF + addr.encode(), codec.encode([e for e in mine if e[1] > 0]))
+    slot = [[r, v, a - (amount if (r, v) == (rel, addr) else 0)] for r, v, a in _get(state, _slot_key(rel, p), [])]
+    state._w(_slot_key(rel, p), codec.encode([e for e in slot if e[2] > 0]))
+    state._w(K_UNB_TOT, codec.encode(unbonding_total(state) - amount))
+
+def _queue_release(state, height, p):
+    key = _slot_key(height, p); slot = _get(state, key, [])
+    due = [e for e in slot if e[0] == height]
+    if not due: return
+    for rel, addr, amt in due:
+        a = state._get_acct(addr); a["bal"] += amt; state._put_acct(addr, a)
+        state._w(K_UNB_OF + addr.encode(),
+                 codec.encode([e for e in unbonding_of(state, addr) if e[0] != rel]))
+    state._w(key, codec.encode([e for e in slot if e[0] != height]))
+    state._w(K_UNB_TOT, codec.encode(unbonding_total(state) - sum(e[2] for e in due)))
+
+def _add_candidate(state, addr, p):
+    """Keep the candidate list bounded. When full, the smallest-stake candidate (ties: highest address)
+    is dropped if the newcomer has more stake; otherwise the bond is refused."""
+    c = candidates(state)
+    if addr in c: return
+    if len(c) >= p.max_candidates:
+        low = max(c, key=lambda x: (-state._get_acct(x)["stake"], x))
+        if state._get_acct(addr)["stake"] <= state._get_acct(low)["stake"]:
+            raise AdmissionError(f"candidate list full ({p.max_candidates}): need more than "
+                                 f"{state._get_acct(low)['stake']} stake to enter")
+        c = [x for x in c if x != low]          # it keeps its stake and may unbond or bond more later
+    _set_cands(state, c + [addr])
+
 
 # ---- transactions ----
 def _debit_fee_and_nonce(state, frm, nonce, need_bal, fee, fee_to):
@@ -151,8 +205,7 @@ def apply_bond(state, frm, amount, nonce, fee, fee_to, p: AdmissionParams):
     state._put_acct(frm, a)
     if fee:
         f = state._get_acct(fee_to); f["bal"] += fee; state._put_acct(fee_to, f)
-    c = candidates(state)
-    if frm not in c: _set_cands(state, c + [frm])
+    _add_candidate(state, frm, p)
 
 def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionParams):
     if amount <= 0 or fee < 0: raise AdmissionError("unbond amount must be positive")
@@ -160,11 +213,18 @@ def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
     if amount > a["stake"]: raise AdmissionError("unbond exceeds stake")
     left = a["stake"] - amount
     if 0 < left < p.min_bond: raise AdmissionError("remaining stake below min_bond (unbond all or less)")
+    if left and amount < p.min_bond:
+        raise AdmissionError(f"unbond below min_bond ({p.min_bond}); unbond at least that, or everything")
+    rel = height + p.unbond_delay
+    mine = unbonding_of(state, frm)
+    if len(mine) >= p.max_unbonding and mine[-1][0] != rel:
+        raise AdmissionError(f"too many pending withdrawals ({p.max_unbonding}); "
+                             f"wait for one to be released (next at height {mine[0][0]})")
     a["bal"] -= fee; a["stake"] = left; a["nonce"] = nonce
     state._put_acct(frm, a)
     if fee:
         f = state._get_acct(fee_to); f["bal"] += fee; state._put_acct(fee_to, f)
-    state._w(K_UNB, codec.encode(unbonding(state) + [[height + p.unbond_delay, frm, amount]]))
+    _queue_add(state, frm, rel, amount, p)
     if left == 0:
         _set_cands(state, [x for x in candidates(state) if x != frm])
 
@@ -184,7 +244,7 @@ def apply_unjail(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
 
 
 # ---- accountability (V-030) ----
-def burn_bonded(state, addr, amount: int) -> int:
+def burn_bonded(state, addr, amount: int, p: "AdmissionParams") -> int:
     """Burn up to `amount` of addr's bonded value: stake first, then its unbonding entries (latest
     release first). Supply falls by exactly what is burned; nothing is ever minted or paid out."""
     left = max(0, amount)
@@ -193,15 +253,9 @@ def burn_bonded(state, addr, amount: int) -> int:
     if take:
         a["stake"] -= take; state._put_acct(addr, a); left -= take
         if a["stake"] == 0: _set_cands(state, [x for x in candidates(state) if x != addr])
-    if left:
-        q = unbonding(state); out = []
-        for rel, who, amt in reversed(q):
-            if who == addr and left:
-                t = min(left, amt); amt -= t; left -= t
-                if not amt: continue
-            out.append([rel, who, amt])
-        out.reverse()
-        if out != q: state._w(K_UNB, codec.encode(out))
+    for rel, amt in reversed(unbonding_of(state, addr)):
+        if not left: break
+        t = min(left, amt); _queue_take(state, addr, rel, t, p); left -= t
     done = max(0, amount) - left
     if done:
         state._set_supply(state.supply() - done)
@@ -238,7 +292,7 @@ def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set
     if len(blk.evidence) > evd.MAX_EVIDENCE_PER_BLOCK: raise AdmissionError("too much evidence")
     for ev in blk.evidence:
         v, weight = _check_evidence(reg, state, ev, h, p)
-        burn_bonded(state, v, weight * p.double_sign_bps // 10_000)
+        burn_bonded(state, v, weight * p.double_sign_bps // 10_000, p)
         _set_jail(state, v, h, 1); out.add(v)            # a repeat in this block now fails the check
     target = commit_target(h, p)
     if not target:
@@ -254,7 +308,7 @@ def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set
             seen, missed = old.get(v, [0, 0])
             seen += 1; missed += v not in signed
             if missed > p.live_window - need:            # can no longer reach the minimum
-                burn_bonded(state, v, vset[v] * p.downtime_bps // 10_000)
+                burn_bonded(state, v, vset[v] * p.downtime_bps // 10_000, p)
                 _set_jail(state, v, h + p.jail_blocks, 0); out.add(v)
             elif seen < p.live_window:
                 new[v] = [seen, missed]                  # a full window starts afresh
@@ -289,15 +343,7 @@ def end_block(state, height: int, p: AdmissionParams, removed=()):
     the next set at an epoch boundary, or at once if validators were `removed`. At most one entry per
     block, and the activation delay is constant, so effective heights are strictly increasing.
     Deterministic in (state, height, params)."""
-    q = unbonding(state)
-    if q and q[0][0] <= height:
-        keep = []
-        for rel, addr, amt in q:
-            if rel <= height:
-                a = state._get_acct(addr); a["bal"] += amt; state._put_acct(addr, a)
-            else:
-                keep.append([rel, addr, amt])
-        state._w(K_UNB, codec.encode(keep))
+    _queue_release(state, height, p)
     if height % p.epoch != 0 and not removed:
         return
     sched = schedule(state)
@@ -318,7 +364,7 @@ def genesis_set(state, p: AdmissionParams, tag: str = "") -> dict:
     selection (no entry cap: there are no incumbents) effective from height 1. The chain id commits
     to the allocations, the parameters, the first set and `tag`; use a new tag when relaunching an
     otherwise identical genesis, so old votes cannot count on the new chain."""
-    holders = [k for k in _genesis_holders(state)]
+    holders = sorted(_genesis_holders(state), key=lambda a: (-state._get_acct(a)["stake"], a))[:p.max_candidates]
     _set_cands(state, holders)
     s = select(state, {}, p)
     if not s: raise ValueError("admission genesis: no account has stake >= min_bond")

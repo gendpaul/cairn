@@ -168,7 +168,7 @@ def stake_status(n, addr) -> dict:
            "in_set_scheduled": addr in last, "set_size_now": len(now),
            "set_total_scheduled": sum(last.values()),
            "jailed_until": until, "tombstoned": bool(tomb),
-           "unbonding": [[rel, amt] for rel, who, amt in adm.unbonding(n.state) if who == addr],
+           "unbonding": adm.unbonding_of(n.state, addr),
            "liveness": adm.liveness(n.state).get(addr)}
     if p is not None:
         out["next_boundary"] = (h // p.epoch + 1) * p.epoch
@@ -202,6 +202,9 @@ def cmd_stake(ks, node_db):
             status += f" (leaving: stake below the minimum; out from about height {st['next_boundary'] + pb['delay']})"
     elif st["in_set_scheduled"]:
         status = "admitted: joins the set at a scheduled height"
+    elif st["stake"] and not st["candidate"]:
+        status = ("bonded but not a candidate (dropped from a full candidate list by larger bonds): "
+                  "bond more to re-enter, or unbond")
     elif st["candidate"]:
         status = f"candidate: considered at height {st['next_boundary']}"
         if st["stake"] * 3 >= st["set_total_scheduled"] + st["stake"]:

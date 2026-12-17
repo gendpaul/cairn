@@ -118,7 +118,8 @@ class TestDoubleSign(unittest.TestCase):
             c.step([_tx(bad, "unbond", W, 1)])                               # h=4, release at 24
             self.assertEqual(n.state.stake(bad[0]), 0)
             c.step(ev=[_ev(bad, 3, n.chain_id)])
-            self.assertEqual(adm.unbonding(n.state), [[24, bad[0], W - W * 5 // 100]])
+            self.assertEqual(adm.unbonding_of(n.state, bad[0]), [[24, W - W * 5 // 100]])
+            self.assertEqual(adm.unbonding_total(n.state), W - W * 5 // 100)
             self.assertEqual(_held(n), n.state.supply())
 
     def test_worst_case_window_is_covered(self):
