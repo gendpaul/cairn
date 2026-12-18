@@ -16,7 +16,7 @@ import hashlib
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from . import codec
-from .crypto_core import SuiteRegistry, address
+from .crypto_core import SuiteRegistry, address, is_address
 from .txmodel import State
 from . import admission as adm
 from .evidence import block_id
@@ -87,6 +87,8 @@ def apply_tx(reg, state: State, tx: Tx, height: int, fee_to: str, admission=None
     """Apply ONE transaction (signature already verified by the caller). Raises on any rule
     violation. Shared by block execution and block building so both apply identical rules."""
     if tx.kind == adm.KIND_TRANSFER:
+        # a transfer must name a well-formed (checksummed) address: a typo can never burn coins
+        if not is_address(tx.to): raise ValueError("'to' is not a valid Cairn address")
         state.apply_transfer(tx.frm, tx.to, tx.amount, tx.nonce, tx.fee, fee_to)
     elif admission is None:
         raise ValueError(f"{tx.kind} transactions are not enabled on this chain")

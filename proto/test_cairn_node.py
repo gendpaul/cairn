@@ -75,7 +75,7 @@ class TestFiles(unittest.TestCase):
 
             nd = os.path.join(d, "full")
             code, out = py("-m", "proto.cairn_node", "init", nd, p, "--port", 7300)
-            self.assertEqual(code, 0, out); self.assertIn("node identity  : crn10001", out)
+            self.assertEqual(code, 0, out); self.assertIn("node identity  : crn1q", out)
             for f in ("config.json", "network.json", "node.key", "tls.cert", "tls.key"):
                 self.assertTrue(os.path.exists(os.path.join(nd, f)), f)
             if os.name == "posix":

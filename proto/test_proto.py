@@ -51,7 +51,9 @@ class TestCrypto(unittest.TestCase):
     def test_address_binds_suite(self):
         pk, _ = self.reg.get(0x0001).keygen()
         a = address(0x0001, pk)
-        self.assertTrue(a.startswith("crn10001"))
+        self.assertTrue(a.startswith("crn1q") and len(a) == 65)
+        from .crypto_core import parse_address
+        self.assertEqual(parse_address(a)[0], 0x0001, "the suite is inside the checksummed address")
 
 
 class TestCodec(unittest.TestCase):

@@ -248,10 +248,14 @@ class Review(tk.Toplevel):
             ttk.Label(grid, text=v, font=mono() if big else None, wraplength=460).grid(row=i, column=1, sticky="w", pady=3)
         for w in p.warnings:
             ttk.Label(f, text=w, style="Warn.TLabel", wraplength=560, justify="left").pack(anchor="w", fill="x", pady=(4, 0))
-        self.checked = tk.BooleanVar(value=not p.confirm_unknown)
+        self.retyped = tk.StringVar(); self.retyped.trace_add("write", lambda *a: self._ready())
         if p.confirm_unknown:
-            ttk.Checkbutton(f, text="I compared the address with the one I was given, group by group",
-                            variable=self.checked, command=self._ready).pack(anchor="w", pady=(10, 0))
+            ttk.Label(f, text=f"Type the last {WC.RETYPE} characters of the address, from wherever you got it "
+                              "(not from this window; pasting is turned off here)", wraplength=560).pack(anchor="w", pady=(10, 2))
+            r = ttk.Entry(f, textvariable=self.retyped, width=14, font=mono()); r.pack(anchor="w")
+            for ev in ("<<Paste>>", "<<PasteSelection>>", "<Control-v>", "<Shift-Insert>", "<Button-2>"):
+                r.bind(ev, lambda e: "break")              # typed, not pasted
+            self.retype_entry = r
         self.pw = tk.StringVar(); self.pw.trace_add("write", lambda *a: self._ready())
         e = labeled_entry(f, "Wallet password (to sign this one transaction)", self.pw, show="•", width=44)
         e.bind("<Return>", lambda ev: self.send())
@@ -259,21 +263,24 @@ class Review(tk.Toplevel):
         row = ttk.Frame(f); row.pack(anchor="e")
         ttk.Button(row, text="Cancel", command=self.destroy).pack(side="left", padx=(0, 8))
         self.go = ttk.Button(row, text="Sign and send", style="Primary.TButton", command=self.send); self.go.pack(side="left")
-        self._ready(); e.focus_set(); self.grab_set()
+        self._ready(); (self.retype_entry if p.confirm_unknown else e).focus_set(); self.grab_set()
+
+    def _retype_ok(self):
+        return not self.p.confirm_unknown or len("".join(self.retyped.get().split())) == WC.RETYPE
 
     def _ready(self):
-        ok = self.checked.get() and bool(self.pw.get())
+        ok = self._retype_ok() and bool(self.pw.get())
         self.go.state(["!disabled"] if ok else ["disabled"])
 
     def send(self):
-        if not (self.checked.get() and self.pw.get()): return
+        if not (self._retype_ok() and self.pw.get()): return
         self.go.state(["disabled"]); self.msg.config(text="Signing and sending…", style="Muted.TLabel")
         pw = self.pw.get(); self.pw.set("")
         def ok(rec):
             self.destroy(); self.on_sent(rec)
         def bad(m):
             self.msg.config(text=m, style="Bad.TLabel"); self._ready()
-        self.app.worker.call(self.app.svc.submit, self.p, pw, confirmed_unknown=self.checked.get(), ok=ok, err=bad)
+        self.app.worker.call(self.app.svc.submit, self.p, pw, retyped=self.retyped.get(), ok=ok, err=bad)
 
 
 # ---------------------------------------------------------------------------------------- main

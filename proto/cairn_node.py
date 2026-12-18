@@ -40,7 +40,7 @@ from . import diskguard as DG
 from . import transport as T
 from .admission import AdmissionParams
 from .bft_net import ConsensusValidator, SOFTWARE_VERSION
-from .crypto_core import SuiteRegistry, address
+from .crypto_core import SuiteRegistry, address, parse_address, address_of_record, AddressError
 from .evidence import SUITE
 from .monetary import ScheduleGPolicy
 from .node import Node
@@ -86,6 +86,8 @@ def load_network(path) -> dict:
         alloc, locks = [], []
         for e in n["alloc"]:
             if len(e) not in (3, 4): raise ValueError("alloc entries are [address, balance, stake(, lock)]")
+            try: parse_address(e[0])
+            except AddressError as ae: raise ValueError(f"alloc address {e[0]!r}: {ae}")
             alloc.append((str(e[0]), int(e[1]), int(e[2])))
             if len(e) == 4:
                 lk = e[3]
@@ -94,7 +96,10 @@ def load_network(path) -> dict:
                 if not all(isinstance(lk[k], int) and not isinstance(lk[k], bool) for k in lk):
                     raise ValueError("lock amount, cliff and end must be integers")
                 locks.append((str(e[0]), lk["amount"], lk["cliff"], lk["end"]))
-    except (TypeError, ValueError) as e:
+        for sd in n.get("seeds", []):
+            try: parse_address(sd["id"])
+            except AddressError as ae: raise ValueError(f"seed id {sd.get('id')!r}: {ae}")
+    except (TypeError, ValueError, KeyError) as e:
         raise NodeError(f"invalid network file: {e}")
     n["alloc"] = alloc; n["locks"] = locks
     n.setdefault("tag", ""); n.setdefault("block_interval", 1.0); n.setdefault("seeds", [])
@@ -135,7 +140,9 @@ def load_key(datadir):
     from . import wallet
     p = os.path.join(datadir, "node.key")
     if os.path.exists(p):
-        k = _jload(p); return k["addr"], bytes.fromhex(k["pk"]), bytes.fromhex(k["sk"])
+        k = _jload(p); pk = bytes.fromhex(k["pk"])
+        try: return address_of_record(SUITE, pk, k["addr"]), pk, bytes.fromhex(k["sk"])
+        except AddressError: raise NodeError("node.key: the stored address does not belong to the stored key")
     p = os.path.join(datadir, "node.keystore.json")
     ks = _jload(p)
     pw = os.environ.get("CAIRN_NODE_PW") or getpass.getpass(f"password for the validator key {ks['address'][:16]}…: ")
@@ -143,7 +150,9 @@ def load_key(datadir):
         sk = wallet._decrypt(ks["enc_sk"], pw)
     except Exception:
         raise NodeError("wrong password for the node's keystore")
-    return ks["address"], bytes.fromhex(ks["pubkey"]), sk
+    pk = bytes.fromhex(ks["pubkey"])
+    try: return address_of_record(ks["suite"], pk, ks["address"]), pk, sk
+    except AddressError: raise NodeError("node.keystore.json: the stored address does not belong to the stored key")
 
 
 # ---------------------------------------------------------------------------------- commands
@@ -157,12 +166,13 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     if key:
         k = _jload(key)
         if "enc_sk" in k:
-            if address(k["suite"], bytes.fromhex(k["pubkey"])) != k["address"]: raise NodeError("keystore address mismatch")
+            try: ident = address_of_record(k["suite"], bytes.fromhex(k["pubkey"]), k["address"])
+            except AddressError: raise NodeError("keystore address mismatch")
             _secret(os.path.join(datadir, "node.keystore.json"), json.dumps(k, indent=2).encode())
-            ident = k["address"]
         elif {"addr", "pk", "sk"} <= set(k):
-            if address(SUITE, bytes.fromhex(k["pk"])) != k["addr"]: raise NodeError("key file address mismatch")
-            _secret(os.path.join(datadir, "node.key"), json.dumps(k).encode()); ident = k["addr"]
+            try: ident = address_of_record(SUITE, bytes.fromhex(k["pk"]), k["addr"])
+            except AddressError: raise NodeError("key file address mismatch")
+            _secret(os.path.join(datadir, "node.key"), json.dumps(dict(k, addr=ident)).encode())
         else:
             raise NodeError("--key must be a wallet keystore or a {addr, pk, sk} key file")
     else:

@@ -146,7 +146,9 @@ class TestGrants(Base):
 
     def test_bad_addresses(self):
         f = self.make()
-        for bad in (None, 5, "", "crn1", A[0].upper(), A[0][:-1], A[0] + "0", "crn10002" + A[0][8:], FADDR):
+        typo = A[0][:-1] + ("q" if A[0][-1] != "q" else "p")          # one character changed: checksum fails
+        legacy = "crn10001" + "ab" * 32                                 # the pre-checksum form
+        for bad in (None, 5, "", "crn1", A[0].upper(), A[0][:-1], A[0] + "q", typo, legacy, FADDR):
             self.refused(400, f.claim, bad, "x", "1", "1.2.3.4")
 
 

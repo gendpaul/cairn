@@ -62,9 +62,12 @@ With only one of the two, nobody can, including you.
   balance, locked stake or a stake below the minimum are reported before anything is signed.
 - **A review screen before sending.** It shows the full address in groups of eight
   characters, the amount, the fee, the total and the balance afterwards.
-- **A warning for unused addresses.** Cairn addresses have no built-in typo check, so a
-  mistyped address still looks valid, and CRN sent to it is lost. If the chain has never seen
-  the address, you must tick a box saying you compared it group by group before you can sign.
+- **Typos are refused.** Addresses carry a checksum, so a mistyped address is rejected before
+  the review screen; the chain refuses one too.
+- **A check for unused addresses.** A correct address can still be the wrong one, for example
+  copied from the wrong message. If the chain has never seen the address, you must type its
+  last 8 characters from wherever you got it before you can sign. Pasting into that box is
+  turned off.
 - **Only when synced.** Sending needs a running node that has caught up with the network.
 - **Followed to the end.** A signed transaction is saved before it is sent, then followed
   until a finalized block includes it. If it isn't included, the wallet sends it again.

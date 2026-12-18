@@ -42,7 +42,7 @@ chain's own rules, so a mistake is reported without spending a fee or a nonce.
 from __future__ import annotations
 import asyncio, getpass, hashlib, json, os, ssl, sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from .crypto_core import SuiteRegistry, address, NETWORK_ID
+from .crypto_core import SuiteRegistry, address, address_of_record, AddressError, NETWORK_ID
 from .consensus_min import Tx, sign_tx
 
 reg = SuiteRegistry()
@@ -90,12 +90,20 @@ def cmd_new(ks):
     json.dump(data, open(ks, "w"), indent=2)
     print(BANNER); print("created:", ks); print("address:", addr)
 
-def _load(ks): return json.load(open(ks))
+def _raw(ks):
+    with open(ks) as f: return json.load(f)
+
+def _load(ks):
+    """The keystore, with its address in the current (checksummed) form. Keystores written before
+    2026-12-18 store the pre-checksum form; they still open, and get the new address."""
+    d = _raw(ks)
+    try: d["address"] = address_of_record(d["suite"], bytes.fromhex(d["pubkey"]), d["address"])
+    except AddressError: print(f"{ks}: the stored address does not belong to the stored key"); sys.exit(1)
+    return d
 
 def cmd_address(ks):
     d = _load(ks)
-    ok = address(d["suite"], bytes.fromhex(d["pubkey"])) == d["address"]
-    print(BANNER); print("address:", d["address"]); print("valid (addr==H(suite,pubkey)):", ok)
+    print(BANNER); print("address:", d["address"]); print("valid (addr==H(suite,pubkey)): True")
 
 def _open_state(node_db):
     from .node import Node
@@ -400,7 +408,8 @@ def cmd_receipt(ks, node_db, out=None):
     if out: json.dump(rec, open(out, "w"), indent=2); print("exported:", out)
 
 def cmd_backup(ks, out):
-    d = _load(ks); json.dump(d, open(out, "w"), indent=2)
+    d = _raw(ks)
+    with open(out, "w") as f: json.dump(d, f, indent=2)
     print(BANNER); print("encrypted backup written:", out, "(same password required to restore)")
 
 def cmd_recover(ks):

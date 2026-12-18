@@ -15,8 +15,10 @@ Safety rules this module enforces (the GUI only displays them):
 - amounts are exact integers (no floating point anywhere);
 - every transaction is run against the chain's own rules first, after this wallet's still-pending
   ones, so a mistake is reported before anything is signed; nonces account for pending transactions;
-- sending needs a running, synced node; an address the chain has never seen gets a strong warning
-  (Cairn addresses have no checksum: a typo is a valid-looking address and the coins are lost);
+- addresses carry a checksum (Bech32m), so a mistyped address is refused outright; a valid address
+  the chain has never seen must be confirmed by typing its last 8 characters (from wherever the user
+  got it: a wrong but valid address copied from the wrong place passes a checksum);
+- sending needs a running, synced node;
 - a signed transaction is saved before it is sent, followed until a finalized block contains it,
   and resent while it is not included; one wallet process per wallet directory.
 """
@@ -30,7 +32,7 @@ from . import cairn_node as CN
 from . import codec, wallet
 from .admission import AdmissionParams
 from .consensus_min import Tx, sign_tx, apply_tx, overlay
-from .crypto_core import address
+from .crypto_core import address, address_of_record, parse_address, AddressError, ADDR_LEN
 from .monetary import PEB
 from .p2p import tx_to_dict, tx_from_dict
 from .txmodel import State, ACCT
@@ -38,9 +40,7 @@ from .txmodel import State, ACCT
 APP_KDF = "scrypt-n131072-r8-p1"
 SUITE = wallet.SUITE
 MIN_PASSWORD = 12
-ADDR_LEN = 72
-ADDR_RE = re.compile(r"crn1[0-9a-f]{4}[0-9a-f]{64}")
-KNOWN_SUITES = {"0001"}
+RETYPE = 8                    # characters of a never-seen address the user must type to confirm it
 CAP_PEB = 100_000_000 * PEB
 RESEND_AFTER = 20.0           # seconds a submitted transaction may stay unincluded before it is resent
 STATUS_FRESH = 15.0           # the node writes status.json every 5 s
@@ -52,6 +52,10 @@ NOTICE = ("Pre-release software. No public Cairn network has launched; test-netw
 
 class WalletError(Exception):
     """A problem to show the user as is (the message is written for them)."""
+
+
+class NotReady(WalletError):
+    """The node's database is not readable yet (the node is starting)."""
 
 
 # ---------------------------------------------------------------- amounts, addresses, passwords
@@ -84,24 +88,25 @@ def format_crn(peb: int, unit: bool = True) -> str:
 
 
 def check_address(text: str) -> str:
-    """Normalize a pasted address (whitespace removed, lower case) or explain what is wrong."""
-    s = "".join((text or "").split()).lower()
+    """Normalize a pasted address (whitespace removed) or explain what is wrong. The checksum catches
+    any change to up to 4 characters, so a mistyped address is refused here."""
+    s = "".join((text or "").split())
     if not s:
         raise WalletError("Enter the address to send to.")
-    if not s.startswith("crn1"):
-        raise WalletError("A Cairn address starts with crn1.")
-    if len(s) != ADDR_LEN:
-        raise WalletError(f"A Cairn address has {ADDR_LEN} characters; this one has {len(s)}. "
-                          "Copy it again rather than typing it.")
-    if not ADDR_RE.fullmatch(s):
-        raise WalletError("A Cairn address contains only the digits 0-9 and the letters a-f after crn1.")
-    if s[4:8] not in KNOWN_SUITES:
-        raise WalletError(f"This address uses an unknown signature type ({s[4:8]}).")
-    return s
+    if s.startswith("crn1") and len(s) == 72 and all(c in "0123456789abcdef" for c in s[4:]):
+        raise WalletError("This is an old-style Cairn address (without a checksum). Ask for the address "
+                          "as a current wallet shows it.")
+    try:
+        suite, _h = parse_address(s)
+    except AddressError as e:
+        raise WalletError(str(e))
+    if suite != SUITE:
+        raise WalletError(f"This address uses a signature type this wallet does not know ({suite}).")
+    return s.lower()
 
 
 def chunked(addr: str, n: int = 8) -> str:
-    """crn10001 3f9a… in groups, for comparing an address by eye."""
+    """crn1qqqu hkvjjz3u… in groups of eight, for comparing an address by eye."""
     return " ".join(addr[i:i + n] for i in range(0, len(addr), n))
 
 
@@ -177,7 +182,10 @@ def load_keystore(path: str) -> dict:
         raise WalletError(f"No wallet file at {path}.")
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise WalletError(f"{path} is not a Cairn wallet file ({type(e).__name__}).")
-    if suite != SUITE or address(suite, pk) != addr:
+    try:
+        if suite != SUITE: raise AddressError("unknown suite")
+        d["address"] = address_of_record(suite, pk, addr)   # files from before 2026-12-18: old form, still fine
+    except AddressError:
         raise WalletError(f"{path} is damaged: its address does not match its public key.")
     if enc.get("kdf", wallet.KDF_DEFAULT) not in wallet.KDFS:
         raise WalletError(f"{path} uses an unsupported key-protection setting.")
@@ -223,7 +231,7 @@ class _ROTree:
 
 def _ro_connect(path):
     if not os.path.exists(path):
-        raise WalletError("The node has no chain data yet.")
+        raise NotReady("The node has no chain data yet.")
     db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5,
                          isolation_level=None, check_same_thread=False)
     db.execute("BEGIN")                              # one read transaction: a single consistent snapshot
@@ -235,10 +243,18 @@ class ChainView:
     def __init__(self, path: str):
         self.db = _ro_connect(path)
         try:
+            try:                                         # a node that is still writing its genesis
+                started = self.db.execute("SELECT 1 FROM meta WHERE k='root'").fetchone()
+            except sqlite3.Error:
+                started = None
+            if not started:
+                raise NotReady("The node is still setting up its copy of the chain.")
             self.state = State(_ROTree(self.db))
             a = self._meta("admission", None)
             self.admission = AdmissionParams.from_dict(a) if a else None
             self.chain_id = adm.chain_id(self.state) if self.admission else None
+            if self.chain_id is None:
+                raise NotReady("This chain has no on-chain admission, which the wallet needs.")
         except Exception:
             self.close(); raise
 
@@ -354,7 +370,7 @@ class NodeProcess:
 class Prepared:
     kind: str; to: str; amount: int; fee: int; nonce: int
     warnings: list = field(default_factory=list)     # shown on the review screen
-    confirm_unknown: bool = False                    # the user must tick "I checked the address"
+    confirm_unknown: bool = False                    # the user must type the address's last RETYPE characters
     balance_after: int = 0
 
 
@@ -469,9 +485,11 @@ class WalletService:
 
     def overview(self) -> dict:
         out = {"address": self.address, "node": self.node_status(), "notice": NOTICE}
-        if not os.path.exists(self.chain_db):
+        try:
+            view = ChainView(self.chain_db)
+        except NotReady:
             out["chain"] = None; return out
-        with ChainView(self.chain_db) as v:
+        with view as v:
             a = v.account(self.address); h = v.height()
             out["chain"] = {"height": h, "finalized": v.finalized_height(), "chain_id": v.chain_id,
                             "balance": a["bal"], "stake": a["stake"], "nonce": a["nonce"]}
@@ -517,9 +535,10 @@ class WalletService:
                     p.warnings.append("This sends to your own address: only the fee leaves your wallet.")
                 elif not v.known(to):
                     p.confirm_unknown = True
-                    p.warnings.append("The chain has never seen this address. Cairn addresses have no typo "
-                                      "check: a mistyped address still looks valid, and CRN sent to it is lost "
-                                      "for good. Compare every group of characters with the address you were given.")
+                    p.warnings.append("The chain has never seen this address. Its check characters are "
+                                      "valid, so it is not a typo, but make sure it is the address you meant: "
+                                      "CRN sent to the wrong address cannot be recovered. To continue, type "
+                                      f"its last {RETYPE} characters from wherever you got it.")
                 start = v.account(self.address)["bal"]
                 if amount * 2 > start:
                     p.warnings.append("This is more than half of your balance.")
@@ -528,11 +547,17 @@ class WalletService:
                                   "this one is included after them.")
         return p
 
-    def submit(self, p: Prepared, pw: str, confirmed_unknown: bool = False) -> dict:
+    def submit(self, p: Prepared, pw: str, retyped: str = "") -> dict:
         """Sign `p` and hand it to the wallet's node. Re-checks everything first: if anything changed
-        since the review, the user has to review again."""
-        if p.confirm_unknown and not confirmed_unknown:
-            raise WalletError("Confirm that you checked the address.")
+        since the review, the user has to review again. For a never-seen address, `retyped` must be
+        the address's last RETYPE characters, typed by the user."""
+        if p.confirm_unknown:
+            r = "".join((retyped or "").split()).lower()
+            if not r:
+                raise WalletError(f"Type the last {RETYPE} characters of the address to confirm it.")
+            if r != p.to[-RETYPE:]:
+                raise WalletError(f"The last {RETYPE} characters you typed do not match this address. "
+                                  "Check that this is the address you were given.")
         again = self.prepare(p.kind, p.to, format_crn(p.amount, False) if p.kind != "unjail" else "0",
                              format_crn(p.fee, False))
         if (again.nonce, again.amount, again.fee, again.to) != (p.nonce, p.amount, p.fee, p.to):
@@ -584,8 +609,12 @@ class WalletService:
 
     def poll(self) -> dict:
         """Read new finalized blocks into the history, settle pending transactions, resend stuck ones."""
-        if not (self.ks and os.path.exists(self.chain_db)): return {}
-        with ChainView(self.chain_db) as v:
+        if not self.ks: return {}
+        try:
+            view = ChainView(self.chain_db)
+        except NotReady:
+            return {}
+        with view as v:
             hist = self._history(v.chain_id); fin = v.finalized_height(); me = self.address
             chain_nonce = v.account(me)["nonce"]
             while hist["scanned"] < fin:

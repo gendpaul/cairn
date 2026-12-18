@@ -37,7 +37,7 @@ from . import wallet
 from .consensus_min import Tx, sign_tx
 from .txmodel import ACCT
 
-ADDR_RE = re.compile(r"^crn10001[0-9a-f]{64}$")       # ML-DSA-44 accounts; the format has no checksum
+from .crypto_core import parse_address, AddressError   # checksummed (Bech32m) addresses
 MAX_BODY = 2048
 RESUBMIT_AFTER = 30.0     # s: a pending grant the chain has not taken by then is sent again
 CHALLENGE_TTL = 300       # s
@@ -200,8 +200,12 @@ class Faucet:
                     "notice": "Test CRN has no value and gives no claim to any future CRN."}
 
     def claim(self, address, challenge, solution, ip) -> dict:
-        if not isinstance(address, str) or not ADDR_RE.match(address):
-            raise Refused(400, "not a Cairn address (crn10001 followed by 64 lowercase hex characters)")
+        try:
+            suite, _h = parse_address(address)
+        except AddressError as e:
+            raise Refused(400, f"not a Cairn address: {e}")
+        if suite != wallet.SUITE or address != address.lower():
+            raise Refused(400, "not a Cairn address: use the address exactly as your wallet shows it")
         if address == self.addr: raise Refused(400, "that is the faucet's own address")
         c = self.cfg; ip = requester(ip)
         with self.lock:
@@ -305,7 +309,7 @@ def serve(f: Faucet) -> ThreadingHTTPServer:
 def main(argv):
     if len(argv) != 1: print(__doc__); sys.exit(1)
     with open(argv[0]) as fh: cfg = json.load(fh)
-    with open(cfg["keystore"]) as fh: ks = json.load(fh)
+    ks = wallet._load(cfg["keystore"])            # address in the current (checksummed) form
     pw = os.environ.get("CAIRN_FAUCET_PW") or getpass.getpass("faucet keystore password: ")
     try:
         sk = wallet._decrypt(ks["enc_sk"], pw)

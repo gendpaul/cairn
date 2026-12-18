@@ -14,15 +14,15 @@ connect. Whoever launches a network publishes it; node operators pass it to
   "chain_id": "…",
   "block_interval": 1.0,
   "alloc": [
-    ["crn10001…", 100000000000, 1000000],
-    ["crn10001…", 0, 1000000],
-    ["crn10001…", 0, 100000000000000, {"amount": 100000000000000, "cliff": 31557600, "end": 126230400}]
+    ["crn1qqq…", 100000000000, 1000000],
+    ["crn1qqq…", 0, 1000000],
+    ["crn1qqq…", 0, 100000000000000, {"amount": 100000000000000, "cliff": 31557600, "end": 126230400}]
   ],
   "admission": {
     "epoch": 100, "delay": 2, "min_bond": 100, "max_validators": 100, "unbond_delay": 300
   },
   "seeds": [
-    {"host": "203.0.113.5", "port": 7200, "id": "crn10001…"}
+    {"host": "203.0.113.5", "port": 7200, "id": "crn1qqq…"}
   ]
 }
 ```
@@ -52,6 +52,9 @@ released over 3 years). A height never comes faster than `block_interval` per bl
 lasts **at least** the stated time; if blocks run slower, it lasts longer.
 
 Rules checked when the file is loaded:
+
+- Every address (in `alloc` and the seeds' `id`) must be a valid checksummed address; a typo
+  is refused, with the reason.
 
 - `admission` is required. The node program runs only networks with on-chain validator
   admission.

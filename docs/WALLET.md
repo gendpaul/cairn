@@ -18,15 +18,20 @@ service yet.
 python -m proto.wallet new my-wallet.json
 ```
 
-It asks for a password twice and prints your address, which looks like
-`crn10001` followed by 64 characters `0-9 a-f`.
+It asks for a password twice and prints your address: `crn1` followed by 61 small letters
+and digits, 65 characters in all (for example `crn1qqq…`).
 
 - The key is encrypted with scrypt (N = 2^14, r = 8, p = 1) and AES-256-GCM.
 - **There is no recovery phrase and no password reset.** If you lose the file or forget the
   password, the CRN in that address is gone. Make a backup (below) and keep the password
   somewhere safe.
-- **Addresses have no checksum.** A mistyped address is still a valid address, and CRN sent
-  to it cannot be recovered. Always copy and paste, and compare the first and last characters.
+- **Addresses carry a checksum** (Bech32m, the format of Bitcoin's newest addresses). Any
+  change to up to 4 characters is always detected, so the wallet refuses a mistyped address,
+  and so does the chain itself. A checksum cannot tell you whether a correct address is the
+  *right* one, though: still copy and paste, and check where the address came from.
+- Addresses written before 2026-12-18 (`crn10001` followed by 64 characters `0-9 a-f`) have no
+  checksum and are no longer accepted. Wallet files from then still open, and show the
+  account's new address.
 
 Show the address again, and check the file is consistent:
 
@@ -69,7 +74,7 @@ python -m proto.wallet send my-wallet.json ~/cairn-node <to-address> <amount> <f
 Example: send 2.5 CRN with no fee:
 
 ```sh
-python -m proto.wallet send my-wallet.json ~/cairn-node crn10001… 250000000 0
+python -m proto.wallet send my-wallet.json ~/cairn-node crn1qqq… 250000000 0
 ```
 
 What happens:
@@ -98,7 +103,7 @@ node's identity, so the wallet refuses anything else:
 
 ```sh
 python -m proto.wallet send my-wallet.json ~/cairn-node <to> <amount> <fee> 203.0.113.5 7200 \
-    --net cairn-testnet-1 --node-id crn10001…
+    --net cairn-testnet-1 --node-id crn1qqq…
 ```
 
 | Option | Meaning |

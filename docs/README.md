@@ -36,7 +36,7 @@ new CRN is paid to the validator that proposes each block, within a hard cap of
 | Guide | Tests (`python -m proto.<name>`) |
 |---|---|
 | Desktop wallet | `test_wallet_core` (including a live network the wallet's own node joins), `test_wallet_gui` (the window, driven end to end on a live network) |
-| Wallet | `test_wallet`, `test_wallet_tls` |
+| Wallet | `test_wallet`, `test_wallet_tls`, `test_addresses` (checksummed addresses, older files) |
 | Node | `test_cairn_node` (five node processes over TLS) |
 | Validator | `test_wallet` (live bond and unbond), `test_admission`, `test_slashing`, `test_locks` (stake locks) |
 | Faucet | `test_faucet` (including a live four-validator network) |

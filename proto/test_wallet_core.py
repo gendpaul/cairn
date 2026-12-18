@@ -43,14 +43,18 @@ class TestAmountsAddresses(unittest.TestCase):
         self.assertEqual(WC.format_crn(123_456 * PEB + 1), "123,456.00000001 CRN")
 
     def test_addresses(self):
-        a = address(SUITE, reg.get(SUITE).keygen()[0])
+        pk = reg.get(SUITE).keygen()[0]; a = address(SUITE, pk)
         self.assertEqual(WC.check_address(a), a)
-        self.assertEqual(WC.check_address("  " + a[:30] + "\n" + a[30:].upper() + " "), a, "pasted with breaks/case")
-        for bad, why in [("", "Enter"), ("btc1" + a[4:], "starts with crn1"), (a[:-1], "72 characters; this one has 71"),
-                         (a + "0", "has 73"), (a[:-1] + "g", "0-9 and the letters a-f"), ("crn10002" + a[8:], "unknown")]:
+        self.assertEqual(WC.check_address("  " + a[:30] + "\n" + a[30:] + " "), a, "pasted with a line break")
+        self.assertEqual(WC.check_address(a.upper()), a, "all capitals mean the same address")
+        typo = a[:-1] + ("q" if a[-1] != "q" else "p")
+        from .crypto_core import legacy_address
+        for bad, why in [("", "Enter"), ("btc1" + a[4:], "starts with crn1"), (a[:-1], "65 characters; this one has 64"),
+                         (a + "q", "has 66"), (a[:-1] + "b", "never use (b)"), (typo, "has a typo"),
+                         (a[:40] + a[40:].upper(), "mixes capital"), (legacy_address(SUITE, pk), "old-style")]:
             with self.assertRaises(WC.WalletError) as e: WC.check_address(bad)
             self.assertIn(why, str(e.exception))
-        self.assertEqual(WC.chunked("crn10001abcd"), "crn10001 abcd")
+        self.assertEqual(WC.chunked("crn1qqqqabcd"), "crn1qqqq abcd")
 
     def test_passwords(self):
         WC.check_new_password(GOOD_PW, GOOD_PW)
@@ -159,7 +163,13 @@ class TestServiceFiles(unittest.TestCase):
             self.assertEqual(digest(), before, "reading never changes the database")
             if os.path.exists(p + "-wal"):              # SQLite's helper files for readers; never any data
                 self.assertEqual(os.path.getsize(p + "-wal"), 0)
-            with self.assertRaises(WC.WalletError): WC.ChainView(os.path.join(d, "missing.db"))
+            with self.assertRaises(WC.NotReady): WC.ChainView(os.path.join(d, "missing.db"))
+            import sqlite3                                   # a node caught while creating its database
+            for i, ddl in enumerate(["", "CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL)"]):
+                q = os.path.join(d, f"starting{i}.db"); db = sqlite3.connect(q)
+                if ddl: db.execute(ddl)
+                db.commit(); db.close()
+                with self.assertRaises(WC.NotReady): WC.ChainView(q)
 
 
 class TestLive(unittest.TestCase):
@@ -209,13 +219,16 @@ class TestLive(unittest.TestCase):
 
                 # an address the chain has never seen needs the user's explicit confirmation
                 p = s.prepare("transfer", unknown, "1.5")
-                self.assertTrue(p.confirm_unknown); self.assertIn("no typo check", " ".join(p.warnings))
+                self.assertTrue(p.confirm_unknown); self.assertIn("type its last 8 characters", " ".join(p.warnings))
                 with self.assertRaises(WC.WalletError) as e: s.submit(p, GOOD_PW)
-                self.assertIn("Confirm that you checked", str(e.exception))
-                with self.assertRaises(WC.WalletError) as e: s.submit(p, "wrong password!!", confirmed_unknown=True)
+                self.assertIn("Type the last 8 characters", str(e.exception))
+                wrong_end = ("q" if unknown[-1] != "q" else "p") + unknown[-7:]
+                with self.assertRaises(WC.WalletError) as e: s.submit(p, GOOD_PW, retyped=wrong_end)
+                self.assertIn("do not match this address", str(e.exception))
+                with self.assertRaises(WC.WalletError) as e: s.submit(p, "wrong password!!", retyped=unknown[-8:])
                 self.assertEqual(str(e.exception), "Wrong password.")
                 real_send = s._send; s._send = lambda rec: None    # hold the first back: still pending
-                r1 = s.submit(p, GOOD_PW, confirmed_unknown=True); s._send = real_send
+                r1 = s.submit(p, GOOD_PW, retyped=" " + unknown[-8:].upper()); s._send = real_send
                 p2 = s.prepare("transfer", friend, "2")
                 self.assertFalse(p2.confirm_unknown)
                 self.assertIn("1 earlier transaction(s) still pending", " ".join(p2.warnings))

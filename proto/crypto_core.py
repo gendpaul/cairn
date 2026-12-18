@@ -152,6 +152,110 @@ class SuiteRegistry:
 # ~128-bit classical collision resistance. The former 20-byte (160-bit -> 80-bit
 # collision) truncation was too weak for a century-scale / post-quantum target.
 ADDR_TRUNC = 32
+#
+# Text form: Bech32m (BIP-350, the encoding of Bitcoin's newest addresses) with human-readable
+# part "crn": "crn1" + 55 data characters + 6 check characters = 65 characters. The check
+# characters are a BCH code: any change to up to 4 characters is always detected, and other
+# corruptions pass with probability about 1 in 10^9. The chain refuses transfers to strings that
+# are not well-formed addresses (consensus_min.apply_tx), so a typo cannot burn coins.
+ADDR_HRP = "crn"
+ADDR_LEN = 65
+_B32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+_B32_INDEX = {c: i for i, c in enumerate(_B32)}
+_B32M_CONST = 0x2BC830A3
+
+
+class AddressError(ValueError):
+    """Not a Cairn address; the message says why, in words meant for the person who typed it."""
+
+
+def _b32_polymod(values) -> int:
+    gen = (0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3)
+    chk = 1
+    for v in values:
+        top = chk >> 25
+        chk = (chk & 0x1FFFFFF) << 5 ^ v
+        for i in range(5):
+            if (top >> i) & 1: chk ^= gen[i]
+    return chk
+
+
+def _b32_hrp(hrp: str) -> list:
+    return [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+
+
+def _convert_bits(data, frm: int, to: int, pad: bool) -> list:
+    acc = bits = 0; out = []; maxv = (1 << to) - 1
+    for v in data:
+        acc = (acc << frm) | v; bits += frm
+        while bits >= to:
+            bits -= to; out.append((acc >> bits) & maxv)
+    if pad:
+        if bits: out.append((acc << (to - bits)) & maxv)
+    elif bits >= frm or ((acc << (to - bits)) & maxv):
+        raise AddressError("This address has extra or missing characters at the end.")
+    return out
+
+
+def address_from_hash(suite_id: int, h: bytes) -> str:
+    data = _convert_bits(suite_id.to_bytes(2, "big") + h, 8, 5, True)
+    pm = _b32_polymod(_b32_hrp(ADDR_HRP) + data + [0] * 6) ^ _B32M_CONST
+    check = [(pm >> 5 * (5 - i)) & 31 for i in range(6)]
+    return ADDR_HRP + "1" + "".join(_B32[d] for d in data + check)
+
+
 def address(suite_id: int, pk: bytes) -> str:
-    h = hashlib.sha384(pk).digest()[:ADDR_TRUNC]
-    return "crn1" + suite_id.to_bytes(2, "big").hex() + h.hex()
+    return address_from_hash(suite_id, hashlib.sha384(pk).digest()[:ADDR_TRUNC])
+
+
+def parse_address(s) -> tuple[int, bytes]:
+    """(suite_id, hash) of a well-formed address, or AddressError. Strict: exactly the form
+    address() produces (all upper case is accepted and means the same address)."""
+    if not isinstance(s, str):
+        raise AddressError("An address is text.")
+    if s.upper() == s and s.lower() != s:
+        s = s.lower()
+    if s.lower() != s:
+        raise AddressError("This address mixes capital and small letters; addresses use small letters.")
+    if not s.startswith(ADDR_HRP + "1"):
+        raise AddressError("A Cairn address starts with crn1.")
+    if len(s) != ADDR_LEN:
+        raise AddressError(f"A Cairn address has {ADDR_LEN} characters; this one has {len(s)}.")
+    bad = sorted({c for c in s[4:] if c not in _B32_INDEX})
+    if bad:
+        raise AddressError("This address contains characters addresses never use (" + " ".join(bad) +
+                           "). Addresses use small letters and digits except 1, b, i and o after crn1.")
+    data = [_B32_INDEX[c] for c in s[4:]]
+    if _b32_polymod(_b32_hrp(ADDR_HRP) + data) != _B32M_CONST:
+        raise AddressError("This address has a typo: its check characters do not match. Copy it again "
+                           "from where you got it.")
+    raw = bytes(_convert_bits(data[:-6], 5, 8, False))
+    if len(raw) != 2 + ADDR_TRUNC:
+        raise AddressError("This address has the wrong length inside.")
+    return int.from_bytes(raw[:2], "big"), raw[2:]
+
+
+def is_address(s) -> bool:
+    """True only for an address in its canonical form (small letters), as address() writes it. The
+    chain keys accounts by this exact text, so it accepts nothing else: 'CRN1…' would otherwise name
+    a separate account that nobody could spend from."""
+    try:
+        parse_address(s)
+    except AddressError:
+        return False
+    return s == s.lower()
+
+
+def legacy_address(suite_id: int, pk: bytes) -> str:
+    """The pre-checksum text form ("crn1" + suite hex + hash hex, 72 characters). Only for reading
+    wallet and key files written before 2026-12-18; never valid on a chain any more."""
+    return "crn1" + suite_id.to_bytes(2, "big").hex() + hashlib.sha384(pk).digest()[:ADDR_TRUNC].hex()
+
+
+def address_of_record(suite_id: int, pk: bytes, stored: str) -> str:
+    """The address of `pk`, after checking that a file's stored address belongs to that key (in the
+    current or the pre-checksum form). Raises AddressError otherwise."""
+    cur = address(suite_id, pk)
+    if stored not in (cur, legacy_address(suite_id, pk)):
+        raise AddressError("the stored address does not belong to the stored key")
+    return cur

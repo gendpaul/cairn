@@ -23,7 +23,7 @@ This creates `~/cairn-node` (readable only by you) with:
 | `node.key` | the node's identity key (secret; mode 0600) |
 | `tls.cert`, `tls.key` | the node's TLS certificate and key (`tls.key` is secret) |
 
-and prints the node's identity (`crn10001…`). Options:
+and prints the node's identity (`crn1qqq…`). Options:
 
 | Option | Default | Meaning |
 |---|---|---|

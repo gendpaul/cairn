@@ -40,7 +40,7 @@ This guide is for whoever runs the faucet. People requesting CRN use the page on
      "node_db": "/home/cairn/cairn-node/chain.db",
      "node": ["127.0.0.1", 7200],
      "net": "cairn-testnet-1",
-     "node_id": "crn10001…",
+     "node_id": "crn1qqq…",
      "listen": ["127.0.0.1", 8780],
      "allow_origin": "https://your-site.example",
      "grant": 1000000000,
