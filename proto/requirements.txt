@@ -1,0 +1,5 @@
+# Runtime dependencies of the release code (proto/). Versions are the ones the test suites ran with.
+cryptography==51.0.1     # TLS certificates, keystore encryption (AES-GCM)
+pqcrypto==1.0.0          # ML-DSA-44 signatures (PQClean)
+# Tests only:
+# hypothesis

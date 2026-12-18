@@ -1,0 +1,131 @@
+# Wallet
+
+The wallet is a command-line program: `python -m proto.wallet`. It keeps your key in an
+encrypted file (a *keystore*), signs transactions with ML-DSA-44, and sends them to a node
+over an encrypted, authenticated connection.
+
+It reads balances from a **node running on the same computer**, so for anything beyond
+creating a key you need a node: see [Running a node](NODE.md). There is no remote balance
+service yet.
+
+> Amounts and fees are always in **pebbles**: 1 CRN = 100,000,000 pebbles.
+> On a test network, CRN has no value. Transactions are public.
+
+## Create a wallet
+
+```sh
+python -m proto.wallet new my-wallet.json
+```
+
+It asks for a password twice and prints your address, which looks like
+`crn10001` followed by 64 characters `0-9 a-f`.
+
+- The key is encrypted with scrypt (N = 2^14, r = 8, p = 1) and AES-256-GCM.
+- **There is no recovery phrase and no password reset.** If you lose the file or forget the
+  password, the CRN in that address is gone. Make a backup (below) and keep the password
+  somewhere safe.
+- **Addresses have no checksum.** A mistyped address is still a valid address, and CRN sent
+  to it cannot be recovered. Always copy and paste, and compare the first and last characters.
+
+Show the address again, and check the file is consistent:
+
+```sh
+python -m proto.wallet address my-wallet.json
+```
+
+## Back up, and check the password
+
+```sh
+python -m proto.wallet backup my-wallet.json my-wallet.backup.json   # still encrypted
+python -m proto.wallet recover my-wallet.json                         # asks for the password
+```
+
+`recover` only confirms that the password opens the key; it never shows the key.
+
+## Check a balance
+
+Point the wallet at your node's folder (or directly at its `chain.db` file):
+
+```sh
+python -m proto.wallet balance my-wallet.json ~/cairn-node
+```
+
+It shows the balance at the latest block, the account's nonce (number of transactions sent)
+and stake, and whether the latest block is final yet. A balance that includes blocks that are
+not yet final can still change; once final, it cannot.
+
+## Get test CRN
+
+On a test network, use the faucet on the Cairn website: paste your address and request a
+grant. Grants are small, for trying Cairn out. No main network exists yet.
+
+## Send CRN
+
+```sh
+python -m proto.wallet send my-wallet.json ~/cairn-node <to-address> <amount> <fee>
+```
+
+Example: send 2.5 CRN with no fee:
+
+```sh
+python -m proto.wallet send my-wallet.json ~/cairn-node crn10001… 250000000 0
+```
+
+What happens:
+
+1. The wallet checks the transaction against your node's copy of the chain, using the chain's
+   own rules. A mistake (not enough balance, for example) is reported **before** anything is
+   signed, and costs nothing.
+2. It asks for your password and signs. On networks with on-chain validator admission (all
+   networks the node program runs), the signature names the chain, so the transaction is
+   invalid on any other chain.
+3. It connects to your node over TLS 1.3, and the node proves its identity with an ML-DSA
+   signature that covers this connection. The wallet sends only after that proof, and only if
+   the node is on the network and has the identity recorded in your node folder.
+4. Your node relays the transaction to the validators.
+
+The wallet then says `delivered`. That means your node accepted the connection, **not** that
+the transaction is in a block yet. Check with `balance` after a few blocks: the nonce goes up
+by one when it is included.
+
+There is **no minimum fee** at present. Fees go to the validator that proposes the block.
+
+### Sending through another node
+
+Add the node's address and port after the fee. Then name the network and, if you know it, the
+node's identity, so the wallet refuses anything else:
+
+```sh
+python -m proto.wallet send my-wallet.json ~/cairn-node <to> <amount> <fee> 203.0.113.5 7200 \
+    --net cairn-testnet-1 --node-id crn10001…
+```
+
+| Option | Meaning |
+|---|---|
+| `--net NAME` | send only if the node is on this network |
+| `--node-id crn1…` | send only if the node proves this identity |
+| `--plain` | unencrypted connection, for local test nodes run without TLS only |
+
+Without `--net` and `--node-id` the wallet accepts the node's network and identity and prints
+them. When you give a node folder and no address, both are filled in from that folder.
+
+The wallet greets nodes with a throwaway key made for that one connection, never with your
+account key.
+
+## Proof of an account's state
+
+```sh
+python -m proto.wallet receipt my-wallet.json ~/cairn-node receipt.json
+```
+
+writes a Merkle proof of your account's entry against the state root at the latest block.
+
+## Staking
+
+`bond`, `unbond`, `unjail` and `stake` are covered in [Becoming a validator](VALIDATOR.md).
+
+## Scripts
+
+For automation only, the password can be given in the environment variable
+`CAIRN_WALLET_PW`. Other programs running as the same user can read it; do not use it on a
+shared machine.

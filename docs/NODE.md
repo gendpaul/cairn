@@ -1,0 +1,151 @@
+# Running a node
+
+A node keeps a full copy of the chain and checks every block with the chain's own rules. It
+relays transactions, serves history to nodes that are catching up, and gives your wallet
+something to read and send through. If its key has stake in the validator set, it also votes
+and proposes blocks: see [Becoming a validator](VALIDATOR.md).
+
+The program is `python -m proto.cairn_node`. It needs the [install steps](INSTALL.md) and a
+**network file** published by the network you are joining. No public network file exists yet.
+
+## 1. Set up a node folder
+
+```sh
+python -m proto.cairn_node init ~/cairn-node network.json
+```
+
+This creates `~/cairn-node` (readable only by you) with:
+
+| File | What it is |
+|---|---|
+| `network.json` | a copy of the network file |
+| `config.json` | listening address, port, disk thresholds |
+| `node.key` | the node's identity key (secret; mode 0600) |
+| `tls.cert`, `tls.key` | the node's TLS certificate and key (`tls.key` is secret) |
+
+and prints the node's identity (`crn10001…`). Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--port N` | 7200 | TCP port to listen on |
+| `--host ADDR` | 0.0.0.0 | address to listen on (`127.0.0.1` = this computer only) |
+| `--advertise HOST` | none | public IP or DNS name other nodes should use to reach you |
+| `--key FILE` | new key | a wallet keystore, to run as a validator ([details](VALIDATOR.md)) |
+| `--local` | off | accept private and local addresses from other nodes (LAN tests only) |
+
+A node without `--key` gets a new identity key. It holds no funds and only names the node on
+the network. `init` refuses to touch a folder that is already a node folder.
+
+## 2. Open the port
+
+To accept connections from other nodes, allow incoming TCP on the port (7200 by default) in
+your firewall and, at home, forward it on your router. A node that cannot accept connections
+still works: it connects out to others.
+
+## 3. Run it
+
+```sh
+python -m proto.cairn_node run ~/cairn-node
+```
+
+On start it:
+
+1. checks free disk space, then opens the chain, creating the starting state from the
+   network file the first time;
+2. checks the chain's ID against the network file, and **refuses to start** if they differ
+   (wrong network file, or a folder from another network);
+3. connects to the network's seed nodes over TLS 1.3, proves its identity with its ML-DSA
+   key, finds more peers through them, and catches up. While catching up it accepts only
+   blocks carrying a valid finality certificate from the validators.
+
+It prints a line every minute:
+
+```
+2026-12-17T23:50:00Z height 1834 (final 1832) peers 9 full node
+```
+
+and stops cleanly on Ctrl+C or `SIGTERM`. Exit codes: `0` stopped normally, `1` could not
+start (the message says why), `4` stopped because disk space ran low.
+
+## 4. Check on it
+
+```sh
+python -m proto.cairn_node status ~/cairn-node
+```
+
+shows whether it is running, its height and finalized height, the best height seen among
+peers, whether it is catching up, its peers, and whether it is a validator. The node updates
+`status.json` in its folder every 5 seconds.
+
+## Keeping it running
+
+The node runs in the foreground. On Linux, a systemd service keeps it running and restarts it
+after a crash. Example `/etc/systemd/system/cairn-node.service` (adjust user and paths):
+
+```ini
+[Unit]
+Description=Cairn node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=cairn
+WorkingDirectory=/home/cairn/cairn
+ExecStart=/home/cairn/cairn/.venv/bin/python -m proto.cairn_node run /home/cairn/cairn-node
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now cairn-node
+journalctl -u cairn-node -f          # its log
+```
+
+On macOS, run it in a terminal you leave open, or under `tmux`.
+
+## Disk space
+
+`config.json` holds two thresholds, in GB of free space on the node folder's disk:
+
+- `disk_warn_gb` (10): the node warns.
+- `disk_critical_gb` (2): the node stops signing, shuts down cleanly and leaves a marker.
+
+After such a stop it starts again only once free space is back above twice the stop level
+and the stored chain re-verifies. Free some space, then start it again.
+
+## Updating
+
+Stop the node, update the code (`git pull`, or check out the new release), reinstall
+requirements if they changed, and start it again. The chain and keys stay in the node folder.
+
+## Backups and moving
+
+- Back up `node.key` (or `node.keystore.json` for a validator). The chain itself can always be
+  downloaded again from the network.
+- **Never run two copies of the same node folder** at the same time. For a validator this
+  signs two different votes for one block, which the chain punishes by burning stake and
+  banning the key permanently (see [Becoming a validator](VALIDATOR.md#penalties)). To move a
+  node, stop it first, then copy the whole folder.
+
+## Using it with the wallet
+
+Give the wallet the node folder:
+
+```sh
+python -m proto.wallet balance my-wallet.json ~/cairn-node
+python -m proto.wallet send my-wallet.json ~/cairn-node <to> <amount> <fee>
+```
+
+The wallet reads this node's copy of the chain and sends through this node, requiring its
+network and identity. See [Wallet](WALLET.md).
+
+## What a node does not do yet
+
+- There is no remote API: other programs read a node only through its folder.
+- Peer limits, ban scores and sync budgets are built in and not yet configurable.
