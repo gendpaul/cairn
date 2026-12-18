@@ -17,6 +17,9 @@ Commands:
   python -m proto.wallet unjail  <keystore.json> <node.db> <fee> [host port]
   python -m proto.wallet receipt <keystore.json> <node.db> [out.json]
 
+<node.db> may also be a node directory (python -m proto.cairn_node): the wallet then reads that node's
+chain and, unless [host port] is given, submits to that node on this machine.
+
 Submitting (send/bond/unbond/unjail) goes to a node at [host port] (default 127.0.0.1 7200) over the
 node's encrypted, authenticated connection (TLS 1.3 + the ML-DSA greeting that open-mode nodes require):
   --net NAME       network name the node must be on (default: accept the node's and print it)
@@ -407,8 +410,35 @@ def _take_options(a):
     return rest
 
 
+# positional argument count of each submitting command without [host port]
+_SUBMIT_ARGS = {"send": 6, "bond": 5, "unbond": 5, "unjail": 4}
+_READ_CMDS = {"balance", "stake", "receipt"}
+
+
+def _use_datadir(a):
+    """A node directory (proto.cairn_node) may stand in for node.db: read that node's chain, and by
+    default submit to that node on this machine, requiring its network and its identity."""
+    if len(a) < 3 or a[0] not in _READ_CMDS | set(_SUBMIT_ARGS) or not os.path.isdir(a[2]):
+        return a
+    d = a[2]; a = list(a); a[2] = os.path.join(d, "chain.db")
+    if not os.path.exists(a[2]): print(f"{d} has no chain yet: run the node first"); sys.exit(1)
+    if a[0] in _SUBMIT_ARGS and len(a) == _SUBMIT_ARGS[a[0]] and CONN["mode"] == "tls":
+        try:
+            with open(os.path.join(d, "config.json")) as f: port = json.load(f)["listen"][1]
+            with open(os.path.join(d, "network.json")) as f: net = json.load(f)["network"]
+        except (OSError, ValueError, KeyError):
+            print(f"{d} is not a node directory (config.json / network.json missing)"); sys.exit(1)
+        a += ["127.0.0.1", str(port)]
+        CONN["net"] = CONN["net"] or net
+        try:
+            with open(os.path.join(d, "status.json")) as f: CONN["node_id"] = CONN["node_id"] or json.load(f).get("node")
+        except (OSError, ValueError):
+            pass
+    return a
+
+
 def main(a):
-    a = _take_options(a)
+    a = _use_datadir(_take_options(a))
     if not a: print(__doc__); return
     c = a[0]
     {"new": lambda: cmd_new(a[1]), "address": lambda: cmd_address(a[1]),

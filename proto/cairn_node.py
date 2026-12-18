@@ -1,0 +1,306 @@
+"""
+proto.cairn_node: run a Cairn node.
+
+*** Pre-launch software. On a test network, CRN has NO value. ***
+
+A node keeps a full copy of the chain, checks every block with the chain's own rules, relays
+transactions, and serves history to nodes catching up. If its key holds stake in the validator set,
+it also votes and proposes blocks. It connects over TLS 1.3 with the ML-DSA greeting (open mode).
+Linux and macOS (on Windows, use WSL).
+
+  python -m proto.cairn_node init <datadir> <network.json> [--key FILE] [--port N] [--advertise HOST]
+  python -m proto.cairn_node run <datadir>
+  python -m proto.cairn_node status <datadir>
+  python -m proto.cairn_node network-id <network.json>
+
+init      creates <datadir> with the network file, a TLS certificate, a node key and config.json.
+          Without --key the node gets a new identity key (fine for a full node; it holds no funds).
+          To validate, pass --key with the wallet keystore whose address is bonded; `run` then asks
+          for its password (or reads CAIRN_NODE_PW). A plain key file ({"addr","pk","sk"}) also works.
+run       opens or creates the chain from the network file, checks it is the network's chain (chain
+          id), and runs until Ctrl+C / SIGTERM. It writes <datadir>/status.json every few seconds.
+status    prints that status, and whether the node is running.
+network-id  prints the chain id a network file produces (for whoever publishes the file).
+
+The wallet accepts a node's datadir in place of node.db and then submits to that node:
+  python -m proto.wallet balance my.keystore.json ~/cairn-node
+  python -m proto.wallet send my.keystore.json ~/cairn-node <to> <amount> <fee>
+
+network.json (published by the network's operator; every node of a network uses the same file):
+  {"network": "cairn-testnet-1", "tag": "1", "chain_id": "<hex, from network-id>",
+   "alloc": [["crn1…", balance, stake], ...], "admission": {AdmissionParams fields},
+   "block_interval": 1.0, "seeds": [{"host": "203.0.113.5", "port": 7200, "id": "crn1…"}]}
+"""
+from __future__ import annotations
+import asyncio, getpass, json, os, shutil, signal, sys, tempfile, time
+
+from . import admission as adm
+from . import diskguard as DG
+from . import transport as T
+from .admission import AdmissionParams
+from .bft_net import ConsensusValidator, SOFTWARE_VERSION
+from .crypto_core import SuiteRegistry, address
+from .evidence import SUITE
+from .monetary import ScheduleGPolicy
+from .node import Node
+
+reg = SuiteRegistry()
+GB = 1024 ** 3
+DB = "chain.db"
+STATUS_EVERY = 5.0
+LOG_EVERY = 60.0
+
+
+class NodeError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------- files
+def _jload(p):
+    with open(p) as f: return json.load(f)
+
+
+def _jdump(p, obj, mode=0o644):
+    tmp = p + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f: json.dump(obj, f, indent=2)
+    os.replace(tmp, p)
+
+
+def _secret(p, data: bytes):
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f: f.write(data)
+
+
+def load_network(path) -> dict:
+    try:
+        n = _jload(path)
+    except (OSError, ValueError) as e:
+        raise NodeError(f"cannot read network file {path}: {e}")
+    for k in ("network", "alloc", "admission"):
+        if k not in n: raise NodeError(f"network file lacks '{k}' (on-chain admission is required)")
+    if not isinstance(n["network"], str) or not n["network"]: raise NodeError("network name must be a string")
+    try:
+        AdmissionParams(**n["admission"]).validate()
+        alloc = [(str(a), int(b), int(s)) for a, b, s in n["alloc"]]
+    except (TypeError, ValueError) as e:
+        raise NodeError(f"invalid network file: {e}")
+    n["alloc"] = alloc
+    n.setdefault("tag", ""); n.setdefault("block_interval", 1.0); n.setdefault("seeds", [])
+    return n
+
+
+def open_chain(path, net) -> Node:
+    """Open the chain database, creating the genesis state from the network file on first use."""
+    total = sum(b + s for _a, b, s in net["alloc"])
+    n = Node(path, {}, reg, policy=ScheduleGPolicy(total))
+    n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), tag=net["tag"])
+    return n
+
+
+def chain_id_of(net) -> str:
+    d = tempfile.mkdtemp(prefix="cairn-netid-")
+    try:
+        n = open_chain(os.path.join(d, DB), net)
+        try:
+            return n.chain_id.hex() if isinstance(n.chain_id, (bytes, bytearray)) else str(n.chain_id)
+        finally:
+            n.close()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _cid(n: Node) -> str:
+    c = n.chain_id
+    return c.hex() if isinstance(c, (bytes, bytearray)) else str(c)
+
+
+def load_key(datadir):
+    """(address, pk, sk) of the node. An encrypted wallet keystore asks for its password."""
+    from . import wallet
+    p = os.path.join(datadir, "node.key")
+    if os.path.exists(p):
+        k = _jload(p); return k["addr"], bytes.fromhex(k["pk"]), bytes.fromhex(k["sk"])
+    p = os.path.join(datadir, "node.keystore.json")
+    ks = _jload(p)
+    pw = os.environ.get("CAIRN_NODE_PW") or getpass.getpass(f"password for the validator key {ks['address'][:16]}…: ")
+    try:
+        sk = wallet._decrypt(ks["enc_sk"], pw)
+    except Exception:
+        raise NodeError("wrong password for the node's keystore")
+    return ks["address"], bytes.fromhex(ks["pubkey"]), sk
+
+
+# ---------------------------------------------------------------------------------- commands
+def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0.0.0.0", local=False):
+    net = load_network(network_file)
+    if os.path.exists(os.path.join(datadir, "config.json")):
+        raise NodeError(f"{datadir} is already a node directory; refusing to overwrite")
+    os.makedirs(datadir, exist_ok=True)
+    try: os.chmod(datadir, 0o700)
+    except OSError: pass
+    if key:
+        k = _jload(key)
+        if "enc_sk" in k:
+            if address(k["suite"], bytes.fromhex(k["pubkey"])) != k["address"]: raise NodeError("keystore address mismatch")
+            _secret(os.path.join(datadir, "node.keystore.json"), json.dumps(k, indent=2).encode())
+            ident = k["address"]
+        elif {"addr", "pk", "sk"} <= set(k):
+            if address(SUITE, bytes.fromhex(k["pk"])) != k["addr"]: raise NodeError("key file address mismatch")
+            _secret(os.path.join(datadir, "node.key"), json.dumps(k).encode()); ident = k["addr"]
+        else:
+            raise NodeError("--key must be a wallet keystore or a {addr, pk, sk} key file")
+    else:
+        pk, sk = reg.get(SUITE).keygen(); ident = address(SUITE, pk)
+        _secret(os.path.join(datadir, "node.key"), json.dumps({"addr": ident, "pk": pk.hex(), "sk": sk.hex()}).encode())
+    cert, tkey, _fp = T.generate_self_signed("cairn-node")
+    with open(os.path.join(datadir, "tls.cert"), "wb") as f: f.write(cert)
+    _secret(os.path.join(datadir, "tls.key"), tkey)
+    shutil.copyfile(network_file, os.path.join(datadir, "network.json"))
+    cfg = {"listen": [host, int(port)], "advertise": advertise, "allow_local_addrs": bool(local),
+           "disk_warn_gb": 10, "disk_critical_gb": 2}
+    _jdump(os.path.join(datadir, "config.json"), cfg)
+    print(f"node directory : {datadir}")
+    print(f"network        : {net['network']}")
+    print(f"node identity  : {ident}")
+    print(f"listens on     : {host}:{port}" + (f" (advertised as {advertise}:{port})" if advertise else ""))
+    print("start it with  : python -m proto.cairn_node run " + datadir)
+    return ident
+
+
+def cmd_network_id(network_file):
+    net = load_network(network_file)
+    cid = chain_id_of(net)
+    print(cid)
+    if net.get("chain_id") and net["chain_id"] != cid:
+        print(f"NOTE: the file states chain_id {net['chain_id']}, which does not match"); return 1
+    return 0
+
+
+def _status(cv, nd, me, net, t0) -> dict:
+    h = nd.height()
+    return {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "t": time.time(), "pid": os.getpid(),
+            "network": net["network"], "chain_id": _cid(nd), "node": me, "software": SOFTWARE_VERSION,
+            "height": h, "finalized": nd.finalized_height(), "best_peer_height": cv._max_peer_h,
+            "syncing": bool(getattr(cv, "syncing", False)), "peers": len(cv.peers),
+            "inbound": sum(1 for (_w, q) in list(cv.peers.values()) if getattr(q, "inbound", False)),
+            "validator": me in cv.stakes, "validators": len(cv.stakes),
+            "jailed_until": (adm.jail_info(nd.state, me)[0] or None),
+            "halted": cv.halted, "uptime_s": int(time.monotonic() - t0)}
+
+
+def cmd_run(datadir):
+    cfg = _jload(os.path.join(datadir, "config.json"))
+    net = load_network(os.path.join(datadir, "network.json"))
+    me, pk, sk = load_key(datadir)
+    db = os.path.join(datadir, DB)
+    guard = DG.DiskGuard({"data": datadir}, footprint=[db, db + ".certs", db + ".votes"],
+                         warn_free=int(cfg.get("disk_warn_gb", 10) * GB),
+                         critical_free=int(cfg.get("disk_critical_gb", 2) * GB))
+    try:
+        nd = DG.open_node_checked(lambda: open_chain(db, net), db, guard)
+        DG.preflight(nd, guard, db + ".certs")
+    except DG.StorageHalted as e:
+        raise NodeError(f"storage check refused to start: {e}")
+    cid = _cid(nd)
+    if net.get("chain_id") and net["chain_id"] != cid:
+        nd.close()
+        raise NodeError(f"this chain's id {cid[:16]}… is not the network's {net['chain_id'][:16]}…: "
+                        "the network file or the database does not belong to this network")
+    host, port = cfg["listen"]
+    tls = {"mode": "open", "cert": open(os.path.join(datadir, "tls.cert"), "rb").read(),
+           "key": open(os.path.join(datadir, "tls.key"), "rb").read(), "network": net["network"],
+           "allow_local_addrs": bool(cfg.get("allow_local_addrs"))}
+    if cfg.get("advertise"): tls["advertise"] = (cfg["advertise"], int(port))
+    boot = [(s["host"], int(s["port"])) for s in net["seeds"] if s.get("id") != me]
+    cv = ConsensusValidator(nd, me, pk, sk, nd.validator_set_at(nd.height() + 1), host, int(port), boot, reg,
+                            tls=tls, block_interval=float(net["block_interval"]), disk_guard=guard)
+    status_p = os.path.join(datadir, "status.json"); t0 = time.monotonic()
+    print("*** CAIRN NODE: pre-launch software; test-network CRN has NO value ***")
+    print(f"network {net['network']}  chain {cid[:16]}…  node {me}")
+    print(f"listening on {host}:{port}; height {nd.height()}; {len(boot)} seed(s)")
+
+    async def reporter():
+        last_log = 0.0
+        while True:
+            await asyncio.sleep(STATUS_EVERY)
+            st = _status(cv, nd, me, net, t0)
+            try: _jdump(status_p, st)
+            except OSError: pass
+            if time.monotonic() - last_log >= LOG_EVERY:
+                last_log = time.monotonic()
+                role = "validator" if st["validator"] else "full node"
+                print(f"{st['utc']} height {st['height']} (final {st['finalized']}) peers {st['peers']} "
+                      f"{role}{' SYNCING' if st['syncing'] else ''}", flush=True)
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, cv._stop_evt.set)
+        rep = asyncio.create_task(reporter())
+        try:
+            await cv.serve(10 ** 9)
+        finally:
+            rep.cancel()
+
+    try:
+        asyncio.run(main())
+    finally:
+        st = _status(cv, nd, me, net, t0); st["stopped"] = True
+        try: _jdump(status_p, st)
+        except OSError: pass
+        h = nd.height(); nd.close()
+        print(f"stopped at height {h}" + (f" (storage halt: {cv.halted})" if cv.halted else ""), flush=True)
+    return 4 if cv.halted else 0
+
+
+def cmd_status(datadir):
+    p = os.path.join(datadir, "status.json")
+    try:
+        st = _jload(p)
+    except (OSError, ValueError):
+        print("no status yet: the node has not run, or has just started"); return 1
+    age = time.time() - st.get("t", 0)
+    running = not st.get("stopped") and age < 3 * STATUS_EVERY
+    print(f"state          : {'RUNNING' if running else 'NOT RUNNING'} (status {int(age)} s old)")
+    for k in ("network", "chain_id", "node", "software", "height", "finalized", "best_peer_height", "syncing",
+              "peers", "inbound", "validator", "validators", "jailed_until", "halted"):
+        print(f"{k:<15}: {st.get(k)}")
+    return 0 if running else 1
+
+
+def _opts(a, names):
+    rest, o, it = [], {}, iter(a)
+    for x in it:
+        k, eq, v = x.partition("=")
+        if k in names:
+            v = v if eq else next(it, None)
+            if v is None: raise NodeError(f"{k} needs a value")
+            o[k[2:]] = v
+        elif x == "--local":
+            o["local"] = True
+        elif x.startswith("--"):
+            raise NodeError(f"unknown option {x}")
+        else:
+            rest.append(x)
+    return rest, o
+
+
+def main(a):
+    try:
+        a, o = _opts(a, ("--key", "--port", "--advertise", "--host"))
+        if not a: print(__doc__); return 0
+        c = a[0]
+        if c == "init" and len(a) == 3:
+            cmd_init(a[1], a[2], o.get("key"), int(o.get("port", 7200)), o.get("advertise"),
+                     o.get("host", "0.0.0.0"), o.get("local", False)); return 0
+        if c == "run" and len(a) == 2: return cmd_run(a[1])
+        if c == "status" and len(a) == 2: return cmd_status(a[1])
+        if c == "network-id" and len(a) == 2: return cmd_network_id(a[1])
+        print(__doc__); return 2
+    except NodeError as e:
+        print(f"error: {e}"); return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
