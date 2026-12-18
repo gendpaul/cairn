@@ -31,7 +31,7 @@ and prints the node's identity (`crn1qqq…`). Options:
 | `--host ADDR` | 0.0.0.0 | address to listen on (`127.0.0.1` = this computer only) |
 | `--advertise HOST` | none | public IP or DNS name other nodes should use to reach you |
 | `--key FILE` | new key | a wallet keystore, to run as a validator ([details](VALIDATOR.md)) |
-| `--local` | off | accept private and local addresses from other nodes (LAN tests only) |
+| `--local` | off | accept private and local addresses from other nodes, and count each local address as a separate peer group (single-machine and LAN tests only) |
 
 A node without `--key` gets a new identity key. It holds no funds and only names the node on
 the network. `init` refuses to touch a folder that is already a node folder.
@@ -57,6 +57,14 @@ On start it:
 3. connects to the network's seed nodes over TLS 1.3, proves its identity with its ML-DSA
    key, finds more peers through them, and catches up. While catching up it accepts only
    blocks carrying a valid finality certificate from the validators.
+
+   It asks up to four peers at once for different ranges of blocks and applies them strictly
+   in height order. If a peer is down, busy, slow or sends a block that fails its checks,
+   that range is asked of another peer. History is sent compressed (about half the size).
+   Each reply's blocks are saved together in one write; if the node stops part way, it keeps
+   every block saved before that and fetches the rest again.
+   On a node set up with `--local`, peers on the same machine or local network count as
+   separate, so it can find more than one of them.
 
 It prints a line every minute:
 

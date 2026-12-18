@@ -13,7 +13,10 @@ that known-correct implementation). SHA-384 throughout.
   - O(n) memory; incremental O(branch-depth + fold) updates
 """
 from __future__ import annotations
+import hashlib
 from .smt import H, _DEFAULT, _DEPTH, _leaf, _path_int, MAX_KEY, MAX_VALUE, SparseMerkleTree
+
+_sha384 = hashlib.sha384
 
 
 def _bit(path: int, i: int) -> int:          # i = 0-indexed from MSB
@@ -27,23 +30,30 @@ def _first_diff(a: int, b: int) -> int:      # first differing bit index (MSB=0)
     return _DEPTH - 1 - (x.bit_length() - 1)
 
 def _fold(cur: bytes, path: int, frm: int, to: int) -> bytes:
-    """Lift a node hash sitting at depth `frm` up to depth `to` (to<frm) through defaults."""
+    """Lift a node hash sitting at depth `frm` up to depth `to` (to<frm) through defaults.
+    Same hashes as H(b"smt-node", left, right); written out because this loop is most of the
+    cost of a state root (a leaf is lifted through ~380 levels)."""
+    d = _DEFAULT; sha = _sha384
     for level in range(frm, to, -1):
-        b = (path >> (_DEPTH - level)) & 1       # bit at index level-1
-        sib = _DEFAULT[level]
-        cur = H(b"smt-node", cur, sib) if b == 1 else H(b"smt-node", sib, cur)
+        if (path >> (_DEPTH - level)) & 1:       # bit at index level-1
+            cur = sha(b"smt-node" + cur + d[level]).digest()
+        else:
+            cur = sha(b"smt-node" + d[level] + cur).digest()
     return cur
 
 
 class _Leaf:
-    __slots__ = ("path", "key", "value")
-    def __init__(self, path, key, value): self.path, self.key, self.value = path, key, value
+    __slots__ = ("path", "key", "value", "_top", "_fh")
+    def __init__(self, path, key, value):
+        self.path, self.key, self.value = path, key, value
+        self._top = -1; self._fh = None         # cached hash lifted to depth _top; None = dirty
 
 class _Branch:
-    __slots__ = ("bit", "zero", "one", "rep", "_h")
+    __slots__ = ("bit", "zero", "one", "rep", "_h", "_top", "_fh")
     def __init__(self, bit, zero, one, rep):
         self.bit, self.zero, self.one, self.rep = bit, zero, one, rep
         self._h = None          # cached NATURAL-depth hash (at depth=bit); None = dirty
+        self._top = -1; self._fh = None         # cached hash lifted to depth _top; None = dirty
 
 
 class JMT:
@@ -71,11 +81,18 @@ class JMT:
         return h
 
     def _subtree_hash(self, node, top: int) -> bytes:
+        """Hash of `node` placed at depth `top`. Cached per node: an unchanged neighbour of a
+        changed account is not lifted through hundreds of levels again on every root."""
         if node is None:
             return _DEFAULT[top]
+        if node._fh is not None and node._top == top:
+            return node._fh
         if isinstance(node, _Leaf):
-            return _fold(_leaf(node.key, node.value), node.path, _DEPTH, top)
-        return _fold(self._nat(node), node.rep, node.bit, top)
+            h = _fold(_leaf(node.key, node.value), node.path, _DEPTH, top)
+        else:
+            h = _fold(self._nat(node), node.rep, node.bit, top)
+        node._top = top; node._fh = h
+        return h
 
     def root(self) -> bytes:
         return self._subtree_hash(self._root, 0)
@@ -94,6 +111,7 @@ class JMT:
         if isinstance(node, _Leaf):
             if node.path == leaf.path:
                 node.value = leaf.value          # update in place
+                node._fh = None
                 return node, False
             d = _first_diff(node.path, leaf.path)
             self._nodes += 1
@@ -111,7 +129,7 @@ class JMT:
             node.zero, created = self._insert(node.zero, leaf)
         else:
             node.one, created = self._insert(node.one, leaf)
-        node._h = None          # dirty: a descendant changed
+        node._h = None; node._fh = None          # dirty: a descendant changed
         return node, created
 
     def get(self, key: bytes):

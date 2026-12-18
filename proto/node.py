@@ -7,6 +7,7 @@ Also runnable as a standalone process for a file-gossip multi-node network (__ma
 """
 from __future__ import annotations
 import sqlite3
+from contextlib import contextmanager
 from . import codec
 from .crypto_core import SuiteRegistry
 from .txmodel import State
@@ -28,6 +29,7 @@ class Node:
         self.db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB NOT NULL)")
         self.db.commit()
         self.state = State()
+        self._batch = 0                                    # > 0 inside batch(): see there
         self._load()
         self.finality = FinalityTracker(self.validators)
         self._explicit_policy = policy
@@ -148,7 +150,7 @@ class Node:
         return self._meta("genesis_supply", 0)
 
     # ---- block validity (V-052) ----
-    def check_block(self, blk: Block):
+    def check_block(self, blk: Block, bid: str | None = None):
         """Raise unless `blk` is a valid next block: contiguous, on our root, and it
         EXECUTES (every tx, the reward, admission end-of-block, the supply invariant) on a scratch
         overlay. The real state is never touched. This is Tendermint's valid(v) predicate:
@@ -159,10 +161,11 @@ class Node:
             raise ValueError("parent root mismatch")
         trial = overlay(self.state)
         execute_block(self.reg, trial, blk, set(self.validator_set_at(blk.height)),
-                      self.policy, self.admission)       # raises the rule's own error type
+                      self.policy, self.admission, bid)  # raises the rule's own error type
         if self.policy is not None:
             monetary.check_supply_invariant(trial.supply(), blk.height, self.policy,
                                             self.genesis_supply())
+        return trial
 
     def block_error(self, blk: Block):
         """None if `blk` is a valid next block, else the reason (string). Any exception counts
@@ -173,14 +176,18 @@ class Node:
             return f"{type(e).__name__}: {e}"
 
     # ---- apply a block (deterministic execution + atomic persist) ----
-    def apply_block(self, blk: Block, final: bool = False) -> bytes:
+    def apply_block(self, blk: Block, final: bool = False, bid: str | None = None) -> bytes:
         """`final`: the block is finalized (it has a verified certificate). The finality record is then
         written in the block's own transaction: one durable commit per block instead of two (V-050)."""
         self.adopt_set_for(blk.height)
         # V-052: trial-execute first. A block that fails leaves the live in-memory state untouched
         # (previously a mid-block failure left it partially mutated with no way back).
-        self.check_block(blk)
-        execute_block(self.reg, self.state, blk, set(self.validators), self.policy, self.admission)
+        trial = self.check_block(blk, bid)           # bid: block_id(blk) if the caller has it
+        # The trial ran on the same state with the same validator set (adopt_set_for above made the
+        # live set the set at this height), so its writes ARE the block's effect: apply them rather
+        # than executing the block a second time. The root does not depend on write order.
+        for k, v in trial.t._w.items():
+            self.state._w(k, v)
         # V-010: independent supply invariant (<= cap, <= scheduled ceiling)
         monetary.check_supply_invariant(self.state.supply(), blk.height, self.policy,
                                         self.genesis_supply())
@@ -203,27 +210,56 @@ class Node:
             self._commit_block(blk.height, new_root, hist, final)
         return new_root
 
+    @contextmanager
+    def batch(self):
+        """Apply several blocks with ONE durable commit, at the end (catching up: one commit per
+        reply instead of one per block). Each block's writes still go in or not as a whole (a
+        savepoint per block), and blocks that applied before a failure are committed. A crash
+        inside a batch loses only blocks not yet committed, which the node fetches again: the
+        database always holds a complete, consistent state at some height."""
+        self._batch += 1
+        try:
+            yield self
+        finally:
+            self._batch -= 1
+            if self._batch == 0 and self.db.in_transaction:
+                self.db.commit()
+
     def _commit_block(self, height, root, vset_hist=None, final=False):
         dirty = self.state.drain_dirty()
         cur = self.db.cursor()
+        if self._batch:
+            if not self.db.in_transaction:
+                cur.execute("BEGIN")
+            cur.execute("SAVEPOINT blk")
+            try:
+                self._write_block(cur, dirty, height, root, vset_hist, final)
+                cur.execute("RELEASE blk")
+            except Exception:
+                cur.execute("ROLLBACK TO blk"); cur.execute("RELEASE blk"); raise
+            return
         try:
             cur.execute("BEGIN")
-            for k, v in dirty.items():
-                cur.execute("INSERT INTO leaves(key,value) VALUES(?,?) "
-                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
-            cur.execute("INSERT INTO meta(k,v) VALUES('height',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                        (codec.encode(height),))
-            cur.execute("INSERT INTO meta(k,v) VALUES('root',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (root,))
-            if vset_hist is not None:
-                cur.execute("INSERT INTO meta(k,v) VALUES('vset_transitions',?) "
-                            "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (codec.encode(vset_hist),))
-            if final:
-                cur.execute("INSERT INTO meta(k,v) VALUES('final_h',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                            (codec.encode(height),))
-                cur.execute("INSERT INTO meta(k,v) VALUES('final_root',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (root,))
+            self._write_block(cur, dirty, height, root, vset_hist, final)
             self.db.commit()
         except Exception:
             self.db.rollback(); raise
+
+    @staticmethod
+    def _write_block(cur, dirty, height, root, vset_hist, final):
+        for k, v in dirty.items():
+            cur.execute("INSERT INTO leaves(key,value) VALUES(?,?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
+        cur.execute("INSERT INTO meta(k,v) VALUES('height',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    (codec.encode(height),))
+        cur.execute("INSERT INTO meta(k,v) VALUES('root',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (root,))
+        if vset_hist is not None:
+            cur.execute("INSERT INTO meta(k,v) VALUES('vset_transitions',?) "
+                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (codec.encode(vset_hist),))
+        if final:
+            cur.execute("INSERT INTO meta(k,v) VALUES('final_h',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                        (codec.encode(height),))
+            cur.execute("INSERT INTO meta(k,v) VALUES('final_root',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (root,))
 
     def slash(self, validator: str, amount: int) -> int:
         """Apply a deterministic, bounded equivocation slash (V-024); persists the state burn."""

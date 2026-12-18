@@ -196,7 +196,7 @@ class _StubNode:
 
 class SimJoiner(ConsensusValidator):
     """Load-only joiner: real request/receive protocol, no verification, no state."""
-    def _apply_sync_items(self, items):
+    def _apply_sync_items(self, items, ids=None):
         if not items or items[0].get("height") != self.node.h + 1:
             return 0
         n = 0

@@ -7,6 +7,7 @@ A FINALITY CERTIFICATE for a block is the set of signed PRECOMMIT votes that for
 contents merely because a serving peer supplied them.
 """
 from __future__ import annotations
+import contextlib
 from .crypto_core import address
 from .bft import PRECOMMIT
 from .bft_net import vote_bytes, SUITE, block_id
@@ -51,29 +52,38 @@ def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: d
     return ok * 3 > total * 2                            # STRICTLY > 2/3
 
 
-def incremental_sync(node, items, vset_by_height, reg) -> int:
+def incremental_sync(node, items, vset_by_height, reg, ids=None) -> int:
     """Apply a sequence of finalized blocks, each with its finality certificate, verifying the
     certificate against the validator set at that height BEFORE applying. Returns the number of
     blocks applied; stops at the first block whose certificate fails to verify.
 
-    `items`: iterable of (block, cert_votes). `vset_by_height(h)`: returns the stake map at h."""
+    `items`: iterable of (block, cert_votes). `vset_by_height(h)`: returns the stake map at h.
+    `ids`: a list that receives (height, block_id) of each applied block, in order (the id is
+    computed once, here)."""
     applied = 0
-    for blk, cert in items:
-        if blk.height != node.height() + 1:
-            break                                        # must be contiguous
-        vset = vset_by_height(blk.height)
-        if not verify_finality_cert(blk.height, block_id(blk), cert, vset, reg,
-                                    getattr(node, "chain_id", None)):
-            break                                        # unverified certificate -> refuse
-        if hasattr(node, "adopt_set_for"):
-            node.adopt_set_for(blk.height)               # V-031: historical set for proposer check
-        node.apply_block(blk, final=True)                # V-010 enforcement; finality record in the
-                                                         # same transaction (V-050)
-        applied += 1
+    # one durable commit for the whole run instead of one per block; each block still applies
+    # whole or not at all, and what applied before a refusal or error is kept (Node.batch)
+    with (node.batch() if hasattr(node, "batch") else contextlib.nullcontext()):
+        for blk, cert in items:
+            if blk.height != node.height() + 1:
+                break                                    # must be contiguous
+            vset = vset_by_height(blk.height)
+            bid = block_id(blk)
+            if not verify_finality_cert(blk.height, bid, cert, vset, reg,
+                                        getattr(node, "chain_id", None)):
+                break                                    # unverified certificate -> refuse
+            if hasattr(node, "adopt_set_for"):
+                node.adopt_set_for(blk.height)           # V-031: historical set for proposer check
+            if hasattr(node, "batch"):
+                node.apply_block(blk, final=True, bid=bid)   # V-010 enforcement; finality record in
+            else:                                            # the same transaction (V-050)
+                node.apply_block(blk, final=True)
+            applied += 1
+            if ids is not None: ids.append((blk.height, bid))
     return applied
 
 
-def sync_from_dicts(node, dict_items, reg) -> int:
+def sync_from_dicts(node, dict_items, reg, ids=None) -> int:
     """Live-sync entry point: `dict_items` is an iterable of {"blk": <block dict>, "cert": [votes]}
     as produced by certstore / the `get_blocks` wire reply. Reconstructs each Block and applies it
     via QC-verified `incremental_sync`, checking every certificate against the validator set active
@@ -84,4 +94,4 @@ def sync_from_dicts(node, dict_items, reg) -> int:
     def items():
         for it in dict_items:
             yield block_from_dict(it["blk"]), it["cert"]
-    return incremental_sync(node, items(), node.validator_set_at, reg)
+    return incremental_sync(node, items(), node.validator_set_at, reg, ids)

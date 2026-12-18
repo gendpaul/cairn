@@ -204,8 +204,18 @@ def address_from_hash(suite_id: int, h: bytes) -> str:
     return ADDR_HRP + "1" + "".join(_B32[d] for d in data + check)
 
 
+_ADDR_MEMO: dict = {}          # (suite, public key) -> address; the same few validators sign every block
+_ADDR_MEMO_CAP = 4096
+
 def address(suite_id: int, pk: bytes) -> str:
-    return address_from_hash(suite_id, hashlib.sha384(pk).digest()[:ADDR_TRUNC])
+    key = (suite_id, bytes(pk))
+    a = _ADDR_MEMO.get(key)
+    if a is None:
+        a = address_from_hash(suite_id, hashlib.sha384(pk).digest()[:ADDR_TRUNC])
+        if len(_ADDR_MEMO) >= _ADDR_MEMO_CAP:
+            _ADDR_MEMO.clear()                     # bounded: a flood of new keys costs only recomputing
+        _ADDR_MEMO[key] = a
+    return a
 
 
 def parse_address(s) -> tuple[int, bytes]:

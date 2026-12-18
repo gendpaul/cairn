@@ -35,15 +35,24 @@ PK_HEX = 2624                # ML-DSA-44 public key, hex
 SIG_HEX_MAX = 6000
 
 
-def netgroup(host: str) -> str:
+def netgroup(host: str, port=None, local=False) -> str:
     """The network group used for diversity: /16 for IPv4, /32 for IPv6 (an IPv4-mapped IPv6
-    address is treated as the IPv4 address). Not an IP literal: its own group."""
+    address is treated as the IPv4 address). Not an IP literal: its own group.
+
+    local=True (a node set up for a single-machine or LAN test network, `cairn_node init --local`):
+    a loopback, private or link-local address is a group of its own (with its port, when given).
+    There every node shares one machine or one /16, and the one-per-group rule would leave each
+    node one discovered peer (seen in the PC + Mac acceptance run: joiners stuck with their two
+    seeds). Public addresses keep their /16 group either way. Off by default, also when local
+    addresses are merely allowed (tests use loopback /16s to stand for separate subnets)."""
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return "name:" + str(host).lower()
     if ip.version == 6 and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    if local and (ip.is_loopback or ip.is_private or ip.is_link_local):
+        return f"L:{ip}" + (f":{int(port)}" if port is not None else "")
     if ip.version == 4:
         a, b = ip.packed[:2]
         return f"4:{a}.{b}"
@@ -118,9 +127,10 @@ class AddrBook:
     KEEP_TRIED = 4 * 3600     # s: a tried entry that worked this recently is not evicted
     RETRY_AFTER = 60          # s between dials of one address
 
-    def __init__(self, reg, suite, net, me=None, allow_local=False, key=None, rng=None):
+    def __init__(self, reg, suite, net, me=None, allow_local=False, key=None, rng=None, split_local=False):
         self.reg = reg; self.suite = suite; self.net = net; self.me = me
         self.allow_local = allow_local
+        self.split_local = split_local          # netgroup(local=True): see there
         self.key = key or os.urandom(32)
         self.rng = rng or random.Random()
         self.new = {}            # (bucket, slot) -> entry
@@ -197,8 +207,8 @@ class AddrBook:
             if not self.terrible(e, now):
                 self._bump("addr_conflict"); return "conflict"
             self._remove(addr)
-        e = {"addr": addr, "ident": ident, "rec": rec, "group": netgroup(rec["host"]),
-             "src": netgroup(src_ip), "last_try": 0.0, "attempts": 0, "last_ok": 0.0}
+        e = {"addr": addr, "ident": ident, "rec": rec, "group": netgroup(rec["host"], rec["port"], self.split_local),
+             "src": netgroup(src_ip, None, self.split_local), "last_try": 0.0, "attempts": 0, "last_ok": 0.0}
         return self._place_new(e, now)
 
     def attempt(self, addr, now=None):
@@ -258,7 +268,7 @@ class AddrBook:
         os.replace(tmp, path); self.dirty = False
 
     @classmethod
-    def load(cls, path, reg, suite, net, me=None, allow_local=False, rng=None):
+    def load(cls, path, reg, suite, net, me=None, allow_local=False, rng=None, split_local=False):
         """A saved table (same placement key). Anything unreadable or from another network yields an
         empty table: the address table is a cache, and losing it only costs rediscovery."""
         try:
@@ -266,9 +276,10 @@ class AddrBook:
                 d = json.load(f)
             if d.get("v") != 1 or d.get("net") != net:
                 raise ValueError("other network")
-            book = cls(reg, suite, net, me, allow_local, bytes.fromhex(d["key"]), rng)
+            book = cls(reg, suite, net, me, allow_local, bytes.fromhex(d["key"]), rng, split_local)
             for r in d["entries"]:
                 t = r.pop("table")
+                r["group"] = netgroup(r["rec"]["host"], r["rec"]["port"], split_local)   # rules may have changed
                 if t == "tried":
                     pos = book._tried_pos(r["addr"], r["group"])
                     if pos not in book.tried:
@@ -277,9 +288,9 @@ class AddrBook:
             book.dirty = False
             return book
         except FileNotFoundError:
-            return cls(reg, suite, net, me, allow_local, None, rng)
+            return cls(reg, suite, net, me, allow_local, None, rng, split_local)
         except Exception:
-            book = cls(reg, suite, net, me, allow_local, None, rng); book.stats["load_failed"] = 1
+            book = cls(reg, suite, net, me, allow_local, None, rng, split_local); book.stats["load_failed"] = 1
             return book
 
 

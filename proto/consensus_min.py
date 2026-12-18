@@ -118,7 +118,7 @@ def proposer_for(height: int, validators: list[str]) -> str:
 
 
 def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[str],
-                  policy=None, admission=None) -> None:
+                  policy=None, admission=None, bid: str | None = None) -> None:
     """Deterministically apply a block to `state`. Raises on any invalid tx/mint.
 
     V-010: issuance is NOT trusted from the block. The node computes the permitted reward
@@ -156,7 +156,10 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
     #    still reaches stake maturing in this very block.
     if blk.new_root:
         blk = replace(blk, new_root=b"")             # the voted id is that of the pre-execution form
-    removed = adm.process_accountability(reg, state, blk, block_id(blk), admission)
+        bid = None                                   # a given id was of the other form: recompute
+    # `bid`: block_id(blk), when the caller already computed it (catching up: once per block)
+    removed = adm.process_accountability(reg, state, blk, bid if bid is not None else block_id(blk),
+                                         admission)
     # 4) end of block: unbonding releases and the next validator set
     adm.end_block(state, blk.height, admission, removed)
 

@@ -11,7 +11,7 @@ Votes are signed with the 'vote' domain (binds network/version/suite), and the s
 include height+round+step+block_hash, so votes cannot be confused across heights/rounds/nets.
 """
 from __future__ import annotations
-import asyncio, json, os, random, sqlite3, threading, time, hashlib
+import asyncio, json, os, random, sqlite3, threading, time, hashlib, zlib
 from collections import OrderedDict
 from collections.abc import Mapping
 from . import codec
@@ -43,6 +43,33 @@ def clean_sw(v) -> str:
     return v
 
 
+# Sync replies may travel compressed: the requester asks with "z": 1 and the server answers with a
+# frame that starts with ZFRAME (a JSON frame never starts with a NUL byte) followed by zlib data.
+# Peers that never ask never receive one. Signatures and keys are hex text, which compresses to
+# about 44% at level 3 (measured on real replies, 2026-12-18).
+ZFRAME = b"\x00z1"
+ZLEVEL = 3
+FRAME_MAX = 8_000_000        # largest frame accepted, on the wire and after decompression
+
+
+def decode_frame(raw: bytes):
+    """(message, decoded size). A compressed frame must decompress, completely and within FRAME_MAX,
+    to a sync reply ("blocks"); anything else is refused (no compressed votes or proposals, whose
+    raw bytes are relayed to other peers as received)."""
+    if raw[:1] != b"\x00":
+        return json.loads(raw), len(raw)
+    if raw[:len(ZFRAME)] != ZFRAME:
+        raise ValueError("unknown frame encoding")
+    d = zlib.decompressobj()
+    out = d.decompress(raw[len(ZFRAME):], FRAME_MAX + 1)
+    if len(out) > FRAME_MAX or d.unconsumed_tail or d.unused_data or not d.eof:
+        raise ValueError("compressed frame too large, truncated or padded")
+    m = json.loads(out)
+    if not isinstance(m, dict) or m.get("t") != "blocks":
+        raise ValueError("only sync replies may be compressed")
+    return m, len(out)
+
+
 class RawFrame(Mapping):
     """A wire message whose JSON encoding already exists (a relayed message's received bytes, or a
     sync reply spliced from stored JSON). The writer sends `raw` unchanged; the message is decoded
@@ -51,7 +78,7 @@ class RawFrame(Mapping):
     def __init__(self, t, raw: bytes):
         self.t = t; self.raw = raw; self._d = None
     def _dec(self):
-        if self._d is None: self._d = json.loads(self.raw)
+        if self._d is None: self._d = decode_frame(self.raw)[0]
         return self._d
     def __getitem__(self, k): return self.t if k == "t" else self._dec()[k]
     def get(self, k, default=None): return self.t if k == "t" else self._dec().get(k, default)
@@ -218,9 +245,15 @@ class ConsensusValidator:
         self.sync_budget_bps = int(sync_budget_bps or self.SYNC_BUDGET_BPS)
         self._sync_tokens = float(self.sync_budget_bps); self._sync_t = time.monotonic()
         self._sync_pending = 0; self._sync_pool = None; self._tl = threading.local()
-        # requesting side: ONE outstanding targeted request (to one peer), matched by request id,
-        # adaptive reply size, timeout + rotation, busy back-off.
-        self._req = None; self._req_seq = 0
+        # requesting side: up to SYNC_PARALLEL targeted requests, each to a different peer for a
+        # different range, matched by request id; adaptive reply size, timeout + rotation, busy
+        # back-off. Replies that arrive ahead of their turn wait (bounded) in _ahead.
+        self._reqs = {}; self._req_seq = 0               # rid -> {rid, q, addr, t, frm, to}
+        self._todo = []                                  # [frm, to] ranges to (re)request, lowest first
+        self._next_frm = 0                               # first height not yet in a request or in _ahead
+        self._ahead = {}; self._ahead_bytes = 0          # frm -> (items, req, bytes)
+        self._blk_est = 0.0                              # bytes per block in replies (0: not known yet)
+        self._draining = False
         self._sync_mb = self.SYNC_REPLY_INIT
         self._peer_busy = {}                             # addr -> monotonic time until which we skip it
         self._lo_cache = (float("-inf"), 1)              # never fresh at start (monotonic may be < 10 s after boot)
@@ -1000,11 +1033,15 @@ class ConsensusValidator:
                 # otherwise blocks here forever while still counting as a live peer.
                 hdr = await asyncio.wait_for(reader.readexactly(4), self.IDLE_TIMEOUT)
                 n = int.from_bytes(hdr, "big")
-                if n <= 0 or n > 8_000_000: break
+                if n <= 0 or n > FRAME_MAX: break
                 raw = await asyncio.wait_for(reader.readexactly(n), self.IDLE_TIMEOUT)
                 self.stats["bytes_in"] = self.stats.get("bytes_in", 0) + n + 4
-                try: m = json.loads(raw)
+                try: m, n_dec = decode_frame(raw)
                 except Exception: continue
+                if isinstance(m, dict) and m.get("t") == "blocks":
+                    m["_n"] = n_dec                               # its size as JSON (reply-size estimate)
+                    self.stats["sync_bytes_raw"] = self.stats.get("sync_bytes_raw", 0) + n_dec
+                    self.stats["sync_bytes_wire"] = self.stats.get("sync_bytes_wire", 0) + n
                 await self._on_msg(raw, m, q)
                 if getattr(q, "kick", False): break      # banned for misbehaviour
         except asyncio.TimeoutError:
@@ -1013,8 +1050,9 @@ class ConsensusValidator:
             pass
         finally:
             self.peers.pop(addr, None); wtask.cancel()
-            if self._req is not None and self._req["q"] is q:
-                self._req = None                         # outstanding request died with the connection
+            for rid, req in list(self._reqs.items()):
+                if req["q"] is q:                        # outstanding request died with the connection
+                    del self._reqs[rid]; self._requeue(req["frm"], req["to"])
             if self._fill is not None and self._fill["q"] is q:
                 self._fill = None                        # V-051: likewise a hole-fill request
             try: writer.close()
@@ -1139,11 +1177,11 @@ class ConsensusValidator:
                 if f["addr"]: self._peer_busy[f["addr"]] = time.monotonic() + min(30.0, float(m.get("retry", 1.0)))
                 return
             # V-046 backpressure: the peer is over its serving budget (or does not keep that history).
-            req = self._req
-            if req is not None and m.get("rid") == req["rid"]:
+            req = self._reqs.pop(m.get("rid"), None)
+            if req is not None:
                 self.stats["sync_busy"] = self.stats.get("sync_busy", 0) + 1
                 self._peer_busy[req["addr"]] = time.monotonic() + min(30.0, float(m.get("retry", 1.0)))
-                self._req = None
+                self._requeue(req["frm"], req["to"])
                 self._request_next()
             return
         if t == "blocks":
@@ -1155,59 +1193,112 @@ class ConsensusValidator:
                 self._fill = None; self._fill_holes(items, f); return
             if not items or self.halted: return
             if rid is not None:
-                # V-046 duplicate-response prevention: only the reply to OUR outstanding request is
-                # processed; a late/duplicate reply is dropped before any verification work.
-                req = self._req
-                if req is None or req["rid"] != rid:
+                # V-046 duplicate-response prevention: only a reply to one of OUR outstanding requests
+                # is processed; a late/duplicate reply is dropped before any verification work.
+                req = self._reqs.pop(rid, None)
+                if req is None:
                     self.stats["sync_stale"] = self.stats.get("sync_stale", 0) + 1; return
-                self._req = None
                 dt = time.monotonic() - req["t"]
                 if dt < 0.5 and len(items) > 1:           # adaptive batching (multiplicative up/down)
                     self._sync_mb = min(self.MAX_SYNC_BYTES, self._sync_mb * 2)
                 elif dt > 2.0:
                     self._sync_mb = max(self.SYNC_REPLY_MIN, self._sync_mb // 2)
-            elif items[0].get("height") != self.node.height() + 1:
+                nb = int(m.get("_n") or 0)
+                if nb > 0:
+                    per = nb / len(items)
+                    self._blk_est = per if self._blk_est <= 0 else 0.8 * self._blk_est + 0.2 * per
+                # the reply must be a contiguous run from the requested height, inside the range
+                try: hs = [int(it["height"]) for it in items]
+                except Exception: hs = []
+                if not hs or hs[0] != req["frm"] or hs[-1] > req["to"] or hs != list(range(hs[0], hs[0] + len(hs))):
+                    self.stats["sync_rejects"] += 1
+                    if req["addr"]: self._peer_busy[req["addr"]] = time.monotonic() + 30.0
+                    self._requeue(req["frm"], req["to"]); self._request_next(); return
+                if hs[-1] < req["to"]:
+                    self._requeue(hs[-1] + 1, req["to"])  # byte cap or a gap on the server: rest elsewhere
+                self._request_next()                     # keep the pipe full BEFORE verifying this one
+                self._ahead[hs[0]] = (items, req, nb); self._ahead_bytes += nb
+                await self._drain_ahead()
+                if self._max_peer_h - self.node.height() >= self.SYNC_LAG:
+                    self._request_next()
+                return
+            if items[0].get("height") != self.node.height() + 1:
                 # an unsolicited push (V-038 lag serve, or a legacy peer's broadcast reply) that does
                 # not start at our next height: nothing to do, and not a verification failure
                 self.stats["sync_unsolicited"] = self.stats.get("sync_unsolicited", 0) + 1; return
-            t0 = time.perf_counter()
-            try:
-                applied = self._apply_sync_items(items)
-                self.stats["sync_apply_s"] = self.stats.get("sync_apply_s", 0.0) + time.perf_counter() - t0
-            except Exception as ex:
-                from .diskguard import is_storage_error
-                if is_storage_error(ex):
-                    self._storage_halt("ledger_write_failed", ex); return
-                # a certified block that does not execute (e.g. state-root mismatch): count it and
-                # keep the connection; the previous behaviour dropped the peer without a trace.
-                self.stats["sync_apply_fail"] = self.stats.get("sync_apply_fail", 0) + 1; return
-            if applied > 0:
-                self.stats["synced_blocks"] += applied
-                if self.certstore is not None:
-                    # V-040: persist what we synced, so a recovered node can serve that history too
-                    for it in items[:applied]:
-                        try:
-                            blk = block_from_dict(it["blk"])
-                            # recompute: the cert was verified against block_id(blk), not the
-                            # sender-supplied "bid" field, which is never trusted
-                            self.certstore.put(blk.height, block_id(blk), it["blk"], it["cert"])
-                        except Exception as ex:
-                            self._cert_write_failed(ex)
-                self._start_height()                     # rebuild the engine at the new height
-                await self._pump_engine()
-            else:
-                self.stats["sync_rejects"] += 1          # unverifiable certificate
-                if rid is not None and q is not None and getattr(q, "addr", None):
-                    self._peer_busy[q.addr] = time.monotonic() + 30.0   # do not ask that peer again soon
+            if await self._apply_items(items, None):
+                await self._drain_ahead()
             if self._max_peer_h - self.node.height() >= self.SYNC_LAG:
-                self._request_next()                     # pipeline: next range immediately
+                self._request_next()
             return
 
-    def _apply_sync_items(self, items) -> int:
+    async def _drain_ahead(self):
+        """Apply held replies strictly in height order (each certificate verified as it is applied),
+        dropping any that the chain has already passed. One drain at a time."""
+        if self._draining: return
+        self._draining = True
+        try:
+            while self._ahead and not self.halted:
+                h = self.node.height(); nxt = None
+                for frm in sorted(self._ahead):
+                    items, _req, nb = self._ahead[frm]
+                    if frm + len(items) - 1 <= h:        # already applied by another path
+                        del self._ahead[frm]; self._ahead_bytes -= nb; continue
+                    if frm <= h + 1: nxt = frm
+                    break
+                if nxt is None: return
+                items, req, nb = self._ahead.pop(nxt); self._ahead_bytes -= nb
+                if not await self._apply_items(items[h + 1 - nxt:], req):
+                    return
+        finally:
+            self._draining = False
+
+    async def _apply_items(self, items, req) -> bool:
+        """Verify and apply a run of blocks that starts at our next height; persist what applied.
+        False when not all of it applied (the rest is fetched again, from another peer)."""
+        t0 = time.perf_counter()
+        try:
+            ids = []
+            applied = self._apply_sync_items(items, ids)
+            self.stats["sync_apply_s"] = self.stats.get("sync_apply_s", 0.0) + time.perf_counter() - t0
+        except Exception as ex:
+            from .diskguard import is_storage_error
+            if is_storage_error(ex):
+                self._storage_halt("ledger_write_failed", ex); return False
+            # a certified block that does not execute (e.g. state-root mismatch): count it and
+            # keep the connection; the previous behaviour dropped the peer without a trace.
+            self.stats["sync_apply_fail"] = self.stats.get("sync_apply_fail", 0) + 1
+            if req is not None and req["addr"]: self._peer_busy[req["addr"]] = time.monotonic() + 30.0
+            if req is not None: self._requeue(int(items[0]["height"]), int(items[-1]["height"]))
+            return False
+        if applied > 0:
+            self.stats["synced_blocks"] += applied
+            if self.certstore is not None:
+                # V-040: persist what we synced, so a recovered node can serve that history too
+                try:
+                    # ids: (height, block_id) of each block as verified and applied, never the
+                    # sender-supplied "height"/"bid" fields, which are not trusted
+                    if len(ids) != applied:
+                        ids = [(b.height, block_id(b)) for b in map(block_from_dict, (it["blk"] for it in items[:applied]))]
+                    rows = [(h, bid, it["blk"], it["cert"]) for (h, bid), it in zip(ids, items[:applied])]
+                    self.certstore.put_many(rows)                # one commit per reply
+                except Exception as ex:
+                    self._cert_write_failed(ex)
+            self._start_height()                     # rebuild the engine at the new height
+            await self._pump_engine()
+        if applied < len(items):
+            self.stats["sync_rejects"] += 1          # an unverifiable certificate
+            if req is not None:
+                if req["addr"]: self._peer_busy[req["addr"]] = time.monotonic() + 30.0   # not that peer again soon
+                self._requeue(int(items[applied]["height"]), int(items[-1]["height"]))
+            return False
+        return True
+
+    def _apply_sync_items(self, items, ids=None) -> int:
         """Verify every finality certificate and apply the contiguous verified prefix (overridable
-        by load-only benchmark clients, proto.massjoin)."""
+        by load-only benchmark clients, proto.massjoin). `ids` receives each applied block's id."""
         from . import finality
-        return finality.sync_from_dicts(self.node, items, self.reg)
+        return finality.sync_from_dicts(self.node, items, self.reg, ids)
 
     MAX_SYNC_BYTES = 2_000_000   # hard cap per sync reply (V-039 bound; V-046 lowered from 4 MB)
     LAG_GRACE = 1.5              # s after our commit before a past-height vote counts as "stuck" (V-045)
@@ -1245,14 +1336,19 @@ class ConsensusValidator:
             self._sync_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cairn-sync")
         return self._sync_pool
 
-    def _worker_build(self, a, b, mb, rid):
+    def _worker_build(self, a, b, mb, rid, z=False):
         """Runs on the sync-worker thread with its OWN read-only SQLite connection (V-046 isolation:
-        history reads and reply assembly never run on the consensus event loop)."""
+        history reads, reply assembly and compression never run on the consensus event loop)."""
         db = getattr(self._tl, "db", None)
         if db is None:
             db = sqlite3.connect(f"file:{self.certstore.path}?mode=ro", uri=True)
             self._tl.db = db
-        return build_blocks_frame(db, a, b, mb, rid)
+        frame, n = build_blocks_frame(db, a, b, mb, rid)
+        if z and frame is not None:
+            c = ZFRAME + zlib.compress(frame.raw, ZLEVEL)
+            if len(c) < len(frame.raw):
+                frame = RawFrame("blocks", c)
+        return frame, n
 
     def _close_worker_db(self):
         db = getattr(self._tl, "db", None)
@@ -1286,7 +1382,7 @@ class ConsensusValidator:
         t0 = time.perf_counter()
         try:
             frame, _n = await asyncio.get_running_loop().run_in_executor(
-                self._pool(), self._worker_build, a, b, mb, rid)
+                self._pool(), self._worker_build, a, b, mb, rid, m.get("z") == 1)
         except Exception:
             frame = None
         finally:
@@ -1367,26 +1463,54 @@ class ConsensusValidator:
                 "role": "v" if self.me in self.stakes else "f",
                 "srv": self.certstore is not None, "lo": self._lowest_served()}
 
+    SYNC_PARALLEL = 4            # outstanding catch-up requests, each to a different peer
+    SYNC_AHEAD_BYTES = 16_000_000  # replies held for later heights while an earlier one is on its way
+
+    def _requeue(self, a, b):
+        if b >= a:
+            self._todo.append([int(a), int(b)]); self._todo.sort()
+
     def _request_next(self):
-        """V-046 targeted request: ask ONE peer that has the range (prefer non-validator full nodes,
-        random among equals so joiners spread across servers), never all peers at once."""
-        if self._req is not None or self.halted: return
-        a = self.node.height() + 1; now = time.monotonic()
-        cands = [q for (_w, q) in list(self.peers.values())
-                 if getattr(q, "status_h", 0) >= a and getattr(q, "srv", True)
-                 and getattr(q, "lo", 1) <= a and self._peer_busy.get(getattr(q, "addr", None), 0) <= now]
-        if not cands:
-            self.stats["sync_no_peer"] = self.stats.get("sync_no_peer", 0) + 1; return
-        full = [q for q in cands if getattr(q, "role", None) == "f"]
-        q = random.choice(full or cands)
-        self._req_seq += 1; rid = self._req_seq
-        b = min(q.status_h, a + self.SYNC_BATCH - 1)
-        try:
-            self._enqueue(q, {"t": "get_blocks", "frm": a, "to": b, "rid": rid, "mb": self._sync_mb})
-        except asyncio.QueueFull:
-            return
-        self._req = {"rid": rid, "q": q, "addr": getattr(q, "addr", None), "t": now, "frm": a}
-        self.stats["sync_reqs_sent"] = self.stats.get("sync_reqs_sent", 0) + 1
+        """V-046 targeted requests: ask peers that have the range (prefer non-validator full nodes,
+        random among equals so joiners spread across servers), never all peers at once. Up to
+        SYNC_PARALLEL requests are outstanding, each to a different peer and for a different range,
+        lowest missing range first; later ranges wait while SYNC_AHEAD_BYTES of replies are held.
+        Every block is still certificate-verified, in height order, when it is applied."""
+        if self.halted: return
+        h = self.node.height(); now = time.monotonic()
+        if self._next_frm <= h: self._next_frm = h + 1
+        self._todo = [[max(a, h + 1), b] for a, b in self._todo if b > h]
+        sent = 0
+        while len(self._reqs) < self.SYNC_PARALLEL:
+            a = self._todo[0][0] if self._todo else self._next_frm
+            if a > h + 1 and (self._ahead_bytes >= self.SYNC_AHEAD_BYTES or (self._blk_est <= 0 and self._reqs)):
+                break                                    # the next height always goes out; later ones may wait
+            used = {r["addr"] for r in self._reqs.values()}
+            cands = [q for (_w, q) in list(self.peers.values())
+                     if getattr(q, "status_h", 0) >= a and getattr(q, "srv", True)
+                     and getattr(q, "lo", 1) <= a and self._peer_busy.get(getattr(q, "addr", None), 0) <= now
+                     and getattr(q, "addr", None) not in used]
+            if not cands:
+                if not sent and not self._reqs:
+                    self.stats["sync_no_peer"] = self.stats.get("sync_no_peer", 0) + 1
+                return
+            full = [q for q in cands if getattr(q, "role", None) == "f"]
+            q = random.choice(full or cands)
+            n = (self.SYNC_BATCH if self._blk_est <= 0
+                 else max(1, min(self.SYNC_BATCH, int(self._sync_mb / self._blk_est))))
+            if self._todo:
+                a, b0 = self._todo[0]; b = min(b0, a + n - 1, q.status_h)
+                if b >= b0: self._todo.pop(0)
+                else: self._todo[0] = [b + 1, b0]
+            else:
+                b = min(q.status_h, a + n - 1); self._next_frm = b + 1
+            self._req_seq += 1; rid = self._req_seq
+            try:
+                self._enqueue(q, {"t": "get_blocks", "frm": a, "to": b, "rid": rid, "mb": self._sync_mb, "z": 1})
+            except asyncio.QueueFull:
+                self._requeue(a, b); return
+            self._reqs[rid] = {"rid": rid, "q": q, "addr": getattr(q, "addr", None), "t": now, "frm": a, "to": b}
+            self.stats["sync_reqs_sent"] = self.stats.get("sync_reqs_sent", 0) + 1; sent += 1
 
     async def _sync_loop(self):
         """Announce our height every second; when >= SYNC_LAG behind the best peer, keep ONE targeted
@@ -1403,19 +1527,20 @@ class ConsensusValidator:
                     await self._bcast(self._status_msg())
                 self._max_peer_h = self._best_peer_h()
                 gap = self._max_peer_h - self.node.height()
-                if gap >= self.SYNC_LAG:
-                    self.syncing = True
-                    req = self._req
-                    if req is not None and (now - req["t"] > self.SYNC_REQ_TIMEOUT
-                                            or not any(q is req["q"] for (_w, q) in list(self.peers.values()))):
+                live = {id(q) for (_w, q) in list(self.peers.values())}
+                for rid, req in list(self._reqs.items()):
+                    if now - req["t"] > self.SYNC_REQ_TIMEOUT or id(req["q"]) not in live:
                         self.stats["sync_timeouts"] = self.stats.get("sync_timeouts", 0) + 1
                         if req["addr"]: self._peer_busy[req["addr"]] = now + 5.0
                         self._sync_mb = max(self.SYNC_REPLY_MIN, self._sync_mb // 2)
-                        self._req = None
-                    if self._req is None:
-                        self._request_next()
+                        del self._reqs[rid]; self._requeue(req["frm"], req["to"])
+                if gap >= self.SYNC_LAG:
+                    self.syncing = True
+                    self._request_next()
                 else:
                     self.syncing = False
+                    if not self._reqs:                   # caught up: forget leftover ranges and replies
+                        self._todo = []; self._ahead = {}; self._ahead_bytes = 0; self._next_frm = 0
                 if self._wanted: self._retry_wants(now)          # V-047
                 f = self._fill
                 if f is not None and now - f["t"] > self.SYNC_REQ_TIMEOUT:
@@ -1668,6 +1793,13 @@ class ConsensusValidator:
     STALE_TIP_MIN = 30.0         # s without a new block before the stale-tip alarm ...
     STALE_TIP_ROUNDS = 10        # ... or this many round timeouts / block intervals, if longer
 
+    def _group(self, addr):
+        """Diversity group of a "host:port" address (PB.netgroup; per address on test networks)."""
+        host, _, port = str(addr).rpartition(":")
+        try: port = int(port)
+        except ValueError: host, port = str(addr), None
+        return PB.netgroup(host, port, bool(self.tls and self.tls.get("local_groups")))
+
     def _discovery_on(self):
         return self._open_mode() and self.tls.get("discovery", True)
 
@@ -1744,7 +1876,7 @@ class ConsensusValidator:
         target = self.tls.get("outbound", self.OUTBOUND) + (1 if self.stale else 0)
         if len(self._outd) >= target: return
         outs = [q for (_w, q) in list(self.peers.values()) if not q.inbound]
-        groups = {PB.netgroup(q.ip) for q in outs} | {PB.netgroup(a.rsplit(":", 1)[0]) for a in self._outd}
+        groups = {self._group(getattr(q, "addr", q.ip)) for q in outs} | {self._group(a) for a in self._outd}
         addrs = set(self.peers) | set(self._outd) | {"%s:%d" % (h, p) for (h, p) in self.bootstrap}
         mono = time.monotonic()
         idents = ({q.ident for (_w, q) in list(self.peers.values())} | set(self._outd.values())
@@ -1820,7 +1952,8 @@ class ConsensusValidator:
 
     def _start_discovery(self):
         self.book = PB.AddrBook.load(self.node.path + ".peers", self.reg, SUITE, self.tls["network"], self.me,
-                                     self.tls.get("allow_local_addrs", False))
+                                     self.tls.get("allow_local_addrs", False),
+                                     split_local=bool(self.tls.get("local_groups", False)))
         self._sign_record()
         boot = {"%s:%d" % (h, p) for (h, p) in self.bootstrap}
         for a in PB.take_anchors(self.node.path + ".anchors")[:self.ANCHORS]:

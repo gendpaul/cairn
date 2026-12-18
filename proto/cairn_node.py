@@ -183,6 +183,7 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     _secret(os.path.join(datadir, "tls.key"), tkey)
     shutil.copyfile(network_file, os.path.join(datadir, "network.json"))
     cfg = {"listen": [host, int(port)], "advertise": advertise, "allow_local_addrs": bool(local),
+           "local_groups": bool(local),
            "disk_warn_gb": 10, "disk_critical_gb": 2}
     _jdump(os.path.join(datadir, "config.json"), cfg)
     print(f"node directory : {datadir}")
@@ -235,7 +236,10 @@ def cmd_run(datadir):
     host, port = cfg["listen"]
     tls = {"mode": "open", "cert": open(os.path.join(datadir, "tls.cert"), "rb").read(),
            "key": open(os.path.join(datadir, "tls.key"), "rb").read(), "network": net["network"],
-           "allow_local_addrs": bool(cfg.get("allow_local_addrs"))}
+           "allow_local_addrs": bool(cfg.get("allow_local_addrs")),
+           # single-machine / LAN test network: each local address:port is its own peer group
+           # (proto.peerbook.netgroup); nodes set up with --local before this setting existed get it too
+           "local_groups": bool(cfg.get("local_groups", cfg.get("allow_local_addrs")))}
     if cfg.get("advertise"): tls["advertise"] = (cfg["advertise"], int(port))
     boot = [(s["host"], int(s["port"])) for s in net["seeds"] if s.get("id") != me]
     cv = ConsensusValidator(nd, me, pk, sk, nd.validator_set_at(nd.height() + 1), host, int(port), boot, reg,

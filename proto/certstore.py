@@ -36,6 +36,14 @@ class CertStore:
             (int(height), bid, json.dumps(blk_dict).encode(), json.dumps(cert_votes).encode()))
         self.db.commit()
 
+    def put_many(self, rows) -> None:
+        """put() for several (height, bid, blk_dict, cert_votes) rows, in ONE commit."""
+        self.db.executemany(
+            "INSERT INTO certs(height,bid,blk,cert) VALUES(?,?,?,?) "
+            "ON CONFLICT(height) DO UPDATE SET bid=excluded.bid, blk=excluded.blk, cert=excluded.cert",
+            [(int(h), bid, json.dumps(b).encode(), json.dumps(c).encode()) for h, bid, b, c in rows])
+        self.db.commit()
+
     def get(self, height: int):
         r = self.db.execute("SELECT bid, blk, cert FROM certs WHERE height=?", (int(height),)).fetchone()
         if r is None:
