@@ -164,6 +164,7 @@ class TestServiceFiles(unittest.TestCase):
             if os.path.exists(p + "-wal"):              # SQLite's helper files for readers; never any data
                 self.assertEqual(os.path.getsize(p + "-wal"), 0)
             with self.assertRaises(WC.NotReady): WC.ChainView(os.path.join(d, "missing.db"))
+            self.assertEqual(WC.user_path(" ~/x/network.json "), os.path.join(os.path.expanduser("~"), "x", "network.json"))
             import sqlite3                                   # a node caught while creating its database
             for i, ddl in enumerate(["", "CREATE TABLE meta(k TEXT PRIMARY KEY, v BLOB NOT NULL)"]):
                 q = os.path.join(d, f"starting{i}.db"); db = sqlite3.connect(q)

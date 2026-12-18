@@ -207,6 +207,11 @@ def unlock(ks: dict, pw: str) -> bytes:
     return sk
 
 
+def user_path(p: str) -> str:
+    """A path as a person types it: surrounding spaces dropped, ~ means the home folder."""
+    return os.path.abspath(os.path.expanduser((p or "").strip()))
+
+
 def backup_keystore(src: str, dest: str, pw: str) -> str:
     """Copy the encrypted wallet file to `dest`, then prove the copy opens with `pw`."""
     if os.path.exists(dest) and os.path.samefile(src, dest):
@@ -430,7 +435,7 @@ class WalletService:
         listens on this computer only; it connects out to the network's seeds)."""
         if self.settings.get("node"): raise WalletError("This wallet already has a node.")
         try:
-            CN.cmd_init(self.node_dir, network_file, port=free_port(), host="127.0.0.1", local=local)
+            CN.cmd_init(self.node_dir, user_path(network_file), port=free_port(), host="127.0.0.1", local=local)
         except CN.NodeError as e:
             raise WalletError(str(e))
         self.settings["node"] = True; self._save_settings(); self.node = NodeProcess(self.node_dir)
@@ -445,7 +450,7 @@ class WalletService:
         """Restore an existing wallet file (for example a backup): the password is checked, and the file is
         copied into the wallet directory, so the wallet keeps working when the backup drive is removed."""
         if self.ks: raise WalletError("This wallet directory already has a wallet.")
-        ks = load_keystore(path); unlock(ks, pw)
+        ks = load_keystore(user_path(path)); unlock(ks, pw)
         own = os.path.join(self.home, "wallet.json")
         write_new_file(own, json.dumps(ks, indent=2).encode())
         self.ks = load_keystore(own)
@@ -453,8 +458,9 @@ class WalletService:
         return self.address
 
     def backup(self, dest: str, pw: str):
+        dest = user_path(dest)
         backup_keystore(self.settings["keystore"], dest, pw)
-        self.settings["backed_up"] = True; self.settings.setdefault("backups", []).append(os.path.abspath(dest))
+        self.settings["backed_up"] = True; self.settings.setdefault("backups", []).append(dest)
         self._save_settings()
 
     # ---- history and pending transactions ----
