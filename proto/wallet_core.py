@@ -18,6 +18,8 @@ Safety rules this module enforces (the GUI only displays them):
 - addresses carry a checksum (Bech32m), so a mistyped address is refused outright; a valid address
   the chain has never seen must be confirmed by typing its last 8 characters (from wherever the user
   got it: a wrong but valid address copied from the wrong place passes a checksum);
+- the first payment from this wallet to any address must be confirmed by typing its last 8
+  characters (whether or not other people have used it); later payments show when it was last used;
 - sending needs a running, synced node;
 - a signed transaction is saved before it is sent, followed until a finalized block contains it,
   and resent while it is not included; one wallet process per wallet directory.
@@ -375,8 +377,9 @@ class NodeProcess:
 class Prepared:
     kind: str; to: str; amount: int; fee: int; nonce: int
     warnings: list = field(default_factory=list)     # shown on the review screen
-    confirm_unknown: bool = False                    # the user must type the address's last RETYPE characters
+    confirm_unknown: bool = False                    # first payment to this address: type its last RETYPE characters
     balance_after: int = 0
+    last_sent: float | None = None                   # when this wallet last paid this address (None: never)
 
 
 class WalletService:
@@ -539,12 +542,16 @@ class WalletService:
             if kind == "transfer":
                 if to == self.address:
                     p.warnings.append("This sends to your own address: only the fee leaves your wallet.")
-                elif not v.known(to):
+                elif (last := self._last_sent_to(hist, to)) is not None:
+                    p.last_sent = last
+                else:
                     p.confirm_unknown = True
-                    p.warnings.append("The chain has never seen this address. Its check characters are "
-                                      "valid, so it is not a typo, but make sure it is the address you meant: "
-                                      "CRN sent to the wrong address cannot be recovered. To continue, type "
-                                      f"its last {RETYPE} characters from wherever you got it.")
+                    first = ("The chain has never seen this address." if not v.known(to) else
+                             "This wallet has never sent to this address (other people may have).")
+                    p.warnings.append(first + " Its check characters are valid, so it is not a typo, but make "
+                                      "sure it is the address you meant: CRN sent to the wrong address cannot be "
+                                      f"recovered. To continue, type its last {RETYPE} characters from wherever "
+                                      "you got it.")
                 start = v.account(self.address)["bal"]
                 if amount * 2 > start:
                     p.warnings.append("This is more than half of your balance.")
@@ -553,10 +560,19 @@ class WalletService:
                                   "this one is included after them.")
         return p
 
+    @staticmethod
+    def _last_sent_to(hist, to):
+        """When this wallet last paid `to`: a finalized payment, or one still on its way (which the user
+        already confirmed). Cancelled and replaced ones do not count."""
+        times = [e["time"] for e in hist["entries"] if e["dir"] == "out" and e["kind"] == "transfer"
+                 and e["counterparty"] == to and e["status"] == "finalized"]
+        times += [p["created"] for p in hist["pending"] if p["kind"] == "transfer" and p["to"] == to]
+        return max(times) if times else None
+
     def submit(self, p: Prepared, pw: str, retyped: str = "") -> dict:
         """Sign `p` and hand it to the wallet's node. Re-checks everything first: if anything changed
-        since the review, the user has to review again. For a never-seen address, `retyped` must be
-        the address's last RETYPE characters, typed by the user."""
+        since the review, the user has to review again. For the first payment to an address, `retyped`
+        must be the address's last RETYPE characters, typed by the user."""
         if p.confirm_unknown:
             r = "".join((retyped or "").split()).lower()
             if not r:

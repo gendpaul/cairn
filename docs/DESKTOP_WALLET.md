@@ -64,10 +64,11 @@ With only one of the two, nobody can, including you.
   characters, the amount, the fee, the total and the balance afterwards.
 - **Typos are refused.** Addresses carry a checksum, so a mistyped address is rejected before
   the review screen; the chain refuses one too.
-- **A check for unused addresses.** A correct address can still be the wrong one, for example
-  copied from the wrong message. If the chain has never seen the address, you must type its
-  last 8 characters from wherever you got it before you can sign. Pasting into that box is
-  turned off.
+- **A check the first time you pay an address.** A correct address can still be the wrong
+  one, for example copied from the wrong message. The first time this wallet pays an address,
+  you must type its last 8 characters from wherever you got it before you can sign, even if
+  other people have used that address. Pasting into that box is turned off. Being paid by an
+  address does not count. The review screen shows whether, and when, you last paid it.
 - **Only when synced.** Sending needs a running node that has caught up with the network.
 - **Followed to the end.** A signed transaction is saved before it is sent, then followed
   until a finalized block includes it. If it isn't included, the wallet sends it again.

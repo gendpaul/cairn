@@ -79,6 +79,11 @@ class TestWindow(unittest.TestCase):
                 until(lambda: any(isinstance(w, G.Review) for w in app.winfo_children()), 30, "the review dialog")
                 r = next(w for w in app.winfo_children() if isinstance(w, G.Review))
                 self.assertIn("disabled", r.go.state(), "nothing to sign with yet")
+                def texts(w):
+                    out = [str(w.cget("text"))] if w.winfo_class() == "TLabel" else []
+                    for c in w.winfo_children(): out += texts(c)
+                    return out
+                self.assertIn("No: first payment from this wallet to this address", texts(r))
                 r.pw.set("wrong password!!"); app.update()
                 self.assertIn("disabled", r.go.state(), "the unknown address is not confirmed")
                 r.retype_entry.event_generate("<<Paste>>"); app.update()

@@ -9,7 +9,8 @@ Run: python -m proto.test_wallet_core
 - backups count only after they are read back and unlocked;
 - the chain view never writes to the node's database; one wallet process per directory;
 - live, four validators as separate processes plus the wallet's own node started by the wallet:
-  an unknown address needs explicit confirmation; two quick sends get consecutive nonces; both are
+  the first payment to an address needs explicit confirmation (known to the chain or not; being paid
+  by an address does not count); two quick sends get consecutive nonces; both are
   followed to finalization; an incoming payment appears; overspending is refused before signing;
   a transaction that was signed but never delivered is resent; forgetting a pending transaction lets
   the next one reuse its nonce; a pending transaction replaced by another with the same nonce is
@@ -173,6 +174,20 @@ class TestServiceFiles(unittest.TestCase):
                 with self.assertRaises(WC.NotReady): WC.ChainView(q)
 
 
+class TestPaidBefore(unittest.TestCase):
+    def test_only_payments_that_happened_or_are_on_their_way(self):
+        to, other = "crn1qqq-to", "crn1qqq-other"
+        def e(d, k, cp, st, t): return {"dir": d, "kind": k, "counterparty": cp, "status": st, "time": t}
+        hist = {"entries": [e("in", "transfer", to, "finalized", 1), e("out", "transfer", to, "cancelled by you (never included)", 2),
+                            e("out", "transfer", to, "replaced by another transaction", 3), e("out", "transfer", other, "finalized", 4),
+                            e("out", "bond", to, "finalized", 5)], "pending": []}
+        self.assertIsNone(WC.WalletService._last_sent_to(hist, to))
+        hist["entries"].append(e("out", "transfer", to, "finalized", 6))
+        self.assertEqual(WC.WalletService._last_sent_to(hist, to), 6)
+        hist["pending"].append({"kind": "transfer", "to": to, "created": 7})
+        self.assertEqual(WC.WalletService._last_sent_to(hist, to), 7)
+
+
 class TestLive(unittest.TestCase):
     def test_wallet_with_its_own_node(self):
         WC_RESEND = WC.RESEND_AFTER
@@ -230,10 +245,14 @@ class TestLive(unittest.TestCase):
                 self.assertEqual(str(e.exception), "Wrong password.")
                 real_send = s._send; s._send = lambda rec: None    # hold the first back: still pending
                 r1 = s.submit(p, GOOD_PW, retyped=" " + unknown[-8:].upper()); s._send = real_send
-                p2 = s.prepare("transfer", friend, "2")
-                self.assertFalse(p2.confirm_unknown)
+                p2 = s.prepare("transfer", friend, "2")            # known to the chain, but never paid by us
+                self.assertTrue(p2.confirm_unknown); self.assertIsNone(p2.last_sent)
+                self.assertIn("This wallet has never sent to this address", " ".join(p2.warnings))
                 self.assertIn("1 earlier transaction(s) still pending", " ".join(p2.warnings))
-                r2 = s.submit(p2, GOOD_PW)
+                with self.assertRaises(WC.WalletError): s.submit(p2, GOOD_PW)
+                r2 = s.submit(p2, GOOD_PW, retyped=friend[-8:])
+                p2b = s.prepare("transfer", friend, "0.01")        # a payment on its way counts as paid before
+                self.assertFalse(p2b.confirm_unknown); self.assertAlmostEqual(p2b.last_sent, r2["created"], delta=1)
                 self.assertEqual((r1["nonce"], r2["nonce"]), (1, 2), "pending-aware nonces")
                 WC.RESEND_AFTER = 0.0                              # now let poll() deliver the first
 
@@ -259,6 +278,9 @@ class TestLive(unittest.TestCase):
                 wait(lambda: any(x["dir"] == "in" and x["amount"] == 3 * PEB for x in s.overview()["history"]),
                      90, "the incoming payment appears")
                 self.assertEqual(next(x for x in s.overview()["history"] if x["dir"] == "in")["counterparty"], vk["addr"])
+                self.assertTrue(s.prepare("transfer", vk["addr"], "1").confirm_unknown, "being paid by an address is not paying it")
+                pf = s.prepare("transfer", friend, "1")
+                self.assertFalse(pf.confirm_unknown); self.assertIsNotNone(pf.last_sent)
 
                 # signed but never delivered (the wallet crashed, say): resent by poll()
                 WC.RESEND_AFTER = 1e9; s._send = lambda rec: None

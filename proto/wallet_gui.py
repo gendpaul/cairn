@@ -236,6 +236,9 @@ class Review(tk.Toplevel):
         rows = []
         if p.kind == "transfer":
             rows.append(("To", chunked(p.to), True))
+            if p.to != self.app.svc.address:
+                rows.append(("Paid before", "No: first payment from this wallet to this address" if p.last_sent is None
+                             else "Yes, last on " + time.strftime("%d %b %Y %H:%M", time.localtime(p.last_sent)), False))
         if p.kind != "unjail":
             rows.append(("Amount", format_crn(p.amount), False))
         rows += [("Fee", format_crn(p.fee), False)]
