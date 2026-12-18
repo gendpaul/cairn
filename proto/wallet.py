@@ -49,17 +49,27 @@ reg = SuiteRegistry()
 SUITE = 0x0001
 BANNER = "*** CAIRN TESTNET WALLET — tokens have NO monetary value; transactions are PUBLIC ***"
 
-def _kdf(pw: bytes, salt: bytes) -> bytes:
-    # n=2^14, r=8, p=1 (~16 MiB); explicit maxmem so OpenSSL doesn't reject it
-    return hashlib.scrypt(pw, salt=salt, n=2**14, r=8, p=1, dklen=32, maxmem=64 * 1024 * 1024)
+# Key-derivation settings a keystore may name. Only these are accepted, so a crafted file cannot make the
+# wallet (or a node reading its keystore) spend unbounded memory or time. scrypt memory = 128*r*n bytes.
+KDFS = {"scrypt-n16384-r8-p1": 2**14,      # 16 MiB: the command-line wallet's keystores
+        "scrypt-n32768-r8-p1": 2**14,      # mislabelled: keystores written before 2026-12-17 carry this
+                                           # label but were derived with n=2^14 (the label was wrong)
+        "scrypt-n131072-r8-p1": 2**17}     # 128 MiB: the desktop wallet's keystores (proto.wallet_core)
+KDF_DEFAULT = "scrypt-n16384-r8-p1"
 
-def _encrypt(sk: bytes, pw: str) -> dict:
-    salt = os.urandom(16); key = _kdf(pw.encode(), salt); nonce = os.urandom(12)
+def _kdf(pw: bytes, salt: bytes, n: int = 2**14) -> bytes:
+    # r=8, p=1; explicit maxmem so OpenSSL doesn't reject it
+    return hashlib.scrypt(pw, salt=salt, n=n, r=8, p=1, dklen=32, maxmem=2 * 128 * 8 * n + (1 << 20))
+
+def _encrypt(sk: bytes, pw: str, kdf: str = KDF_DEFAULT) -> dict:
+    salt = os.urandom(16); key = _kdf(pw.encode(), salt, KDFS[kdf]); nonce = os.urandom(12)
     ct = AESGCM(key).encrypt(nonce, sk, None)
-    return {"kdf": "scrypt-n16384-r8-p1", "salt": salt.hex(), "nonce": nonce.hex(), "ct": ct.hex()}
+    return {"kdf": kdf, "salt": salt.hex(), "nonce": nonce.hex(), "ct": ct.hex()}
 
 def _decrypt(enc: dict, pw: str) -> bytes:
-    key = _kdf(pw.encode(), bytes.fromhex(enc["salt"]))
+    kdf = enc.get("kdf", KDF_DEFAULT)
+    if kdf not in KDFS: raise ValueError(f"unsupported key-derivation setting {kdf!r}")
+    key = _kdf(pw.encode(), bytes.fromhex(enc["salt"]), KDFS[kdf])
     return AESGCM(key).decrypt(bytes.fromhex(enc["nonce"]), bytes.fromhex(enc["ct"]), None)
 
 def _getpw(confirm=False):

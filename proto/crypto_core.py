@@ -79,6 +79,8 @@ DOMAIN = {
     "release":  b"crn-release-v1",
     "p2p":      b"crn-p2p-auth-v1",     # peer-identity handshake (proto.transport, open admission)
     "peer":     b"crn-peer-record-v1",  # signed peer address record (proto.peerbook, V-014)
+    "keycheck": b"crn-wallet-keycheck-v1",  # local self-test that a decrypted key matches its address
+                                            # (proto.wallet_core.unlock); never sent anywhere
 }
 
 # Correction (PHASE_III_CORRECTIONS #10): the signed preimage must bind the

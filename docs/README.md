@@ -12,7 +12,8 @@
 | Guide | For |
 |---|---|
 | [Install](INSTALL.md) | everyone: what to install and how to check it works |
-| [Wallet](WALLET.md) | creating a wallet, checking a balance, sending CRN |
+| [Desktop wallet](DESKTOP_WALLET.md) | the wallet with a window: balance, send, stake, history; runs its own node |
+| [Wallet](WALLET.md) | the command-line wallet: creating a wallet, checking a balance, sending CRN |
 | [Running a node](NODE.md) | keeping a copy of the chain and connecting to a network |
 | [Becoming a validator](VALIDATOR.md) | staking CRN to help produce and finalize blocks |
 | [Faucet](FAUCET.md) | operators of a test-network faucet |
@@ -34,7 +35,8 @@ new CRN is paid to the validator that proposes each block, within a hard cap of
 
 | Guide | Tests (`python -m proto.<name>`) |
 |---|---|
+| Desktop wallet | `test_wallet_core` (including a live network the wallet's own node joins), `test_wallet_gui` (the window, driven end to end on a live network) |
 | Wallet | `test_wallet`, `test_wallet_tls` |
 | Node | `test_cairn_node` (five node processes over TLS) |
-| Validator | `test_wallet` (live bond and unbond), `test_admission`, `test_slashing` |
+| Validator | `test_wallet` (live bond and unbond), `test_admission`, `test_slashing`, `test_locks` (stake locks) |
 | Faucet | `test_faucet` (including a live four-validator network) |

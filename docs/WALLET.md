@@ -1,6 +1,7 @@
 # Wallet
 
-The wallet is a command-line program: `python -m proto.wallet`. It keeps your key in an
+This guide covers the command-line wallet, `python -m proto.wallet`. For a window, see the
+[Desktop wallet](DESKTOP_WALLET.md). The command-line wallet keeps your key in an
 encrypted file (a *keystore*), signs transactions with ML-DSA-44, and sends them to a node
 over an encrypted, authenticated connection.
 
