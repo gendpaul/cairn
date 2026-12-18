@@ -315,6 +315,9 @@ def stake_status(n, addr) -> dict:
            "jailed_until": until, "tombstoned": bool(tomb),
            "unbonding": adm.unbonding_of(n.state, addr),
            "liveness": adm.liveness(n.state).get(addr)}
+    lk = adm.lock_of(n.state, addr)
+    if lk is not None:
+        out["lock"] = {"amount": lk[0], "cliff": lk[1], "end": lk[2], "locked_now": adm.locked_at(lk, h + 1)}
     if p is not None:
         out["next_boundary"] = (h // p.epoch + 1) * p.epoch
         out["params"] = {k: getattr(p, k) for k in ("min_bond", "epoch", "delay", "unbond_delay",
@@ -362,6 +365,12 @@ def cmd_stake(ks, node_db):
         seen, missed = st["liveness"]
         print(f"liveness       : missed {missed} of the last {seen} commit records "
               f"(window {pb['live_window']}, need {pb['min_signed_bps'] / 100:.0f}%)")
+    if "lock" in st:
+        lk = st["lock"]
+        free = max(0, st["stake"] - lk["locked_now"])
+        print(f"locked stake   : {lk['locked_now']:,} peb of a genesis lock of {lk['amount']:,} "
+              f"(nothing released until after height {lk['cliff']:,}, all released at height {lk['end']:,}); "
+              f"can unbond now: {free:,} peb")
     for rel, amt in st["unbonding"]:
         print(f"unbonding      : {amt:,} peb, released at height {rel}")
 

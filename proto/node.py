@@ -98,11 +98,20 @@ class Node:
 
     # ---- genesis ----
     def genesis(self, allocations: list[tuple], admission: "adm.AdmissionParams | None" = None,
-                tag: str = ""):
+                tag: str = "", locks: list[tuple] | None = None):
         """`tag`: distinguishes relaunches of an identical genesis (enters the chain id).
         `admission`: enable on-chain validator admission (V-031). The parameters are fixed in the
-        genesis record, and the initial set is computed from the genesis stakes, not supplied."""
+        genesis record, and the initial set is computed from the genesis stakes, not supplied.
+        `locks`: [(addr, amount, cliff, end), ...] genesis stake locks (proto.admission.locked_at);
+        they need admission, enter the state (so the chain id commits to them), and cannot change."""
         if self.height() != 0: return
+        # V-059: genesis is recorded by _commit_block(0) (the 'root' row). A node reopened before its
+        # first block already has the genesis state, policy, admission and set loaded from the database;
+        # applying the allocations again would credit them twice (the supply check then refused to open
+        # the chain, so a node stopped at height 0 could never restart).
+        if self.db.execute("SELECT 1 FROM meta WHERE k='root'").fetchone(): return
+        if locks and admission is None:
+            raise ValueError("stake locks need on-chain admission")
         total = sum(bal + stake for _, bal, stake in allocations)
         monetary.validate_genesis_supply(total)          # V-010: genesis <= cap
         for addr, bal, stake in allocations:
@@ -118,6 +127,8 @@ class Node:
         hist = None
         if admission is not None:
             admission.validate()
+            for addr, amount, cliff, end in (locks or ()):
+                adm.set_genesis_lock(self.state, addr, amount, cliff, end)
             first = adm.genesis_set(self.state, admission, tag)
             self.admission = admission; self.chain_id = adm.chain_id(self.state)
             self.db.execute("INSERT INTO meta(k,v) VALUES('admission',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",

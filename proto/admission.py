@@ -56,6 +56,7 @@ K_BIDS = b"sys:adm:bids"        # [[height, block id], ...] for the last commit_
 K_LIVE = b"sys:adm:live"        # {addr: [samples seen, samples missed]} for the current set
 K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1]
 K_BURN = b"sys:adm:burned"      # total burned by slashing
+K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end]: genesis stake lock (written at genesis only)
 
 KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL = "transfer", "bond", "unbond", "unjail"
 KINDS = (KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL)
@@ -127,6 +128,36 @@ def is_jailed(state, addr) -> bool:
     until, tomb = jail_info(state, addr)
     return bool(until or tomb)          # `until` stays set until an UNJAIL tx clears it
 def _set_jail(state, addr, until, tomb): state._w(K_JAIL + addr.encode(), codec.encode([until, tomb]))
+
+# ---- genesis stake locks ----
+# A lock is part of the genesis and nothing else can create, change or remove one. It limits only
+# UNBOND: the account's stake may not fall below locked_at(height) through an unbond. It does not
+# limit validating, rewards (paid to the balance, unlocked), bonding more, or slashing (a burn may take
+# stake below the locked amount; the lock then simply leaves nothing to unbond until enough is released).
+def lock_of(state, addr):
+    """[amount, cliff, end] of addr's genesis lock, or None."""
+    return _get(state, K_LOCK + addr.encode(), None)
+
+def locked_at(lock, height: int) -> int:
+    """Stake still locked at `height`: all of it before `cliff` (and at `cliff`), none from `end` on,
+    and in between released evenly per block, rounded so the locked part is never understated."""
+    if not lock: return 0
+    amount, cliff, end = lock
+    if height <= cliff: return amount
+    if height >= end: return 0
+    span = end - cliff
+    return (amount * (end - height) + span - 1) // span
+
+def set_genesis_lock(state, addr: str, amount: int, cliff: int, end: int):
+    """Genesis only (proto.node.Node.genesis). Validated so a bad network file fails loudly."""
+    if not isinstance(amount, int) or not isinstance(cliff, int) or not isinstance(end, int):
+        raise ValueError("lock amount, cliff and end must be integers")
+    if amount <= 0: raise ValueError("lock amount must be positive")
+    if not 1 <= cliff <= end: raise ValueError("lock needs 1 <= cliff <= end (block heights)")
+    if lock_of(state, addr) is not None: raise ValueError(f"two locks for {addr}")
+    if amount > state._get_acct(addr)["stake"]:
+        raise ValueError(f"lock of {amount} exceeds the genesis stake of {addr}")
+    state._w(K_LOCK + addr.encode(), codec.encode([amount, cliff, end]))
 
 def set_at(state, height) -> dict:
     """The voting set in force at `height`, from the trie (covers the evidence window)."""
@@ -212,6 +243,15 @@ def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
     a = _debit_fee_and_nonce(state, frm, nonce, 0, fee, fee_to)
     if amount > a["stake"]: raise AdmissionError("unbond exceeds stake")
     left = a["stake"] - amount
+    lk = lock_of(state, frm)
+    if lk is not None:
+        need = locked_at(lk, height)
+        if left < need:
+            free = max(0, a["stake"] - need)
+            when = (f"release starts after height {lk[1]}" if height <= lk[1]
+                    else f"fully released at height {lk[2]}")
+            raise AdmissionError(f"stake is locked: {need} must stay bonded at height {height} "
+                                 f"(at most {free} can be unbonded now; {when})")
     if 0 < left < p.min_bond: raise AdmissionError("remaining stake below min_bond (unbond all or less)")
     if left and amount < p.min_bond:
         raise AdmissionError(f"unbond below min_bond ({p.min_bond}); unbond at least that, or everything")

@@ -15,7 +15,8 @@ connect. Whoever launches a network publishes it; node operators pass it to
   "block_interval": 1.0,
   "alloc": [
     ["crn10001…", 100000000000, 1000000],
-    ["crn10001…", 0, 1000000]
+    ["crn10001…", 0, 1000000],
+    ["crn10001…", 0, 100000000000000, {"amount": 100000000000000, "cliff": 31557600, "end": 126230400}]
   ],
   "admission": {
     "epoch": 100, "delay": 2, "min_bond": 100, "max_validators": 100, "unbond_delay": 300
@@ -32,9 +33,23 @@ connect. Whoever launches a network publishes it; node operators pass it to
 | `tag` | distinguishes relaunches of otherwise identical files; it changes the chain ID |
 | `chain_id` | the ID the starting state produces; nodes refuse a chain with a different ID |
 | `block_interval` | target seconds between blocks |
-| `alloc` | starting accounts: `[address, balance, stake]` in pebbles. Accounts with stake form the first validator set |
+| `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
 | `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults)) |
 | `seeds` | nodes new nodes connect to first; `id` is the node's identity |
+
+### Stake locks
+
+The optional fourth element of an `alloc` entry locks that account's starting stake:
+`{"amount": pebbles, "cliff": height, "end": height}`. Nothing is released through the `cliff`
+height; from there to `end` the lock releases evenly per block; from `end` on, nothing is
+locked. See [Becoming a validator](VALIDATOR.md#locked-stake) for what a lock does and does
+not restrict. The amount cannot exceed the account's starting stake.
+
+Heights, not dates, define a lock. To turn years into heights, divide by the network's
+`block_interval`: one year (365.25 days) is 31,557,600 seconds, so at one block per second a
+1-year cliff is height 31,557,600 and a 4-year end is height 126,230,400 (1 year locked, then
+released over 3 years). A height never comes faster than `block_interval` per block, so a lock
+lasts **at least** the stated time; if blocks run slower, it lasts longer.
 
 Rules checked when the file is loaded:
 

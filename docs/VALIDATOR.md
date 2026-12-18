@@ -109,6 +109,24 @@ conflicting vote, including after a crash and restart, using a record kept in it
 That protection is per folder, so **never run two copies of a validator's folder or key** at
 the same time.
 
+## Locked stake
+
+A network's starting file can lock stake given at the start, for example a founder's allocation.
+The chain then refuses any unbond that would take that account's stake below the locked amount:
+
+- nothing is released before the lock's **cliff** height;
+- from there to its **end** height, the lock releases evenly block by block;
+- from the end height on, nothing is locked.
+
+Everything else works as usual. Locked stake counts for validating, the validator proposes and
+is paid, and its rewards go to its ordinary balance, which is not locked. Stake bonded on top
+of the lock can be unbonded at any time. Penalties still apply: a double-signing burn comes out
+of locked stake too, and the lock then simply leaves less to unbond.
+
+Locks exist only in the starting state. No transaction can create, change or remove one, and
+the chain ID commits to them, so a network with a different lock is a different chain.
+`stake` shows any lock on your address and how much you can unbond now.
+
 ## Leaving
 
 ```sh

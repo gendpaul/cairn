@@ -28,7 +28,8 @@ The wallet accepts a node's datadir in place of node.db and then submits to that
 
 network.json (published by the network's operator; every node of a network uses the same file):
   {"network": "cairn-testnet-1", "tag": "1", "chain_id": "<hex, from network-id>",
-   "alloc": [["crn1…", balance, stake], ...], "admission": {AdmissionParams fields},
+   "alloc": [["crn1…", balance, stake], ["crn1…", balance, stake, {"amount": a, "cliff": h1, "end": h2}], ...],
+   "admission": {AdmissionParams fields},
    "block_interval": 1.0, "seeds": [{"host": "203.0.113.5", "port": 7200, "id": "crn1…"}]}
 """
 from __future__ import annotations
@@ -82,10 +83,20 @@ def load_network(path) -> dict:
     if not isinstance(n["network"], str) or not n["network"]: raise NodeError("network name must be a string")
     try:
         AdmissionParams(**n["admission"]).validate()
-        alloc = [(str(a), int(b), int(s)) for a, b, s in n["alloc"]]
+        alloc, locks = [], []
+        for e in n["alloc"]:
+            if len(e) not in (3, 4): raise ValueError("alloc entries are [address, balance, stake(, lock)]")
+            alloc.append((str(e[0]), int(e[1]), int(e[2])))
+            if len(e) == 4:
+                lk = e[3]
+                if not isinstance(lk, dict) or set(lk) != {"amount", "cliff", "end"}:
+                    raise ValueError("a lock is {\"amount\": pebbles, \"cliff\": height, \"end\": height}")
+                if not all(isinstance(lk[k], int) and not isinstance(lk[k], bool) for k in lk):
+                    raise ValueError("lock amount, cliff and end must be integers")
+                locks.append((str(e[0]), lk["amount"], lk["cliff"], lk["end"]))
     except (TypeError, ValueError) as e:
         raise NodeError(f"invalid network file: {e}")
-    n["alloc"] = alloc
+    n["alloc"] = alloc; n["locks"] = locks
     n.setdefault("tag", ""); n.setdefault("block_interval", 1.0); n.setdefault("seeds", [])
     return n
 
@@ -94,7 +105,11 @@ def open_chain(path, net) -> Node:
     """Open the chain database, creating the genesis state from the network file on first use."""
     total = sum(b + s for _a, b, s in net["alloc"])
     n = Node(path, {}, reg, policy=ScheduleGPolicy(total))
-    n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), tag=net["tag"])
+    try:
+        n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), tag=net["tag"],
+                  locks=net.get("locks") or None)
+    except ValueError as e:
+        n.close(); raise NodeError(f"invalid genesis in the network file: {e}")
     return n
 
 
