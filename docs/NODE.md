@@ -153,6 +153,20 @@ python -m proto.wallet send my-wallet.json ~/cairn-node <to> <amount> <fee>
 The wallet reads this node's copy of the chain and sends through this node, requiring its
 network and identity. See [Wallet](WALLET.md).
 
+## Waiting transactions
+
+A node keeps transactions that are not in a block yet only if they can be included soon. It
+refuses, and does not pass on, a transaction:
+
+- whose number (nonce) the account has already used;
+- whose nonce is more than 64 ahead of the account's last used one;
+- that the account cannot pay, together with its other waiting transactions (amount plus fee).
+
+It keeps at most 10,000 waiting transactions. When full, a new one gets in only by paying a higher
+fee than the cheapest one waiting at the end of another account's queue. A waiting transaction is
+dropped after 30 minutes; the wallet sends it again. A transaction with the same nonce as a waiting
+one replaces it if its fee is at least as high, at most three times.
+
 ## What a node does not do yet
 
 - There is no remote API: other programs read a node only through its folder.

@@ -20,6 +20,7 @@ from .bft import Engine, Proposal, Vote, QC, PROPOSE, PREVOTE, PRECOMMIT, COMMIT
 from .consensus_min import Block, Tx, verify_tx, overlay, apply_tx
 from .node import Node
 from .p2p import tx_from_dict, tx_to_dict, block_to_dict, block_from_dict
+from .mempool import Mempool, tx_cost
 from . import admission as adm
 from . import peerbook as PB
 from .evidence import (SUITE, vote_bytes, proposal_bytes, block_id, verify_sig, strict_vote,
@@ -191,7 +192,7 @@ class ConsensusValidator:
         self.warmup = 3.0 if tls else 1.2
         self.stakes = dict(stakes); self.reg = reg or SuiteRegistry()
         self.host = host; self.port = port; self.bootstrap = bootstrap
-        self.peers = {}; self.seen = set(); self.mempool = {}
+        self.peers = {}; self.seen = set(); self.mempool = Mempool()   # V-060/V-061: bounded, checked
         self.guard = DoubleSignGuard(node.path + ".votes")
         self._votelog = None                             # V-050 I/O thread, started by serve()
         self._shut = False                               # serve() has ended: sign nothing more
@@ -798,6 +799,8 @@ class ConsensusValidator:
             txs.sort(key=lambda t: t.nonce)
             want = self.node.state.nonce(frm) + 1
             for tx in txs:
+                if tx.nonce < want:                        # V-060: nonce already used; never stop at it
+                    self.mempool.pop((tx.frm, tx.nonce), None); continue
                 if tx.nonce != want: break                 # stop at the first gap
                 try:
                     apply_tx(self.reg, trial, tx, h, self.me, self.node.admission)
@@ -854,6 +857,11 @@ class ConsensusValidator:
             self.finalized[blk.height] = (bid, lat)
             self.stats["committed"] += 1; self.fin_txs += len(blk.txs)
             for tx in blk.txs: self.mempool.pop((tx.frm, tx.nonce), None)
+            if self.mempool:                             # V-060: drop waiting txs whose nonce is now used
+                gone = self.mempool.drop_used(self.node.state, {tx.frm for tx in blk.txs})
+                if blk.height % 20 == 0:                 # and, now and then, everyone's (after sync) + expiry
+                    gone += self.mempool.drop_used(self.node.state) + self.mempool.expire()
+                if gone: self.stats["tx_dropped_used"] = self.stats.get("tx_dropped_used", 0) + gone
             if self.certstore is not None and self.cert_retain and blk.height % 1000 == 0 \
                     and blk.height > self.cert_retain:
                 try: self.stats["cert_pruned"] = self.stats.get("cert_pruned", 0) + \
@@ -1078,11 +1086,24 @@ class ConsensusValidator:
             if tx.kind != "transfer" and self.node.admission is None:
                 self.stats["tx_kind_disabled"] = self.stats.get("tx_kind_disabled", 0) + 1
                 return                                     # bond/unbond not enabled on this chain
-            if not verify_tx(self.reg, tx, self.chain):
+            # V-060/V-061: cheap checks first (no signature work for what cannot be included soon)
+            st = self.node.state; cur = st.nonce(tx.frm)
+            why = ("stale" if tx.nonce <= cur else
+                   "nonce_too_far" if tx.nonce > cur + self.mempool.NONCE_WINDOW else
+                   "insufficient_balance" if tx_cost(tx) > st.balance(tx.frm) else None)
+            if why is None and not verify_tx(self.reg, tx, self.chain):
                 self.stats["tx_bad_sig"] = self.stats.get("tx_bad_sig", 0) + 1
                 return                                     # never relay an unverifiable tx
-            self.mempool[(tx.frm, tx.nonce)] = tx
-            await self._relay(t, bytes(raw), q, mid); return
+            if why is None:
+                why = self.mempool.admit(tx, st)
+                if why in ("added", "replaced"):
+                    if why == "replaced": self.stats["tx_replaced"] = self.stats.get("tx_replaced", 0) + 1
+                    await self._relay(t, bytes(raw), q, mid); return
+            k = "tx_refused_" + why
+            self.stats[k] = self.stats.get(k, 0) + 1
+            if why in ("nonce_too_far", "insufficient_balance", "pool_full"):
+                self.seen.discard(mid)                     # may become acceptable later: let a resend in
+            return                                         # refused: not stored, not relayed
         if t == "evid":
             # relayed only if it is valid on our own state and new, so it cannot be used for flooding
             if self._pool_evidence(m.get("e"), q): await self._relay(t, bytes(raw), q, mid)

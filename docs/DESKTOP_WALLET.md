@@ -73,7 +73,9 @@ With only one of the two, nobody can, including you.
 - **Followed to the end.** A signed transaction is saved before it is sent, then followed
   until a finalized block includes it. If it isn't included, the wallet sends it again.
   *Cancel pending transactions* stops that, and your next transaction takes their place:
-  only one of them can ever be included.
+  only one of them can ever be included. Give the new one at least the same fee: nodes keep a
+  waiting transaction rather than one with a lower fee, until it is included or dropped after
+  30 minutes.
 - **Exact amounts.** Amounts are whole pebbles throughout. You type CRN with up to 8 decimal
   places, and commas are refused, because a comma is a decimal point in many countries.
 
