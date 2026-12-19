@@ -101,7 +101,10 @@ class TestStakeCommands(unittest.TestCase):
         self.assertIn(f"unbonding      : 500 peb, released at height {self.n.height() + P.unbond_delay}", out)
         self.assertIn("(leaving: stake below the minimum; out from about height 22)", out)
         bal = self.n.state.balance(self.addr)
-        while self.n.height() < 13 + P.unbond_delay: step(self.n)
+        # Another validator proposes: `step` picks the first address in sort order, and this test's
+        # random address sorted first about 1 run in 5, earning the block rewards (found at the RC4 freeze).
+        others = lambda: {a for a in self.n.validator_set_at(self.n.height() + 1) if a != self.addr}
+        while self.n.height() < 13 + P.unbond_delay: step(self.n, up=others())
         self.assertEqual(self.n.state.balance(self.addr), bal + 500)
 
     def test_explains_entry_cap(self):
