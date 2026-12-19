@@ -66,16 +66,32 @@ With only one of the two, nobody can, including you.
   the review screen; the chain refuses one too.
 - **A check the first time you pay an address.** A correct address can still be the wrong
   one, for example copied from the wrong message. The first time this wallet pays an address,
-  you must type its last 8 characters from wherever you got it before you can sign, even if
-  other people have used that address. Pasting into that box is turned off. Being paid by an
-  address does not count. The review screen shows whether, and when, you last paid it.
+  you must type 8 of its characters from wherever you got it before you can sign, even if
+  other people have used that address. Which 8 is chosen at random each time, from the middle
+  of the address, and marked with `[ ]` on the review screen. Pasting into that box is turned
+  off. Being paid by an address does not count. The review screen shows whether, and when, you
+  last paid it.
+- **Look-alike addresses.** In *address poisoning*, a scammer makes an address that starts and
+  ends like one you use, then sends you a tiny payment from it, hoping you will later copy it
+  from your history. The wallet:
+  - warns in red when an address you are paying resembles a different one in your history,
+    and makes you type the check characters;
+  - marks incoming payments under 0.001 CRN as a possible scam;
+  - shows only the start of each address in History, so it cannot be copied from there.
+
+  Nodes also refuse to pass on transfers of 0 CRN to someone else's address.
+- **Transactions expire.** Each transaction is valid for about an hour of blocks (the review
+  screen shows the block). If no block includes it by then, it can never be included, and
+  History says so: you can send it again.
 - **Only when synced.** Sending needs a running node that has caught up with the network.
 - **Followed to the end.** A signed transaction is saved before it is sent, then followed
   until a finalized block includes it. If it isn't included, the wallet sends it again.
   *Cancel pending transactions* stops that, and your next transaction takes their place:
-  only one of them can ever be included. Give the new one at least the same fee: nodes keep a
-  waiting transaction rather than one with a lower fee, until it is included or dropped after
-  30 minutes.
+  only one of them can ever be included. A node may still hold a copy of a cancelled one, so
+  until it expires it could still be included instead. History shows when it no longer can:
+  when it expires, or when another transaction takes its place. Give the new one at least the
+  same fee: nodes keep a waiting transaction rather than one with a lower fee, until it is
+  included, expires, or is dropped after 30 minutes.
 - **Exact amounts.** Amounts are whole pebbles throughout. You type CRN with up to 8 decimal
   places, and commas are refused, because a comma is a decimal point in many countries.
 

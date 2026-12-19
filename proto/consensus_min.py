@@ -27,12 +27,15 @@ class Tx:
     frm: str; to: str; amount: int; nonce: int; fee: int
     suite_id: int; pubkey: bytes; sig: bytes = b""
     kind: str = adm.KIND_TRANSFER        # transfer | bond | unbond | unjail (V-031/V-030)
+    exp: int = 0                         # V-091: last block height that may include it; 0 = no limit
     def signing_bytes(self, chain=None):
         d = {"frm": self.frm, "to": self.to, "amount": self.amount,
              "nonce": self.nonce, "fee": self.fee}
         if self.kind != adm.KIND_TRANSFER:
             d["kind"] = self.kind        # transfers keep their RC2 preimage byte-for-byte; any other
                                          # kind signs a different preimage (no cross-kind replay)
+        if self.exp:
+            d["exp"] = self.exp          # V-091: signed, so nobody can extend or remove it
         if chain:
             d["c"] = chain               # V-058: on an admission chain every tx names the chain (hash of
         return codec.encode(d)           # genesis), so it is invalid on any other chain, relaunches included
@@ -86,6 +89,10 @@ def overlay(state: State) -> State:
 def apply_tx(reg, state: State, tx: Tx, height: int, fee_to: str, admission=None):
     """Apply ONE transaction (signature already verified by the caller). Raises on any rule
     violation. Shared by block execution and block building so both apply identical rules."""
+    if tx.exp and height > tx.exp:
+        # V-091: a signed transaction is a bearer instrument; without a limit, one the sender gave up
+        # on (or "cancelled" in a wallet) could be broadcast and included at any time later.
+        raise ValueError(f"expired: valid until block {tx.exp}, this is block {height}")
     if tx.kind == adm.KIND_TRANSFER:
         # a transfer must name a well-formed (checksummed) address: a typo can never burn coins
         if not is_address(tx.to): raise ValueError("'to' is not a valid Cairn address")

@@ -6,7 +6,7 @@ Run: python -m proto.test_wallet_gui           (needs Tkinter and a display; ski
 Setup: the network step, restoring a wallet file (copied into the wallet folder), the backup step
 (the main window is not reachable before a checked backup). Main window: the node syncs and the
 status says so; the balance card shows the genesis balance; a payment to an address the chain has
-never seen cannot be signed until its last 8 characters are typed (pasting is blocked; a wrong
+never seen cannot be signed until 8 of its characters (a group chosen at random) are typed (pasting is blocked; a wrong
 ending is refused) and a password typed; a wrong password is refused in the dialog; the payment is followed to "finalized" in History and the balance drops by
 exactly the amount; the staking tab describes the account; closing the window stops the node and
 releases the wallet folder.
@@ -56,7 +56,7 @@ class TestWindow(unittest.TestCase):
                     app.update();
                     if cond(): return
                     time.sleep(0.05)
-                self.fail(f"timed out: {what}; dialogs: {shown[-3:]}")
+                self.fail(f"timed out: {what() if callable(what) else what}; dialogs: {shown[-3:]}")
             try:
                 s = app.view; self.assertIsInstance(s, G.Setup)
                 s.netfile.set(netp); s.local.set(True); s.do_network()
@@ -89,15 +89,18 @@ class TestWindow(unittest.TestCase):
                 self.assertIn("disabled", r.go.state(), "the unknown address is not confirmed")
                 r.retype_entry.event_generate("<<Paste>>"); app.update()
                 self.assertEqual(r.retyped.get(), "", "pasting into the confirmation box does nothing")
-                r.retyped.set(("q" if dest[-1] != "q" else "p") + dest[-7:]); r._ready()
+                c = r.p.check_chars()
+                self.assertIn("[" + c + "]", " ".join(texts(r)), "the group to type is marked")
+                r.retyped.set(("q" if c[0] != "q" else "p") + c[1:]); r._ready()
                 self.assertNotIn("disabled", r.go.state(), "8 characters typed")
                 r.send(); until(lambda: "do not match this address" in str(r.msg.cget("text")), 30, "a wrong ending is refused")
                 self.assertEqual(r.pw.get(), "", "the password box is cleared after every attempt")
-                r.retyped.set(dest[-8:]); r.pw.set("wrong password!!"); app.update()
+                r.retyped.set(c); r.pw.set("wrong password!!"); app.update()
                 self.assertNotIn("disabled", r.go.state())
                 r.send(); until(lambda: "Wrong password" in str(r.msg.cget("text")), 30, "wrong password refused")
                 r.pw.set(PW); r.send()
-                until(lambda: any(t == "Sent" for _n, t, _m in shown), 30, "sent")
+                until(lambda: any(t == "Sent" for _n, t, _m in shown), 30,
+                      lambda: "sent; the review says: " + str(r.msg.cget("text")))
                 def row_status():
                     for iid in m.tree.get_children():
                         v = m.tree.item(iid, "values")

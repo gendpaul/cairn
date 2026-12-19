@@ -107,6 +107,17 @@ Fees go to the validator that proposes the block. Each node sets a minimum fee (
 [Node: minimum fee](NODE.md#minimum-fee)) and announces it when the wallet connects. If your fee
 is below it, the wallet says so and sends nothing.
 
+### Expiry
+
+Every transaction is valid only until a block height written into it and covered by your
+signature. The wallet sets it about an hour of blocks ahead and prints it. If no block includes
+the transaction by then, it can never be included: send it again (with the same nonce, so at
+most one of the two can count). Without a limit, a signed transaction that never got in stays
+valid, and anyone holding a copy could submit it later.
+
+`--expires N` makes it valid for the next N blocks instead. `--expires 0` means no limit: not
+recommended.
+
 ### Sending through another node
 
 Add the node's address and port after the fee. Then name the network and, if you know it, the

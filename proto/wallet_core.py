@@ -25,7 +25,7 @@ Safety rules this module enforces (the GUI only displays them):
   and resent while it is not included; one wallet process per wallet directory.
 """
 from __future__ import annotations
-import asyncio, hashlib, json, os, re, socket, sqlite3, subprocess, sys, time
+import asyncio, hashlib, json, os, re, secrets, socket, sqlite3, subprocess, sys, time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,6 +43,21 @@ APP_KDF = "scrypt-n131072-r8-p1"
 SUITE = wallet.SUITE
 MIN_PASSWORD = 12
 RETYPE = 8                    # characters of a never-seen address the user must type to confirm it
+# V-090: which 8 characters is chosen at random for each payment, from the middle of the address.
+# Address-poisoning look-alikes are made to match the start and the end (what people glance at),
+# so a fixed check on the last characters asked for exactly what an attacker grinds.
+CHECK_GROUPS = range(1, 7)    # groups of 8 (as on the review screen): characters 9 to 56 of 65
+ADDR_FIXED = len("crn1qqq")   # the part every address shares
+DUST = 100_000                # pebbles: an incoming payment below this is flagged (V-090)
+
+
+def looks_alike(a: str, b: str) -> bool:
+    """Two different addresses that share the start and end people compare by eye (V-090). Random
+    addresses match like this about once in a billion pairs; poisoning look-alikes are made to."""
+    if a == b: return False
+    x, y = a[ADDR_FIXED:], b[ADDR_FIXED:]
+    pre = len(os.path.commonprefix([x, y])); suf = len(os.path.commonprefix([x[::-1], y[::-1]]))
+    return (pre >= 3 and suf >= 3) or pre >= 5 or suf >= 5
 CAP_PEB = 100_000_000 * PEB
 RESEND_AFTER = 20.0           # seconds a submitted transaction may stay unincluded before it is resent
 STATUS_FRESH = 15.0           # the node writes status.json every 5 s
@@ -417,9 +432,18 @@ class NodeProcess:
 class Prepared:
     kind: str; to: str; amount: int; fee: int; nonce: int
     warnings: list = field(default_factory=list)     # shown on the review screen
-    confirm_unknown: bool = False                    # first payment to this address: type its last RETYPE characters
+    confirm_unknown: bool = False                    # first payment to this address: type RETYPE of its characters
     balance_after: int = 0
     last_sent: float | None = None                   # when this wallet last paid this address (None: never)
+    exp: int = 0                                     # V-091: valid until this block height
+    check_at: int = 0                                # V-090: where the RETYPE characters to type start
+    lookalikes: list = field(default_factory=list)   # addresses in this wallet's history it resembles
+
+    def check_chars(self) -> str:
+        return self.to[self.check_at:self.check_at + RETYPE]
+
+    def check_label(self) -> str:
+        return f"characters {self.check_at + 1} to {self.check_at + RETYPE}"
 
 
 class WalletService:
@@ -467,6 +491,11 @@ class WalletService:
 
     @property
     def node_dir(self): return os.path.join(self.home, "node")
+
+    def expiry_blocks(self) -> int:
+        try: iv = CN._jload(os.path.join(self.node_dir, "network.json")).get("block_interval")
+        except (OSError, ValueError, AttributeError): iv = None
+        return wallet.expiry_blocks(iv)
 
     def min_fee(self) -> int:
         """The smallest fee (pebbles) the wallet's own node relays for this wallet's transactions."""
@@ -584,13 +613,24 @@ class WalletService:
                 try: apply_tx(wallet.reg, scratch, t, h, "crn1-fee-check", v.admission)
                 except Exception: break
                 nonce = t.nonce
-            tx = Tx(self.address, to, amount, nonce + 1, fee, SUITE, bytes.fromhex(self.ks["pubkey"]), kind=kind)
+            exp = v.height() + self.expiry_blocks()
+            tx = Tx(self.address, to, amount, nonce + 1, fee, SUITE, bytes.fromhex(self.ks["pubkey"]), kind=kind,
+                    exp=exp)
             try:
                 apply_tx(wallet.reg, scratch, tx, h, "crn1-fee-check", v.admission)
             except Exception as e:
                 raise WalletError(_explain(kind, e))
-            p = Prepared(kind, to, amount, fee, tx.nonce, balance_after=scratch.balance(self.address))
+            p = Prepared(kind, to, amount, fee, tx.nonce, balance_after=scratch.balance(self.address), exp=exp)
             if kind == "transfer":
+                p.check_at = RETYPE * secrets.choice(CHECK_GROUPS)
+                p.lookalikes = sorted({a for a in self._counterparties(hist) if looks_alike(a, to)})
+                if p.lookalikes:
+                    p.confirm_unknown = True
+                    p.warnings.append(
+                        "DANGER: this address looks like one in your history (" + ", ".join(
+                            a[:12] + "…" + a[-6:] for a in p.lookalikes[:3]) + ") but it is a DIFFERENT address. "
+                        "Scammers make addresses that start and end like ones you use, and send you tiny payments "
+                        "so that you copy theirs. Compare every character with where you got the address.")
                 if to == self.address:
                     p.warnings.append("This sends to your own address: only the fee leaves your wallet.")
                 elif (last := self._last_sent_to(hist, to)) is not None:
@@ -601,8 +641,8 @@ class WalletService:
                              "This wallet has never sent to this address (other people may have).")
                     p.warnings.append(first + " Its check characters are valid, so it is not a typo, but make "
                                       "sure it is the address you meant: CRN sent to the wrong address cannot be "
-                                      f"recovered. To continue, type its last {RETYPE} characters from wherever "
-                                      "you got it.")
+                                      f"recovered. To continue, type its {p.check_label()} (marked on the review "
+                                      "screen) from wherever you got it.")
                 start = v.account(self.address)["bal"]
                 if amount * 2 > start:
                     p.warnings.append("This is more than half of your balance.")
@@ -610,6 +650,11 @@ class WalletService:
                 p.warnings.append(f"You have {nonce - chain_nonce} earlier transaction(s) still pending; "
                                   "this one is included after them.")
         return p
+
+    @staticmethod
+    def _counterparties(hist):
+        return ({e["counterparty"] for e in hist["entries"] if e.get("counterparty")}
+                | {p["to"] for p in hist["pending"]} | {c["to"] for c in hist.get("cancelled", [])})
 
     @staticmethod
     def _last_sent_to(hist, to):
@@ -623,26 +668,29 @@ class WalletService:
     def submit(self, p: Prepared, pw: str, retyped: str = "") -> dict:
         """Sign `p` and hand it to the wallet's node. Re-checks everything first: if anything changed
         since the review, the user has to review again. For the first payment to an address, `retyped`
-        must be the address's last RETYPE characters, typed by the user."""
+        must be the RETYPE characters of the address at p.check_at, typed by the user."""
         if p.confirm_unknown:
             r = "".join((retyped or "").split()).lower()
             if not r:
-                raise WalletError(f"Type the last {RETYPE} characters of the address to confirm it.")
-            if r != p.to[-RETYPE:]:
-                raise WalletError(f"The last {RETYPE} characters you typed do not match this address. "
+                raise WalletError(f"Type {p.check_label()} of the address to confirm it.")
+            if r != p.check_chars():
+                raise WalletError(f"The {p.check_label()} you typed do not match this address. "
                                   "Check that this is the address you were given.")
         again = self.prepare(p.kind, p.to, plain_crn(p.amount) if p.kind != "unjail" else "0",
                              plain_crn(p.fee))   # V-098: no thousands separators (parse_crn refuses commas)
         if (again.nonce, again.amount, again.fee, again.to) != (p.nonce, p.amount, p.fee, p.to):
             raise WalletError("Something changed since you reviewed this transaction. Review it again.")
+        with ChainView(self.chain_db) as v:
+            if p.exp and v.height() + 1 > p.exp:
+                raise WalletError("This review has expired. Review the transaction again.")
         sk = unlock(self.ks, pw)
         with ChainView(self.chain_db) as v: chain = v.chain_id
         tx = sign_tx(wallet.reg, Tx(self.address, p.to, p.amount, p.nonce, p.fee, SUITE,
-                                    bytes.fromhex(self.ks["pubkey"]), kind=p.kind), sk, chain)
+                                    bytes.fromhex(self.ks["pubkey"]), kind=p.kind, exp=p.exp), sk, chain)
         del sk
         d = tx_to_dict(tx)
         rec = {"id": tx_id(d), "nonce": tx.nonce, "kind": p.kind, "to": p.to, "amount": p.amount, "fee": p.fee,
-               "tx": d, "created": time.time(), "sent": 0.0, "status": "pending", "note": ""}
+               "exp": p.exp, "tx": d, "created": time.time(), "sent": 0.0, "status": "pending", "note": ""}
         hist = self._history(chain); hist["pending"].append(rec); self._save_history()   # saved before sending
         self._send(rec)
         self._save_history()
@@ -665,14 +713,28 @@ class WalletService:
         return net, st["node"], int(cfg["listen"][1])
 
     def forget_pending(self) -> int:
-        """Forget transactions that are not in a block yet. The next transaction reuses their nonce, so
-        at most one of the two can ever be included."""
+        """Stop resending the transactions that are not in a block yet. The next transaction reuses
+        their nonce, so at most one of the two can ever be included. A node may still hold a copy, so
+        a cancelled one stays watched until it expires (V-091), its nonce is used, or it is included."""
         with ChainView(self.chain_db) as v:
             hist = self._history(v.chain_id); n = len(hist["pending"])
             for p in hist["pending"]:
-                hist["entries"].append(self._entry(p, "out", None, "cancelled by you (never included)"))
+                hist.setdefault("cancelled", []).append(p)
+                hist["entries"].append(self._entry(p, "out", None, self._cancel_status(p)))
             hist["pending"] = []
         self._save_history(); return n
+
+    @staticmethod
+    def _cancel_status(p):
+        if p.get("exp"):
+            return (f"cancelled by you: not sent again, but a copy could still be included until block "
+                    f"{p['exp']}, unless your next transaction takes its place first")
+        return ("cancelled by you: not sent again, but it has no expiry; a copy could still be included "
+                "until your next transaction takes its place")
+
+    @staticmethod
+    def _drop_entry(hist, txid):
+        hist["entries"] = [e for e in hist["entries"] if not (e["id"] == txid and e["height"] is None)]
 
     # ---- following the chain ----
     def _entry(self, rec, direction, height, status, counterparty=None):
@@ -702,6 +764,17 @@ class WalletService:
                             mine = next((p for p in hist["pending"] if p["nonce"] == t["nonce"]), None)
                             rec = {"id": tx_id(t), "kind": kind, "amount": t["amount"], "fee": t["fee"],
                                    "nonce": t["nonce"], "to": t["to"], "created": mine["created"] if mine else None}
+                            gone = next((c for c in hist.get("cancelled", []) if c["nonce"] == t["nonce"]), None)
+                            if gone:                       # V-091: a cancelled one is settled by this nonce
+                                hist["cancelled"].remove(gone)
+                                if gone["id"] == rec["id"]:
+                                    self._drop_entry(hist, gone["id"])     # it was included after all
+                                    rec["created"] = gone["created"]
+                                else:
+                                    for e in hist["entries"]:
+                                        if e["id"] == gone["id"] and e["height"] is None:
+                                            e["status"] = ("cancelled: replaced by another transaction with "
+                                                           "the same nonce, so it can never be included")
                             hist["entries"].append(self._entry(rec, "out", b["height"], "finalized"))
                             if mine:
                                 hist["pending"].remove(mine)
@@ -711,8 +784,26 @@ class WalletService:
                         elif t["to"] == me and kind == "transfer":
                             rec = {"id": tx_id(t), "kind": kind, "amount": t["amount"], "fee": t["fee"],
                                    "nonce": t["nonce"], "created": None}
-                            hist["entries"].append(self._entry(rec, "in", b["height"], "finalized", t["frm"]))
+                            e = self._entry(rec, "in", b["height"], "finalized", t["frm"])
+                            if t["amount"] < DUST:         # V-090: the bait of address poisoning
+                                e["status"] = ("finalized; a tiny payment: possibly an address-poisoning scam. "
+                                               "Never copy an address from your history")
+                                e["dust"] = True
+                            hist["entries"].append(e)
                     hist["scanned"] = b["height"]
+            # V-091: a transaction whose expiry height is finalized without it can never be included
+            for c in list(hist.get("cancelled", [])):
+                if c.get("exp") and fin > c["exp"] and c["nonce"] > chain_nonce:
+                    hist["cancelled"].remove(c)
+                    for e in hist["entries"]:
+                        if e["id"] == c["id"] and e["height"] is None:
+                            e["status"] = f"cancelled: expired at block {c['exp']}, so it can never be included"
+            for p in list(hist["pending"]):
+                if p.get("exp") and fin > p["exp"] and p["nonce"] > chain_nonce:
+                    hist["pending"].remove(p)
+                    hist["entries"].append(self._entry(p, "out", None,
+                        f"expired: no block included it by block {p['exp']}, so it never will. Send it again "
+                        "if you still want to"))
             now = time.time()
             for p in sorted(hist["pending"], key=lambda p: p["nonce"]):
                 if p["nonce"] <= chain_nonce:

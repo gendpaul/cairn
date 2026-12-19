@@ -944,7 +944,8 @@ class ConsensusValidator:
             if self.mempool:                             # V-060: drop waiting txs whose nonce is now used
                 gone = self.mempool.drop_used(self.node.state, {tx.frm for tx in blk.txs})
                 if blk.height % 20 == 0:                 # and, now and then, everyone's (after sync) + expiry
-                    gone += self.mempool.drop_used(self.node.state) + self.mempool.expire()
+                    gone += (self.mempool.drop_used(self.node.state) + self.mempool.expire()
+                             + self.mempool.drop_expired(blk.height + 1))
                 if gone: self.stats["tx_dropped_used"] = self.stats.get("tx_dropped_used", 0) + gone
             if self.certstore is not None and self.cert_retain and blk.height % 1000 == 0 \
                     and blk.height > self.cert_retain:
@@ -1248,12 +1249,13 @@ class ConsensusValidator:
                 return                                     # bond/unbond not enabled on this chain
             # V-060/V-061: cheap checks first (no signature work for what cannot be included soon)
             st = self.node.state
-            why = self.mempool.precheck(tx, st)
+            nxt = self.node.height() + 1
+            why = self.mempool.precheck(tx, st, nxt)
             if why is None and not verify_tx(self.reg, tx, self.chain):
                 self.stats["tx_bad_sig"] = self.stats.get("tx_bad_sig", 0) + 1
                 return                                     # never relay an unverifiable tx
             if why is None:
-                why = self.mempool.admit(tx, st)
+                why = self.mempool.admit(tx, st, height=nxt)
                 if why in ("added", "replaced"):
                     if why == "replaced": self.stats["tx_replaced"] = self.stats.get("tx_replaced", 0) + 1
                     await self._relay(t, bytes(raw), q, mid); return

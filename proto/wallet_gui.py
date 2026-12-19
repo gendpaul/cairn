@@ -236,7 +236,10 @@ class Review(tk.Toplevel):
         grid = ttk.Frame(f); grid.pack(anchor="w", pady=10)
         rows = []
         if p.kind == "transfer":
-            rows.append(("To", chunked(p.to), True))
+            shown = chunked(p.to)
+            if p.confirm_unknown:                          # V-090: mark the group the user must type
+                g = shown.split(" "); k = p.check_at // WC.RETYPE; g[k] = "[" + g[k] + "]"; shown = " ".join(g)
+            rows.append(("To", shown, True))
             if p.to != self.app.svc.address:
                 rows.append(("Paid before", "No: first payment from this wallet to this address" if p.last_sent is None
                              else "Yes, last on " + time.strftime("%d %b %Y %H:%M", time.localtime(p.last_sent)), False))
@@ -247,6 +250,9 @@ class Review(tk.Toplevel):
             rows.append(("Total leaving your wallet", format_crn(p.amount + p.fee), False))
         rows += [("Available balance afterwards", format_crn(p.balance_after), False),
                  ("Transaction number (nonce)", str(p.nonce), False)]
+        if p.exp:
+            rows.append(("Valid until", f"block {p.exp:,} (about an hour); if it is not included by then, "
+                                        "it never will be", False))
         for i, (k, v, big) in enumerate(rows):
             ttk.Label(grid, text=k, style="Muted.TLabel").grid(row=i, column=0, sticky="nw", padx=(0, 16), pady=3)
             ttk.Label(grid, text=v, font=mono() if big else None, wraplength=460).grid(row=i, column=1, sticky="w", pady=3)
@@ -254,8 +260,9 @@ class Review(tk.Toplevel):
             ttk.Label(f, text=w, style="Warn.TLabel", wraplength=560, justify="left").pack(anchor="w", fill="x", pady=(4, 0))
         self.retyped = tk.StringVar(); self.retyped.trace_add("write", lambda *a: self._ready())
         if p.confirm_unknown:
-            ttk.Label(f, text=f"Type the last {WC.RETYPE} characters of the address, from wherever you got it "
-                              "(not from this window; pasting is turned off here)", wraplength=560).pack(anchor="w", pady=(10, 2))
+            ttk.Label(f, text=f"Type {p.check_label()} of the address, the group marked [ ] above, from wherever "
+                              "you got it (not from this window; pasting is turned off here)",
+                      wraplength=560).pack(anchor="w", pady=(10, 2))
             r = ttk.Entry(f, textvariable=self.retyped, width=14, font=mono()); r.pack(anchor="w")
             for ev in ("<<Paste>>", "<<PasteSelection>>", "<Control-v>", "<Shift-Insert>", "<Button-2>"):
                 r.bind(ev, lambda e: "break")              # typed, not pasted
@@ -397,8 +404,9 @@ class Main(ttk.Frame):
             messagebox.showinfo("Nothing pending", "No transactions are waiting."); return
         if messagebox.askyesno("Cancel pending transactions",
                                "The wallet stops resending its pending transactions, and your next transaction "
-                               "takes their place. A node may still hold a copy, so one of them could still be "
-                               "included instead; never both. Continue?"):
+                               "takes their place. A node may still hold a copy, so until each one expires "
+                               "(about an hour after you made it) it could still be included instead; never "
+                               "both. History shows when each one can no longer be included. Continue?"):
             self.app.worker.call(self.svc.forget_pending, ok=lambda n: self.app.refresh())
 
     # ---- node ----
@@ -473,7 +481,8 @@ class Main(ttk.Frame):
         keep = [s for s in sel if self.tree.exists(s)]
         if keep: self.tree.selection_set(keep)
         self.hist_note.config(text="History shows payments this wallet sent or received since it started "
-                                   "following the chain.")
+                                   "following the chain. Never copy an address from here to pay it: scammers send "
+                                   "tiny payments from addresses that look like ones you use.")
 
 
 def stake_summary(st, ch) -> str:

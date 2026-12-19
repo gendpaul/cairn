@@ -162,7 +162,10 @@ refuses, and does not pass on, a transaction:
 - whose nonce is more than 64 ahead of the account's last used one;
 - that the account cannot pay, together with its other waiting transactions (amount plus fee);
 - that costs nothing (amount and fee both 0) from an account that holds nothing;
-- that pays less than the node's minimum fee (below).
+- that pays less than the node's minimum fee (below);
+- that has expired (its signed "valid until" block has passed);
+- that transfers 0 CRN to someone else's address: such transfers only serve address poisoning
+  (a transfer to the sender's own address is still accepted).
 
 ### Minimum fee
 
@@ -185,6 +188,14 @@ one replaces it if its fee is at least as high, at most three times.
 
 A validator fills its blocks by fee, highest first, then in order of arrival. One account gets at
 most an eighth of a block (25 transactions), so a few accounts cannot fill every block.
+
+## Upgrading: transaction expiry
+
+Transactions may carry a "valid until" block height, and a block that includes one after that
+height is invalid. This is a chain rule. A node from before it cannot read such a transaction,
+and stops following the chain at the first block that has one. Every validator of a network
+must upgrade **before** wallets that set expiry are used on it. Transactions without expiry are
+encoded exactly as before.
 
 ## What a node does not do yet
 

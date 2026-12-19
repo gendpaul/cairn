@@ -537,5 +537,96 @@ class TestMinimumFee(unittest.TestCase):                          # V-068 residu
             with self.assertRaises(NodeError): min_fee_setting({"min_fee_per_byte": bad})
 
 
+class TestExpiry(unittest.TestCase):                              # V-091
+    def _tx(self, exp, nonce=1, chain=None, amount=5):
+        return sign_tx(reg, Tx(K[1][0], OUT[0], amount, nonce, 0, SUITE, K[1][1], exp=exp), K[1][2], chain)
+
+    def test_chain_rule(self):
+        from .consensus_min import apply_tx, overlay, execute_block, verify_tx
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d); t = self._tx(10)
+            self.assertTrue(verify_tx(reg, t))
+            apply_tx(reg, overlay(n.state), t, 10, K[0][0])                   # the last block allowed
+            with self.assertRaises(ValueError) as e: apply_tx(reg, overlay(n.state), t, 11, K[0][0])
+            self.assertIn("expired", str(e.exception))
+            with self.assertRaises(ValueError):                                # a block carrying it is invalid
+                execute_block(reg, overlay(n.state), Block(11, b"", K[0][0], 0, [t]), {K[0][0]})
+            execute_block(reg, overlay(n.state), Block(10, b"", K[0][0], 0, [t]), {K[0][0]})
+            apply_tx(reg, overlay(n.state), self._tx(0), 10**9, K[0][0])      # 0: no limit, as before
+
+    def test_signed_and_one_encoding(self):
+        from .consensus_min import verify_tx
+        t = self._tx(10)
+        later = Tx(t.frm, t.to, t.amount, t.nonce, t.fee, t.suite_id, t.pubkey, t.sig, exp=10**9)
+        self.assertFalse(verify_tx(reg, later), "nobody can extend the limit")
+        gone = Tx(t.frm, t.to, t.amount, t.nonce, t.fee, t.suite_id, t.pubkey, t.sig)
+        self.assertFalse(verify_tx(reg, gone), "or remove it")
+        d = tx_to_dict(t); self.assertEqual(d["exp"], 10); self.assertEqual(tx_from_dict(d), t)
+        self.assertNotIn("exp", tx_to_dict(self._tx(0)), "earlier encodings (and block ids) are unchanged")
+        for bad in (0, -1, "10", True, 1.5):
+            with self.assertRaises(ValueError): tx_from_dict(dict(d, exp=bad))
+
+    def test_pool(self):
+        async def go():
+            with tempfile.TemporaryDirectory() as d:
+                n = _node(d); cv, peer = _cv(n)
+                self.assertEqual(Mempool().precheck(self._tx(3), n.state, 5), "expired")
+                self.assertIsNone(Mempool().precheck(self._tx(5), n.state, 5))
+                h = 6; n.height = lambda: h - 1              # a chain at height 5
+                await cv._on_msg(*_msg(self._tx(h - 1, chain=n.chain_id)))
+                self.assertEqual(cv.stats.get("tx_refused_expired"), 1); self.assertEqual(len(cv.mempool), 0)
+                await cv._on_msg(*_msg(self._tx(h, chain=n.chain_id)))
+                self.assertEqual(len(cv.mempool), 1, "still includable in the next block")
+                self.assertEqual(cv.mempool.drop_expired(h), 0)
+                self.assertEqual(cv.mempool.drop_expired(h + 1), 1)
+        asyncio.run(go())
+
+    def test_proposer_leaves_expired_out(self):
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d); cv, _peer = _cv(n)
+            n.height = lambda: 5                                # a chain at height 5
+            t = self._tx(5, chain=n.chain_id)                   # valid up to the current block only
+            cv.mempool[(t.frm, t.nonce)] = t
+            self.assertEqual(cv._select_txs(), [])
+            self.assertEqual(cv.stats.get("tx_skipped_invalid"), 1)
+
+
+class TestAddressPoisoning(unittest.TestCase):                    # V-090
+    def test_look_alikes(self):
+        from .wallet_core import looks_alike
+        from .crypto_core import address
+        a = "crn1qqq" + "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz"
+        def mod(i, c="q"): return a[:i] + c + a[i + 1:]
+        self.assertTrue(looks_alike(a, mod(30)), "same start and end, different middle")
+        self.assertTrue(looks_alike(a, mod(7 + 6)), "first 6 of the body equal")
+        self.assertTrue(looks_alike(a, mod(len(a) - 7)), "last 6 equal")
+        self.assertFalse(looks_alike(a, a))
+        self.assertFalse(looks_alike(a, mod(8, "z")[:-1] + "q"), "only 1 + 0 characters in common")
+        rand = [address(SUITE, os.urandom(1312)) for _ in range(400)]
+        hits = sum(looks_alike(x, y) for i, x in enumerate(rand) for y in rand[i + 1:])
+        self.assertEqual(hits, 0, "unrelated addresses are not flagged")
+
+    def test_check_group_is_random_and_in_the_middle(self):
+        from . import wallet_core as WC
+        seen = set()
+        for _ in range(300):
+            p = WC.Prepared("transfer", OUT[0], 1, 0, 1, check_at=WC.RETYPE * WC.secrets.choice(WC.CHECK_GROUPS))
+            self.assertTrue(8 <= p.check_at <= 48); self.assertEqual(len(p.check_chars()), 8)
+            self.assertNotEqual(p.check_chars(), OUT[0][-8:])
+            seen.add(p.check_at)
+        self.assertEqual(seen, {8, 16, 24, 32, 40, 48})
+
+    def test_zero_amount_to_others_not_relayed(self):
+        async def go():
+            with tempfile.TemporaryDirectory() as d:
+                n = _node(d); cv, peer = _cv(n)
+                await cv._on_msg(*_msg(_pay(K[1], OUT[0], 0, 1, n.chain_id, fee=10)))
+                self.assertEqual(cv.stats.get("tx_refused_zero_amount_transfer"), 1)
+                self.assertEqual(_relayed(peer), 0)
+                await cv._on_msg(*_msg(_pay(K[1], K[1][0], 0, 1, n.chain_id, fee=10)))
+                self.assertEqual(len(cv.mempool), 1, "to yourself (a cancel) is still fine")
+        asyncio.run(go())
+
+
 if __name__ == "__main__":
     unittest.main()

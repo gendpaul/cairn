@@ -25,6 +25,8 @@ node's encrypted, authenticated connection (TLS 1.3 + the ML-DSA greeting that o
   --net NAME       network name the node must be on (default: accept the node's and print it)
   --node-id crn1…  identity the node must prove (default: accept any and print it)
   --plain          unencrypted legacy connection, for local test nodes run without TLS only
+  --expires N      the transaction is valid for the next N blocks only (default: about an hour of
+                   blocks; 0 = never expires, not recommended: an unincluded copy stays valid)
 The wallet greets the node with a throwaway key made for that one connection, never the account key.
 It reports a submission only after the node has proved its identity and admitted the connection; the
 node then relays the transaction. Inclusion in a block is NOT confirmed: check with `balance`.
@@ -163,6 +165,19 @@ def cmd_balance(ks, node_db):
 
 # how transactions reach a node; set from the command line by main()
 CONN = {"mode": "tls", "net": None, "node_id": None}
+TXOPT = {"expires": None, "interval": None}     # --expires BLOCKS; the network's block interval, if known
+
+# V-091: a signed transaction is valid only until a block height written into it and signed, so one
+# that was never included (or that a wallet "cancelled") cannot be broadcast and included later.
+EXPIRY_S = 3600                 # default lifetime: about an hour of blocks
+DEFAULT_INTERVAL_S = 5.0        # when the network's block interval is not known
+
+
+def expiry_blocks(interval=None) -> int:
+    """How many blocks a new transaction stays valid by default: about EXPIRY_S of blocks."""
+    import math
+    iv = interval if isinstance(interval, (int, float)) and interval > 0 else DEFAULT_INTERVAL_S
+    return max(60, min(100_000, math.ceil(EXPIRY_S / iv)))
 WALLET_SW = "cairn-wallet"
 FRAME_MAX = 8_000_000            # a node's own frame limit
 
@@ -332,8 +347,9 @@ def _build(ks, node_db, kind, to, amount, fee):
         frm = d["address"]
         if kind != "transfer" and n.admission is None:
             print(f"this chain has no on-chain validator admission: '{kind}' is not available"); sys.exit(1)
+        life = expiry_blocks(TXOPT["interval"]) if TXOPT["expires"] is None else TXOPT["expires"]
         tx = Tx(frm, frm if to is None else to, amount, n.state.nonce(frm) + 1, fee, SUITE,
-                bytes.fromhex(d["pubkey"]), kind=kind)
+                bytes.fromhex(d["pubkey"]), kind=kind, exp=n.height() + life if life else 0)
         try:
             apply_tx(reg, overlay(n.state), tx, n.height() + 1, "crn1-fee-check", n.admission)
         except Exception as e:
@@ -345,6 +361,12 @@ def _build(ks, node_db, kind, to, amount, fee):
     except ValueError as e: print("not submitted:", e); sys.exit(1)
     return sign_tx(reg, tx, sk, chain)
 
+def _expiry_note(tx):
+    if not tx.exp:
+        return "it never expires: until it is included or its nonce is used, anyone holding a copy can submit it"
+    return (f"valid until block {tx.exp}: if no block includes it by then, it can never be included, "
+            "and you can send it again")
+
 def cmd_send(ks, node_db, to, amount, fee, host="127.0.0.1", port=7200):
     tx = _build(ks, node_db, "transfer", to, amount, fee)
     info = _submit(tx, host, port)
@@ -352,24 +374,28 @@ def cmd_send(ks, node_db, to, amount, fee, host="127.0.0.1", port=7200):
     print(f"submitted TESTNET tx: {tx.amount:,} peb {tx.frm[:12]}… -> {to[:12]}…  nonce={tx.nonce} fee={tx.fee}")
     print(_delivered(info, host, port))
     print("not yet in a block: confirm with `balance` after the next blocks")
+    print(_expiry_note(tx))
 
 def cmd_bond(ks, node_db, amount, fee, host="127.0.0.1", port=7200):
     tx = _build(ks, node_db, "bond", None, amount, fee); info = _submit(tx, host, port)
     print(BANNER); print(_delivered(info, host, port))
     print(f"submitted bond of {tx.amount:,} peb (nonce {tx.nonce}, fee {tx.fee}) to {host}:{port}")
     print("you become a candidate; the chain decides at the next epoch boundary. Check with `stake`.")
+    print(_expiry_note(tx))
 
 def cmd_unbond(ks, node_db, amount, fee, host="127.0.0.1", port=7200):
     tx = _build(ks, node_db, "unbond", None, amount, fee); info = _submit(tx, host, port)
     print(BANNER); print(_delivered(info, host, port))
     print(f"submitted unbond of {tx.amount:,} peb (nonce {tx.nonce}, fee {tx.fee}) to {host}:{port}")
     print("it stays slashable and returns to your balance after the unbonding delay. Check with `stake`.")
+    print(_expiry_note(tx))
 
 def cmd_unjail(ks, node_db, fee, host="127.0.0.1", port=7200):
     tx = _build(ks, node_db, "unjail", None, 0, fee); info = _submit(tx, host, port)
     print(BANNER); print(_delivered(info, host, port))
     print(f"submitted unjail (nonce {tx.nonce}, fee {tx.fee}) to {host}:{port}")
     print("you become a candidate again; the chain decides at the next epoch boundary.")
+    print(_expiry_note(tx))
 
 def stake_status(n, addr) -> dict:
     """Everything the chain records about `addr` as a (would-be) validator."""
@@ -479,6 +505,11 @@ def _take_options(a):
     for x in it:
         k, eq, v = x.partition("=")
         if x == "--plain": CONN["mode"] = "plain"
+        elif k == "--expires":
+            v = v if eq else next(it, None)
+            try: TXOPT["expires"] = int(v); assert TXOPT["expires"] >= 0
+            except (TypeError, ValueError, AssertionError):
+                print("--expires needs a number of blocks (0: never expires)"); sys.exit(1)
         elif k in ("--net", "--node-id"):
             v = v if eq else next(it, None)
             if not v: print(f"{k} needs a value"); sys.exit(1)
@@ -502,6 +533,10 @@ def _use_datadir(a):
         return a
     d = a[2]; a = list(a); a[2] = os.path.join(d, "chain.db")
     if not os.path.exists(a[2]): print(f"{d} has no chain yet: run the node first"); sys.exit(1)
+    try:
+        with open(os.path.join(d, "network.json")) as f: TXOPT["interval"] = json.load(f).get("block_interval")
+    except (OSError, ValueError, AttributeError):
+        pass
     if a[0] in _SUBMIT_ARGS and len(a) == _SUBMIT_ARGS[a[0]] and CONN["mode"] == "tls":
         try:
             with open(os.path.join(d, "config.json")) as f: port = json.load(f)["listen"][1]

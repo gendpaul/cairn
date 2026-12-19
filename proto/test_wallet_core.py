@@ -21,6 +21,7 @@ from . import wallet, wallet_core as WC
 from .crypto_core import address
 from .evidence import SUITE
 from .monetary import PEB
+from .p2p import tx_from_dict
 from .test_cairn_node import ENV, ROOT, PW, keyfile, network, free_ports, py
 
 reg = wallet.reg
@@ -235,22 +236,28 @@ class TestLive(unittest.TestCase):
 
                 # an address the chain has never seen needs the user's explicit confirmation
                 p = s.prepare("transfer", unknown, "1.5")
-                self.assertTrue(p.confirm_unknown); self.assertIn("type its last 8 characters", " ".join(p.warnings))
+                self.assertTrue(p.confirm_unknown); self.assertIn(f"type its {p.check_label()}", " ".join(p.warnings))
+                self.assertTrue(8 <= p.check_at <= 48, "V-090: a group from the middle, not the ground ends")
+                self.assertEqual(p.exp, s.overview()["chain"]["height"] + s.expiry_blocks(), "V-091: about an hour")
                 with self.assertRaises(WC.WalletError) as e: s.submit(p, GOOD_PW)
-                self.assertIn("Type the last 8 characters", str(e.exception))
-                wrong_end = ("q" if unknown[-1] != "q" else "p") + unknown[-7:]
+                self.assertIn(f"Type {p.check_label()}", str(e.exception))
+                c = p.check_chars(); wrong_end = ("q" if c[0] != "q" else "p") + c[1:]
+                with self.assertRaises(WC.WalletError) as e: s.submit(p, GOOD_PW, retyped=unknown[-8:] if
+                                                                      unknown[-8:] != c else wrong_end)
+                self.assertIn("do not match this address", str(e.exception), "the last 8 are no longer what counts")
                 with self.assertRaises(WC.WalletError) as e: s.submit(p, GOOD_PW, retyped=wrong_end)
                 self.assertIn("do not match this address", str(e.exception))
-                with self.assertRaises(WC.WalletError) as e: s.submit(p, "wrong password!!", retyped=unknown[-8:])
+                with self.assertRaises(WC.WalletError) as e: s.submit(p, "wrong password!!", retyped=c)
                 self.assertEqual(str(e.exception), "Wrong password.")
                 real_send = s._send; s._send = lambda rec: None    # hold the first back: still pending
-                r1 = s.submit(p, GOOD_PW, retyped=" " + unknown[-8:].upper()); s._send = real_send
+                r1 = s.submit(p, GOOD_PW, retyped=" " + c.upper()); s._send = real_send
+                self.assertEqual(r1["tx"]["exp"], p.exp, "the expiry is signed into the transaction")
                 p2 = s.prepare("transfer", friend, "2")            # known to the chain, but never paid by us
                 self.assertTrue(p2.confirm_unknown); self.assertIsNone(p2.last_sent)
                 self.assertIn("This wallet has never sent to this address", " ".join(p2.warnings))
                 self.assertIn("1 earlier transaction(s) still pending", " ".join(p2.warnings))
                 with self.assertRaises(WC.WalletError): s.submit(p2, GOOD_PW)
-                r2 = s.submit(p2, GOOD_PW, retyped=friend[-8:])
+                r2 = s.submit(p2, GOOD_PW, retyped=p2.check_chars())
                 p2b = s.prepare("transfer", friend, "0.01")        # a payment on its way counts as paid before
                 self.assertFalse(p2b.confirm_unknown); self.assertAlmostEqual(p2b.last_sent, r2["created"], delta=1)
                 self.assertEqual((r1["nonce"], r2["nonce"]), (1, 2), "pending-aware nonces")
@@ -284,6 +291,21 @@ class TestLive(unittest.TestCase):
                      90, "the incoming payment appears")
                 self.assertEqual(next(x for x in s.overview()["history"] if x["dir"] == "in")["counterparty"], vk["addr"])
                 self.assertTrue(s.prepare("transfer", vk["addr"], "1").confirm_unknown, "being paid by an address is not paying it")
+
+                # V-090: a tiny payment is flagged; an address resembling one in the history is a danger
+                bait = sign_tx(reg, Tx(vk["addr"], me, 1000, vnonce + 2, FEE, SUITE, bytes.fromhex(vk["pk"])),
+                               bytes.fromhex(vk["sk"]), cid)
+                asyncio.run(wallet.submit_open(bait, "127.0.0.1", ports[0], net["network"], vk["addr"]))
+                wait(lambda: any(x["dir"] == "in" and x["amount"] == 1000 for x in s.overview()["history"]),
+                     90, "the tiny payment appears")
+                tiny = next(x for x in s.overview()["history"] if x["dir"] == "in" and x["amount"] == 1000)
+                self.assertTrue(tiny.get("dust")); self.assertIn("address-poisoning", tiny["status"])
+                real_alike = WC.looks_alike
+                WC.looks_alike = lambda a, b: {a, b} == {friend, unknown}    # stand-in for a ground look-alike
+                try: pa = s.prepare("transfer", unknown, "1")
+                finally: WC.looks_alike = real_alike
+                self.assertEqual(pa.lookalikes, [friend]); self.assertTrue(pa.confirm_unknown)
+                self.assertIn("DANGER", " ".join(pa.warnings))
                 pf = s.prepare("transfer", friend, "1")
                 self.assertFalse(pf.confirm_unknown); self.assertIsNotNone(pf.last_sent)
 
@@ -301,7 +323,7 @@ class TestLive(unittest.TestCase):
                 r5 = s.submit(s.prepare("transfer", friend, "0.75"), GOOD_PW)
                 self.assertEqual(r5["nonce"], r4["nonce"])
                 wait(lambda: (entry(r5["id"]) or {}).get("status") == "finalized", 90, "the replacement is finalized")
-                self.assertTrue(entry(r4["id"])["status"].startswith("cancelled"))
+                self.assertTrue(entry(r4["id"])["status"].startswith("cancelled: replaced"), entry(r4["id"]))
 
                 # a pending transaction overtaken by another one with the same nonce (sent elsewhere)
                 s._send = lambda rec: None
@@ -316,6 +338,22 @@ class TestLive(unittest.TestCase):
                 wait(lambda: not s.overview()["pending"], 90, "the other transaction is finalized")
                 self.assertTrue(any(x["id"] == r6["id"] and x["status"].startswith("replaced") for x in s.overview()["history"]))
 
+                # V-091: a transaction never included expires, and a copy broadcast later is refused
+                real_exp = s.expiry_blocks; s.expiry_blocks = lambda: 3
+                WC.RESEND_AFTER = 1e9; s._send = lambda rec: None
+                r7 = s.submit(s.prepare("transfer", friend, "0.2"), GOOD_PW)
+                s._send = real_send; s.expiry_blocks = real_exp
+                self.assertEqual(r7["nonce"], 6)
+                wait(lambda: (entry(r7["id"]) or {}).get("status", "").startswith("expired"), 90, "it expires")
+                self.assertEqual(s.overview()["pending"], [])
+                asyncio.run(wallet.submit_open(tx_from_dict(r7["tx"]), "127.0.0.1", ports[0], net["network"],
+                                               vs[0][1]))
+                h7 = s.overview()["chain"]["finalized"]
+                wait(lambda: s.overview()["chain"]["finalized"] >= h7 + 4, 60, "blocks after the late copy")
+                self.assertEqual(s.overview()["chain"]["nonce"], 5, "the late copy was not included")
+                p8 = s.prepare("transfer", friend, "0.2")
+                self.assertEqual(p8.nonce, 6, "its nonce is free again")
+
                 # stopping the node: nothing can be sent, and it stops cleanly
                 s.node.stop()
                 self.assertEqual(s.node.p.returncode, 0)
@@ -326,7 +364,7 @@ class TestLive(unittest.TestCase):
                 with WC.ChainView(s.chain_db) as v:
                     self.assertEqual(v.account(me)["nonce"], 5, "1, 2, 3, then 4 (r5 reused r4's) and 5 (the other one)")
                     self.assertEqual(v.account(me)["bal"], 1000 * PEB - 350_000_000 + 3 * PEB - 25_000_000 - 75_000_000 - 40_000_000
-                                     - 5 * FEE, "fees for r1, r2, r3, r5 and the other one")
+                                     - 5 * FEE + 1000, "fees for r1, r2, r3, r5 and the other one; the tiny payment")
             finally:
                 WC.RESEND_AFTER = WC_RESEND
                 if s.node: s.node.stop()

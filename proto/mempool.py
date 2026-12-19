@@ -124,8 +124,10 @@ class Mempool(dict):
         super().clear(); self._t.clear(); self._by.clear(); self._repl.clear(); self._ends.clear()
 
     # ---- admission
-    def precheck(self, tx, state) -> str | None:
-        """Checks that need no signature work. None, or the reason to refuse."""
+    def precheck(self, tx, state, height=None) -> str | None:
+        """Checks that need no signature work. None, or the reason to refuse. `height`: the next block's
+        height, for the expiry check (V-091)."""
+        if height is not None and tx.exp and tx.exp < height: return "expired"
         cur = state.nonce(tx.frm)
         if tx.nonce <= cur: return "stale"                         # V-060: that nonce is used already
         if tx.nonce > cur + self.NONCE_WINDOW: return "nonce_too_far"
@@ -135,17 +137,19 @@ class Mempool(dict):
         if cost > bal: return "insufficient_balance"
         if cost == 0 and bal == 0 and _stake(state, tx.frm) == 0:
             return "zero_cost_unfunded"                            # V-068: free spam from empty keys
+        if tx.amount == 0 and tx.to != tx.frm and getattr(tx, "kind", "transfer") == "transfer":
+            return "zero_amount_transfer"                          # V-090: address-poisoning bait
         return None
 
     def _refusal_key(self, tx):
         return (tx.frm, tx.nonce, tx.fee, hashlib.sha256(tx.sig).digest()[:16])
 
-    def admit(self, tx, state, now=None) -> str:
+    def admit(self, tx, state, now=None, height=None) -> str:
         """Add `tx` (signature already verified) if it can be included soon. Returns "added" or
         "replaced" (relay it), or the reason it was refused (do not relay it)."""
         now = time.monotonic() if now is None else now
         k = (tx.frm, tx.nonce)
-        why = self.precheck(tx, state)
+        why = self.precheck(tx, state, height)
         if why: return why
         rk = self._refusal_key(tx)
         if self._refused.get(rk, 0) > now:
@@ -207,6 +211,12 @@ class Mempool(dict):
             for n in [n for n in ns if n <= cur]:
                 del self[(frm, n)]; gone += 1
         return gone
+
+    def drop_expired(self, height) -> int:
+        """Drop transactions that can no longer be included from block `height` on (V-091)."""
+        old = [k for k, t in self.items() if t.exp and t.exp < height]
+        for k in old: del self[k]
+        return len(old)
 
     def expire(self, now=None) -> int:
         now = time.monotonic() if now is None else now

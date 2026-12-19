@@ -34,13 +34,15 @@ def tx_to_dict(t: Tx):
          "suite": t.suite_id, "pk": t.pubkey.hex(), "sig": t.sig.hex()}
     if t.kind != "transfer":
         d["kind"] = t.kind       # omitted for transfers: RC2 block ids are unchanged
+    if t.exp:
+        d["exp"] = t.exp         # V-091; omitted when there is no limit (earlier encodings unchanged)
     return d
 # V-064: everything decoded from a peer is type-checked here. Python treats True as 1, so a tx with
 # "suite": true passed its signature check and then made every proposer's block encoding raise; a
 # string where a number belongs did the same further in. Decoders accept exactly the types the
 # encoders produce, lowercase hex only, and no unknown fields; anything else is a ValueError.
 _TX_REQ = frozenset(("frm", "to", "amount", "nonce", "fee", "suite", "pk", "sig"))
-_TX_KEYS = _TX_REQ | {"kind"}
+_TX_KEYS = _TX_REQ | {"kind", "exp"}
 _BLK_REQ = frozenset(("height", "parent", "proposer", "reward", "txs", "new_root"))
 _BLK_KEYS = _BLK_REQ | {"commit", "evidence"}
 U64 = (1 << 64) - 1
@@ -70,7 +72,13 @@ def tx_from_dict(d):
     return Tx(wire_str(d["frm"], "tx frm"), wire_str(d["to"], "tx to"), wire_uint(d["amount"], "tx amount"),
               wire_uint(d["nonce"], "tx nonce"), wire_uint(d["fee"], "tx fee"),
               wire_uint(d["suite"], "tx suite", 0xFFFF), wire_hex(d["pk"], "tx pk", 8192),
-              wire_hex(d["sig"], "tx sig", 32768), wire_str(d.get("kind", "transfer"), "tx kind", 16))
+              wire_hex(d["sig"], "tx sig", 32768), wire_str(d.get("kind", "transfer"), "tx kind", 16),
+              _tx_exp(d))
+def _tx_exp(d):
+    if "exp" not in d: return 0
+    v = wire_uint(d["exp"], "tx exp")
+    if v == 0: raise ValueError("tx exp: 0 is written by leaving the field out")   # one encoding per tx
+    return v
 def block_to_dict(b: Block):
     d = {"height": b.height, "parent": b.parent_root.hex(), "proposer": b.proposer,
          "reward": b.reward, "txs": [tx_to_dict(t) for t in b.txs], "new_root": b.new_root.hex()}
