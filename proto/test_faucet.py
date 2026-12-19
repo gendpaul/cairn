@@ -8,7 +8,7 @@ survive a restart, the empty-faucet stop, an unreachable node (nothing recorded)
 (consecutive nonces) and resending grants the chain has not taken. The HTTP layer is tested on a real
 socket. A live test runs four TLS validators and claims grants over HTTP until they are finalized.
 """
-import asyncio, json, os, socket, tempfile, threading, unittest, urllib.error, urllib.request
+import asyncio, json, os, socket, tempfile, threading, time, unittest, urllib.error, urllib.request
 from . import faucet as F
 from . import transport as T
 from . import wallet
@@ -153,6 +153,28 @@ class TestGrants(Base):
 
 
 class TestHTTP(Base):
+    def test_idle_connections_cannot_exhaust_the_faucet(self):
+        """V-096: idle connections time out, and past MAX_CONN extra ones are closed, not queued."""
+        import socket
+        f = self.make(listen=["127.0.0.1", free_port()])
+        old = (F.BoundedServer.MAX_CONN, )
+        F.BoundedServer.MAX_CONN = 8
+        try:
+            srv = F.serve(f); srv.RequestHandlerClass.timeout = 1.0
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = f.cfg["listen"][1]
+            idle = [socket.create_connection(("127.0.0.1", port)) for _ in range(8)]
+            time.sleep(0.3)
+            extra = socket.create_connection(("127.0.0.1", port)); extra.settimeout(3)
+            self.assertEqual(extra.recv(10), b"", "over the cap: closed at once")
+            time.sleep(1.8)                                      # the idle ones time out ...
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/faucet/info", timeout=5) as r:
+                self.assertEqual(r.status, 200)                  # ... and service resumes
+            for c in idle + [extra]: c.close()
+            srv.shutdown(); srv.server_close()
+        finally:
+            F.BoundedServer.MAX_CONN = old[0]
+
     def test_http(self):
         f = self.make(allow_origin="https://cairn.example", listen=["127.0.0.1", free_port()])
         srv = F.serve(f); threading.Thread(target=srv.serve_forever, daemon=True).start()

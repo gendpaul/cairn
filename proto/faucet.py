@@ -239,6 +239,7 @@ def make_handler(f: Faucet):
 
     class H(BaseHTTPRequestHandler):
         server_version = "cairn-faucet"; sys_version = ""
+        timeout = 10                                     # V-096: s per socket read/write (no slow clients)
 
         def log_message(self, *a): pass                  # no access log: addresses and IPs stay out of logs
 
@@ -300,10 +301,30 @@ def make_handler(f: Faucet):
     return H
 
 
+class BoundedServer(ThreadingHTTPServer):
+    """V-096: at most MAX_CONN requests at once; more are closed at once instead of each getting a
+    thread (a few hundred idle connections used to tie up the faucet)."""
+    MAX_CONN = 64
+    daemon_threads = True
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k); self._slots = threading.BoundedSemaphore(self.MAX_CONN)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request); return
+        try: super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release(); raise
+
+    def process_request_thread(self, request, client_address):
+        try: super().process_request_thread(request, client_address)
+        finally: self._slots.release()
+
+
 def serve(f: Faucet) -> ThreadingHTTPServer:
     host, port = f.cfg["listen"]
-    srv = ThreadingHTTPServer((host, int(port)), make_handler(f)); srv.daemon_threads = True
-    return srv
+    return BoundedServer((host, int(port)), make_handler(f))
 
 
 def main(argv):
@@ -312,7 +333,7 @@ def main(argv):
     ks = wallet._load(cfg["keystore"])            # address in the current (checksummed) form
     pw = os.environ.get("CAIRN_FAUCET_PW") or getpass.getpass("faucet keystore password: ")
     try:
-        sk = wallet._decrypt(ks["enc_sk"], pw)
+        sk = wallet.unlock_sk(ks, pw)              # V-093: the key must match the file's public key
     except Exception:
         print("wrong password or corrupt keystore"); sys.exit(1)
     f = Faucet(cfg, sk, ks, ChainView(cfg["node_db"]))

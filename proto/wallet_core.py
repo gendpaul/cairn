@@ -81,6 +81,12 @@ def parse_crn(text: str, what: str = "amount", allow_zero: bool = False) -> int:
     return peb
 
 
+def plain_crn(peb: int) -> str:
+    """Pebbles as text parse_crn reads back exactly: no thousands separators, no unit."""
+    peb = int(peb); frac = f"{peb % PEB:08d}".rstrip("0")
+    return f"{peb // PEB}" + ("." + frac if frac else "")
+
+
 def format_crn(peb: int, unit: bool = True) -> str:
     sign = "-" if peb < 0 else ""; peb = abs(int(peb))
     s = f"{peb // PEB:,}"
@@ -145,6 +151,18 @@ def write_new_file(path: str, data: bytes):
             os.link(tmp, path)                       # fails if `path` appeared meanwhile: never overwrites
         except FileExistsError:
             raise WalletError(f"{path} already exists; choose another name.")
+        except OSError:
+            # V-088: FAT32/exFAT (most USB sticks) have no hard links. Create the file exclusively
+            # instead (still never overwrites); callers read it back to check it.
+            try: fd2 = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError: raise WalletError(f"{path} already exists; choose another name.")
+            try:
+                with os.fdopen(fd2, "wb") as f:
+                    f.write(data); f.flush(); os.fsync(f.fileno())
+            except BaseException:
+                try: os.unlink(path)
+                except OSError: pass
+                raise
         _fsync_dir(d)
     finally:
         try: os.unlink(tmp)
@@ -316,10 +334,32 @@ def free_port() -> int:
 
 def _pid_alive(pid) -> bool:
     if not pid: return False
+    if os.name == "nt":                     # V-097: on Windows os.kill(pid, 0) TERMINATES the process
+        return _pid_alive_windows(pid)
     try: os.kill(int(pid), 0); return True
     except ProcessLookupError: return False
     except PermissionError: return True
     except (OSError, ValueError): return False
+
+
+def _pid_alive_windows(pid) -> bool:
+    """Ask Windows whether the process exists, without touching it (query rights only)."""
+    import ctypes
+    from ctypes import wintypes
+    try: pid = int(pid)
+    except (TypeError, ValueError): return False
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    h = k32.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ctypes.get_last_error() == 5           # access denied: it exists, owned by someone else
+    try:
+        code = wintypes.DWORD()
+        ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+        return bool(ok) and code.value == 259          # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(h)
 
 
 class NodeProcess:
@@ -580,8 +620,8 @@ class WalletService:
             if r != p.to[-RETYPE:]:
                 raise WalletError(f"The last {RETYPE} characters you typed do not match this address. "
                                   "Check that this is the address you were given.")
-        again = self.prepare(p.kind, p.to, format_crn(p.amount, False) if p.kind != "unjail" else "0",
-                             format_crn(p.fee, False))
+        again = self.prepare(p.kind, p.to, plain_crn(p.amount) if p.kind != "unjail" else "0",
+                             plain_crn(p.fee))   # V-098: no thousands separators (parse_crn refuses commas)
         if (again.nonce, again.amount, again.fee, again.to) != (p.nonce, p.amount, p.fee, p.to):
             raise WalletError("Something changed since you reviewed this transaction. Review it again.")
         sk = unlock(self.ks, pw)

@@ -157,6 +157,7 @@ class Engine:
         """`valid`: the block-validity predicate valid(v) evaluated by the caller (V-052). An
         invalid proposal is still recorded (equivocation detection) but is never prevoted."""
         if p.height != self.height: return
+        if type(p.round) is not int or p.round < 0 or type(p.valid_round) is not int: return   # V-064
         if p.proposer != self.proposer(p.round): return          # wrong proposer -> ignore
         if p.round in self.proposals and self.proposals[p.round].block_hash != p.block_hash:
             self.equivocations.append(("proposer", p.proposer, p.round, self.proposals[p.round].block_hash, p.block_hash))
@@ -227,6 +228,7 @@ class Engine:
 
     def on_vote(self, v: Vote):
         if v.height != self.height: return
+        if type(v.round) is not int or v.round < 0: return   # V-064: a non-integer round broke every tally
         store = self.prevotes if v.step == PREVOTE else self.precommits
         if not self._record(store, v): return
         if v.round > self.round:

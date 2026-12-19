@@ -117,6 +117,8 @@ class Node:
         total = sum(bal + stake for _, bal, stake in allocations)
         monetary.validate_genesis_supply(total)          # V-010: genesis <= cap
         for addr, bal, stake in allocations:
+            if not (type(bal) is int and type(stake) is int and bal >= 0 and stake >= 0):   # V-082
+                raise ValueError(f"genesis allocation for {addr}: balance and stake must be integers >= 0")
             self.state.credit_genesis(addr, bal, stake)
         if self.state.supply() != total:
             raise ValueError("genesis supply accounting mismatch")

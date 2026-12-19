@@ -50,3 +50,8 @@ audit/
 # PQ benchmark venv (local, do not track)
 .pqbench_venv/
 audit/acvp_vectors/
+
+# ---- wallet files (V-087): never publish, even though they are encrypted ----
+cairn-wallet-backup-*.json
+*.keystore.json
+wallet.json

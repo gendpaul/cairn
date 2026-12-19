@@ -55,7 +55,8 @@ KDFS = {"scrypt-n16384-r8-p1": 2**14,      # 16 MiB: the command-line wallet's k
         "scrypt-n32768-r8-p1": 2**14,      # mislabelled: keystores written before 2026-12-17 carry this
                                            # label but were derived with n=2^14 (the label was wrong)
         "scrypt-n131072-r8-p1": 2**17}     # 128 MiB: the desktop wallet's keystores (proto.wallet_core)
-KDF_DEFAULT = "scrypt-n16384-r8-p1"
+KDF_DEFAULT = "scrypt-n16384-r8-p1"     # what a keystore WITHOUT a "kdf" field was written with
+KDF_NEW = "scrypt-n131072-r8-p1"        # V-086: new command-line keystores, as strong as the desktop wallet's
 
 def _kdf(pw: bytes, salt: bytes, n: int = 2**14) -> bytes:
     # r=8, p=1; explicit maxmem so OpenSSL doesn't reject it
@@ -72,12 +73,32 @@ def _decrypt(enc: dict, pw: str) -> bytes:
     key = _kdf(pw.encode(), bytes.fromhex(enc["salt"]), KDFS[kdf])
     return AESGCM(key).decrypt(bytes.fromhex(enc["nonce"]), bytes.fromhex(enc["ct"]), None)
 
+def key_matches(pk: bytes, sk: bytes) -> bool:
+    """V-093: the decrypted key really belongs to the public key (and so the address) in the file. The
+    file's other fields are not encrypted; without this check an edited file could pair this key with
+    another address."""
+    probe = os.urandom(32)
+    try: return reg.verify(SUITE, "keycheck", pk, probe, reg.sign(SUITE, "keycheck", sk, probe))
+    except Exception: return False
+
+def unlock_sk(d: dict, pw: str) -> bytes:
+    sk = _decrypt(d["enc_sk"], pw)
+    if not key_matches(bytes.fromhex(d["pubkey"]), sk):
+        raise ValueError("the keystore's key does not belong to its public key: the file was altered")
+    return sk
+
 def _getpw(confirm=False):
     if os.environ.get("CAIRN_WALLET_PW"):          # for scripted/test use
-        return os.environ["CAIRN_WALLET_PW"]
+        pw = os.environ["CAIRN_WALLET_PW"]
+        if confirm and len(pw) < 12:
+            print("warning: CAIRN_WALLET_PW is shorter than 12 characters; fine for tests, not for real keys",
+                  file=sys.stderr)
+        return pw
     pw = getpass.getpass("keystore password: ")
-    if confirm and pw != getpass.getpass("confirm password: "):
-        print("passwords differ"); sys.exit(1)
+    if confirm:
+        from .wallet_core import check_new_password, WalletError
+        try: check_new_password(pw, getpass.getpass("confirm password: "))   # V-086
+        except WalletError as e: print(e); sys.exit(1)
     return pw
 
 def cmd_new(ks):
@@ -86,9 +107,14 @@ def cmd_new(ks):
     pk, sk = reg.get(SUITE).keygen()
     addr = address(SUITE, pk)
     data = {"network": NETWORK_ID.decode(), "suite": SUITE, "pubkey": pk.hex(),
-            "address": addr, "label": "TESTNET", "kdf": "scrypt-n16384-r8-p1", "enc_sk": _encrypt(sk, pw)}
-    json.dump(data, open(ks, "w"), indent=2)
+            "address": addr, "label": "TESTNET", "kdf": KDF_NEW, "enc_sk": _encrypt(sk, pw, KDF_NEW)}
+    _write_new(ks, json.dumps(data, indent=2).encode())     # V-086: owner-only, complete or not at all
     print(BANNER); print("created:", ks); print("address:", addr)
+
+def _write_new(path, data: bytes):
+    from .wallet_core import write_new_file, WalletError
+    try: write_new_file(path, data)
+    except WalletError as e: print(e); sys.exit(1)
 
 def _raw(ks):
     with open(ks) as f: return json.load(f)
@@ -204,7 +230,10 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> d
                   reg.verify(SUITE, "p2p", ppk, T.auth_transcript(net, fp, nonce, ph["n"], "s"),
                              bytes.fromhex(pa["sig"])))
         except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-            raise SubmitError("the node closed the connection during the greeting")
+            # The node checks our proof before giving its own (V-067). Our proof names the certificate
+            # we were shown, so a relay or interceptor between us makes the node refuse it here.
+            raise SubmitError("the node refused this connection's identity check (possible interception, "
+                              "or the node is overloaded): nothing sent")
         except (ValueError, KeyError, TypeError):
             ok = False
         if not ok:
@@ -291,7 +320,9 @@ def _build(ks, node_db, kind, to, amount, fee):
         chain = n.chain_id                 # V-058: signed into the tx on chains with admission
     finally:
         n.close()
-    return sign_tx(reg, tx, _decrypt(d["enc_sk"], _getpw()), chain)
+    try: sk = unlock_sk(d, _getpw())
+    except ValueError as e: print("not submitted:", e); sys.exit(1)
+    return sign_tx(reg, tx, sk, chain)
 
 def cmd_send(ks, node_db, to, amount, fee, host="127.0.0.1", port=7200):
     tx = _build(ks, node_db, "transfer", to, amount, fee)
@@ -409,13 +440,13 @@ def cmd_receipt(ks, node_db, out=None):
 
 def cmd_backup(ks, out):
     d = _raw(ks)
-    with open(out, "w") as f: json.dump(d, f, indent=2)
+    _write_new(out, json.dumps(d, indent=2).encode())       # V-086: never overwrites; owner-only
     print(BANNER); print("encrypted backup written:", out, "(same password required to restore)")
 
 def cmd_recover(ks):
     d = _load(ks); pw = _getpw()
     try:
-        sk = _decrypt(d["enc_sk"], pw)
+        sk = unlock_sk(d, pw)
         print(BANNER); print("recovery OK: password decrypts the key; address", d["address"],
                              "- sk length", len(sk), "bytes (not shown)")
     except Exception:

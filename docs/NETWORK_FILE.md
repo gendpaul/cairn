@@ -35,7 +35,7 @@ connect. Whoever launches a network publishes it; node operators pass it to
 | `block_interval` | target seconds between blocks |
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
 | `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults)) |
-| `seeds` | nodes new nodes connect to first; `id` is the node's identity |
+| `seeds` | nodes new nodes connect to first; `id` is the node's identity, and a node refuses a seed that cannot prove it |
 
 ### Stake locks
 

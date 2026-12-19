@@ -77,6 +77,40 @@ def strict_vote(m: dict) -> dict:
 
 def _is_int(x): return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
+# ---- V-064: shape of consensus messages as received, checked before any other use ----
+_HEXCH = frozenset("0123456789abcdef")
+def _hexs(x, maxlen): return type(x) is str and len(x) <= maxlen and not len(x) % 2 and _HEXCH.issuperset(x)
+def _u(x, hi=(1 << 63) - 1): return type(x) is int and 0 <= x <= hi
+def _s(x, maxlen=128): return type(x) is str and len(x) <= maxlen
+
+_VOTE_WIRE = frozenset(("t", "h", "r", "s", "b", "v", "pk", "sig", "again"))
+_PROP_WIRE = frozenset(("t", "r", "bid", "blk", "v", "vr", "pk", "sig", "qc", "qc_sigs"))
+_QC_WIRE = frozenset(("h", "r", "bh", "vset", "voters"))
+
+def wire_vote_ok(m) -> bool:
+    """A gossiped vote: integer height and round (a string round once broke every node's vote
+    tally, V-064), a known step, block id a hex string or null (NIL), lowercase hex key and signature."""
+    return (type(m) is dict and m.keys() <= _VOTE_WIRE and _u(m.get("h")) and _u(m.get("r"), 1 << 20) and m.get("s") in (PREVOTE, PRECOMMIT)
+            and (m.get("b") is None or _s(m.get("b"))) and _s(m.get("v"))
+            and _hexs(m.get("pk"), 8192) and _hexs(m.get("sig"), 32768)
+            and (m.get("again") is None or _u(m.get("again"), 1 << 20)))
+
+def wire_prop_ok(m) -> bool:
+    """A gossiped proposal's own fields (the block body is checked by p2p.block_from_dict)."""
+    if not (type(m) is dict and m.keys() <= _PROP_WIRE and type(m.get("blk")) is dict and _s(m.get("bid")) and _s(m.get("v"))
+            and _u(m.get("r"), 1 << 20) and _hexs(m.get("pk"), 8192) and _hexs(m.get("sig"), 32768)):
+        return False
+    vr = m.get("vr", -1)
+    if type(vr) is not int or not -1 <= vr < (1 << 20): return False
+    if "qc" in m:
+        qc, sigs = m["qc"], m.get("qc_sigs", [])
+        if not (type(qc) is dict and qc.keys() <= _QC_WIRE and _u(qc.get("h")) and _u(qc.get("r"), 1 << 20) and _s(qc.get("bh"))
+                and _s(qc.get("vset")) and type(qc.get("voters")) is list
+                and len(qc["voters"]) <= 4096 and all(_s(v) for v in qc["voters"])
+                and type(sigs) is list and len(sigs) <= 4096 and all(wire_vote_ok(sv) for sv in sigs)):
+            return False
+    return True
+
 def check_vote(reg, m, chain):
     """Raise unless `m` is a strict-form vote with a valid signature."""
     if not isinstance(m, dict) or tuple(sorted(m)) != tuple(sorted(VOTE_KEYS)):

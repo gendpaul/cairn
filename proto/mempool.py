@@ -17,7 +17,8 @@ It is a dict keyed by (sender, nonce) so existing code and tests that read it, o
 transactions into it directly, keep working; only `admit()` applies the checks.
 """
 from __future__ import annotations
-import time
+import hashlib, heapq, itertools, time
+from collections import OrderedDict
 
 KIND_COST_AMOUNT = ("transfer", "bond")     # kinds whose amount leaves the sender's balance
 
@@ -28,8 +29,13 @@ def tx_cost(tx) -> int:
 
 
 def same_tx(a, b) -> bool:
-    return (a.frm, a.to, a.amount, a.nonce, a.fee, a.kind, a.pubkey, a.sig) == \
-           (b.frm, b.to, b.amount, b.nonce, b.fee, b.kind, b.pubkey, b.sig)
+    return (a.frm, a.to, a.amount, a.nonce, a.fee, a.kind, a.suite_id, a.pubkey, a.sig) == \
+           (b.frm, b.to, b.amount, b.nonce, b.fee, b.kind, b.suite_id, b.pubkey, b.sig)
+
+
+def _stake(state, addr) -> int:
+    f = getattr(state, "stake", None)
+    return f(addr) if f is not None else 0
 
 
 class Mempool(dict):
@@ -37,25 +43,42 @@ class Mempool(dict):
     NONCE_WINDOW = 64           # a sender's nonces must lie in (chain nonce, chain nonce + 64]
     TTL = 1800.0                # s: a transaction not included by then is dropped (its sender may resend)
     MAX_REPLACEMENTS = 3        # times one (sender, nonce) may be replaced while it waits
+    REFUSED_TTL = 10.0          # s: V-069, a refused transaction sent again is refused from a memo
+    REFUSED_CAP = 50_000
+    EXPIRE_EVERY = 5.0          # s: V-069, the full expiry scan runs at most this often
 
     def __init__(self):
         super().__init__()
         self._t = {}            # key -> admission time (monotonic)
         self._by = {}           # sender -> set of nonces present
         self._repl = {}         # key -> replacements so far
+        self._refused = OrderedDict()   # V-069: (sender, nonce, fee, sig hash) -> refused until
+        self._last_expire = float("-inf")
+        self._ends = []         # V-069: heap of (fee, seq, key) for queue ends; stale entries skipped lazily
+        self._seq = itertools.count()
 
     # ---- dict bookkeeping (direct writes by trusted local code are allowed and tracked)
     def __setitem__(self, k, tx):
         super().__setitem__(k, tx)
         self._t.setdefault(k, time.monotonic())
-        self._by.setdefault(k[0], set()).add(k[1])
+        ns = self._by.setdefault(k[0], set()); ns.add(k[1])
+        if k[1] == max(ns): self._push_end(k)
+
+    def _push_end(self, k):
+        heapq.heappush(self._ends, (self[k].fee, next(self._seq), k))
+        if len(self._ends) > 4 * len(self) + 1000:           # drop stale entries now and then
+            self._ends = [(self[e].fee, next(self._seq), e) for e in
+                          ((f, max(ns)) for f, ns in self._by.items() if ns)]
+            heapq.heapify(self._ends)
 
     def _forget(self, k):
         self._t.pop(k, None); self._repl.pop(k, None)
         s = self._by.get(k[0])
         if s is not None:
+            was_end = bool(s) and k[1] == max(s)
             s.discard(k[1])
             if not s: del self._by[k[0]]
+            elif was_end: self._push_end((k[0], max(s)))     # the sender's new last transaction
 
     def __delitem__(self, k):
         super().__delitem__(k); self._forget(k)
@@ -68,19 +91,33 @@ class Mempool(dict):
         k, v = super().popitem(); self._forget(k); return k, v
 
     def clear(self):
-        super().clear(); self._t.clear(); self._by.clear(); self._repl.clear()
+        super().clear(); self._t.clear(); self._by.clear(); self._repl.clear(); self._ends.clear()
 
     # ---- admission
+    def precheck(self, tx, state) -> str | None:
+        """Checks that need no signature work. None, or the reason to refuse."""
+        cur = state.nonce(tx.frm)
+        if tx.nonce <= cur: return "stale"                         # V-060: that nonce is used already
+        if tx.nonce > cur + self.NONCE_WINDOW: return "nonce_too_far"
+        bal = state.balance(tx.frm); cost = tx_cost(tx)
+        if cost > bal: return "insufficient_balance"
+        if cost == 0 and bal == 0 and _stake(state, tx.frm) == 0:
+            return "zero_cost_unfunded"                            # V-068: free spam from empty keys
+        return None
+
+    def _refusal_key(self, tx):
+        return (tx.frm, tx.nonce, tx.fee, hashlib.sha256(tx.sig).digest()[:16])
+
     def admit(self, tx, state, now=None) -> str:
         """Add `tx` (signature already verified) if it can be included soon. Returns "added" or
         "replaced" (relay it), or the reason it was refused (do not relay it)."""
         now = time.monotonic() if now is None else now
         k = (tx.frm, tx.nonce)
-        cur = state.nonce(tx.frm)
-        if tx.nonce <= cur:
-            return "stale"                               # V-060: that nonce is used already
-        if tx.nonce > cur + self.NONCE_WINDOW:
-            return "nonce_too_far"
+        why = self.precheck(tx, state)
+        if why: return why
+        rk = self._refusal_key(tx)
+        if self._refused.get(rk, 0) > now:
+            return "pool_full"                           # V-069: refused moments ago; no rescan
         old = self.get(k)
         if old is not None:
             if same_tx(old, tx): return "duplicate"
@@ -92,10 +129,13 @@ class Mempool(dict):
         if need > state.balance(tx.frm):
             return "insufficient_balance"
         if old is None and len(self) >= self.MAX_TXS:
-            self.expire(now)
+            if now - self._last_expire >= self.EXPIRE_EVERY:
+                self._last_expire = now; self.expire(now)
             if len(self) >= self.MAX_TXS:
                 victim = self._eviction_candidate(exclude=tx.frm)
                 if victim is None or self[victim].fee >= tx.fee:
+                    self._refused[rk] = now + self.REFUSED_TTL
+                    while len(self._refused) > self.REFUSED_CAP: self._refused.popitem(last=False)
                     return "pool_full"
                 del self[victim]
         if old is not None:
@@ -108,12 +148,19 @@ class Mempool(dict):
 
     def _eviction_candidate(self, exclude=None):
         """The lowest-fee transaction among those that are the LAST of their sender's queue (removing
-        one from the middle would leave a gap that blocks the rest)."""
-        best = None
-        for frm, ns in self._by.items():
-            if frm == exclude or not ns: continue
-            k = (frm, max(ns)); t = self[k]
-            if best is None or t.fee < self[best].fee: best = k
+        one from the middle would leave a gap that blocks the rest). V-069: from a heap, in O(log n);
+        a scan of the whole pool for every transaction offered to a full pool cost far more than the
+        signature check in front of it."""
+        h = self._ends; skipped = []; best = None
+        while h:
+            fee, _s, k = h[0]
+            t = self.get(k); ns = self._by.get(k[0])
+            if t is None or t.fee != fee or not ns or k[1] != max(ns):
+                heapq.heappop(h); continue                 # stale: replaced, removed, or no longer last
+            if k[0] == exclude:
+                skipped.append(heapq.heappop(h)); continue
+            best = k; break
+        for e in skipped: heapq.heappush(h, e)
         return best
 
     # ---- cleanup

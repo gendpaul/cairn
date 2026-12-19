@@ -144,6 +144,19 @@ class TestLagServeGate(unittest.TestCase):
     def _q(self, status_h):
         q = asyncio.Queue(); q.status_h = status_h; return q
 
+    def test_replayed_old_votes_cannot_drive_pushes(self):
+        """V-074: one connection gets at most one push per LAG_SERVE_EVERY whatever heights its votes
+        name, and the node at most LAG_SERVES_PER_S per second in all."""
+        with tempfile.TemporaryDirectory() as d:
+            cv = self._ahead(d)
+            q = self._q(0)
+            for h in (5, 4, 5, 4, 5): cv._serve_lagging(q, h)
+            self.assertEqual(cv.stats.get("lag_serves"), 1)
+            qs = [self._q(0) for _ in range(10)]
+            for x in qs: cv._serve_lagging(x, 5)
+            self.assertEqual(cv.stats.get("lag_serves"), cv.LAG_SERVES_PER_S)
+            cv.certstore.close(); cv.node.close()
+
     def test_peer_that_has_the_height_is_not_served(self):
         with tempfile.TemporaryDirectory() as d:
             cv = self._ahead(d)

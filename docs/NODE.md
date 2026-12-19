@@ -160,12 +160,16 @@ refuses, and does not pass on, a transaction:
 
 - whose number (nonce) the account has already used;
 - whose nonce is more than 64 ahead of the account's last used one;
-- that the account cannot pay, together with its other waiting transactions (amount plus fee).
+- that the account cannot pay, together with its other waiting transactions (amount plus fee);
+- that costs nothing (amount and fee both 0) from an account that holds nothing.
 
 It keeps at most 10,000 waiting transactions. When full, a new one gets in only by paying a higher
 fee than the cheapest one waiting at the end of another account's queue. A waiting transaction is
 dropped after 30 minutes; the wallet sends it again. A transaction with the same nonce as a waiting
 one replaces it if its fee is at least as high, at most three times.
+
+A validator fills its blocks by fee, highest first, then in order of arrival. One account gets at
+most an eighth of a block (25 transactions), so a few accounts cannot fill every block.
 
 ## What a node does not do yet
 

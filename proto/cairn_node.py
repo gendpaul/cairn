@@ -73,6 +73,13 @@ def _secret(p, data: bytes):
     with os.fdopen(fd, "wb") as f: f.write(data)
 
 
+def seed_pins(net, me) -> dict:
+    """V-073: (host, port) -> identity for every seed in the network file. A seed must prove that
+    identity in the handshake, or the connection is refused (an on-path attacker answering at a
+    seed's address could otherwise stand in for it and eclipse a new node)."""
+    return {(s["host"], int(s["port"])): s["id"] for s in net.get("seeds", []) if s.get("id") and s.get("id") != me}
+
+
 def load_network(path) -> dict:
     try:
         n = _jload(path)
@@ -88,7 +95,11 @@ def load_network(path) -> dict:
             if len(e) not in (3, 4): raise ValueError("alloc entries are [address, balance, stake(, lock)]")
             try: parse_address(e[0])
             except AddressError as ae: raise ValueError(f"alloc address {e[0]!r}: {ae}")
-            alloc.append((str(e[0]), int(e[1]), int(e[2])))
+            if e[0] != e[0].lower():                 # V-082: an upper-case entry is an account no key spends
+                raise ValueError(f"alloc address {e[0]!r}: write it in small letters")
+            if not all(type(v) is int and v >= 0 for v in (e[1], e[2])):
+                raise ValueError(f"alloc {e[0]!r}: balance and stake must be whole numbers of pebbles, 0 or more")
+            alloc.append((str(e[0]), e[1], e[2]))
             if len(e) == 4:
                 lk = e[3]
                 if not isinstance(lk, dict) or set(lk) != {"amount", "cliff", "end"}:
@@ -150,6 +161,8 @@ def load_key(datadir):
         sk = wallet._decrypt(ks["enc_sk"], pw)
     except Exception:
         raise NodeError("wrong password for the node's keystore")
+    if not wallet.key_matches(bytes.fromhex(ks["pubkey"]), sk):          # V-093
+        raise NodeError("node.keystore.json: the key does not belong to the stored public key (file altered)")
     pk = bytes.fromhex(ks["pubkey"])
     try: return address_of_record(ks["suite"], pk, ks["address"]), pk, sk
     except AddressError: raise NodeError("node.keystore.json: the stored address does not belong to the stored key")
@@ -242,6 +255,7 @@ def cmd_run(datadir):
            "local_groups": bool(cfg.get("local_groups", cfg.get("allow_local_addrs")))}
     if cfg.get("advertise"): tls["advertise"] = (cfg["advertise"], int(port))
     boot = [(s["host"], int(s["port"])) for s in net["seeds"] if s.get("id") != me]
+    tls["expect"] = seed_pins(net, me)
     cv = ConsensusValidator(nd, me, pk, sk, nd.validator_set_at(nd.height() + 1), host, int(port), boot, reg,
                             tls=tls, block_interval=float(net["block_interval"]), disk_guard=guard)
     status_p = os.path.join(datadir, "status.json"); t0 = time.monotonic()

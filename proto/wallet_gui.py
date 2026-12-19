@@ -206,6 +206,7 @@ class Setup(ttk.Frame):
         ttk.Entry(row, textvariable=self.dest, width=56).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="Choose…", command=lambda: self.dest.set(
             filedialog.asksaveasfilename(title="Save wallet backup", defaultextension=".json",
+                                         initialdir=os.path.expanduser("~"),
                                          initialfile=f"cairn-wallet-backup-{self.svc.address[-8:]}.json") or self.dest.get())
         ).pack(side="left", padx=(8, 0))
         labeled_entry(b, "Wallet password", self.pw, show="•")

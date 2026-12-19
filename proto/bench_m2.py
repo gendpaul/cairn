@@ -1,7 +1,7 @@
 """
 proto.bench_m2 — PQ signature benchmark + timing-variability EVIDENCE (M2).
 Measures ML-DSA-44/65 + SLH-DSA-128s keygen/sign/verify (percentiles, sizes,
-throughput) and a crude data-dependent-timing probe. Reference-C (pqcrypto/PQClean).
+throughput) and a crude data-dependent-timing probe. Backend: pqcrypto 1.0.0 (Rust, backbone-ml-dsa).
 Run:  python -m proto.bench_m2
 """
 import sys, time, statistics, platform, os
@@ -44,7 +44,7 @@ def timing_probe(pk, sk, mod, name):
 
 def main():
     print("="*96)
-    print("CAIRN M2 CRYPTO BENCHMARK — pqcrypto 1.0.0 (PQClean reference-C)")
+    print("CAIRN M2 CRYPTO BENCHMARK — pqcrypto 1.0.0 (Rust, backbone-ml-dsa)")
     print(f"machine: {platform.platform()} {platform.machine()} ({platform.processor()})")
     print("NOTE: reference-C, NOT AVX2-optimized. An optimized (liboqs/AVX2) backend would be faster.")
     print("="*96)

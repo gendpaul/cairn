@@ -11,12 +11,23 @@ import contextlib
 from .crypto_core import address
 from .bft import PRECOMMIT
 from .bft_net import vote_bytes, SUITE, block_id
+from .evidence import strict_vote
 from .p2p import block_from_dict
 
 
 def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, reg,
                          chain=None) -> bool:
-    """True iff cert_votes contains a >2/3 precommit quorum for `bid` at `height` under `vset_stakes`,
+    return canonical_cert(height, bid, cert_votes, vset_stakes, reg, chain) is not None
+
+
+def canonical_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, reg,
+                   chain=None) -> list | None:
+    """V-070: the verified quorum itself, in strict form and sorted by validator, or None. A node stores
+    and serves THIS, never the list a peer sent: entries that do not count (junk, padding, duplicates,
+    other rounds) were kept as received, could fill a syncing node's disk, and later broke the
+    commit record built from the stored certificate.
+
+    The check: cert_votes must contain a >2/3 precommit quorum for `bid` at `height` under `vset_stakes`,
     ALL IN ONE ROUND. Each vote dict: {h,r,s,b,v,pk,sig}. Dedup by validator; only validators in the
     set count; each signature independently verified over the canonical precommit preimage.
 
@@ -25,9 +36,9 @@ def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: d
     adversarial network they can exist for a block that lost, with every validator honest."""
     total = sum(vset_stakes.values())
     if total <= 0:
-        return False
+        return None
     if not isinstance(cert_votes, list) or len(cert_votes) > 2 * len(vset_stakes):
-        return False                                     # V-041: bound work on oversized certificates
+        return None                                     # V-041: bound work on oversized certificates
     rounds = {}                                          # round -> {validator: vote}, first one wins
     for m in cert_votes:
         if not isinstance(m, dict): continue
@@ -39,27 +50,28 @@ def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: d
     # at most one round can hold a quorum worth checking: the one claiming the most stake. This keeps
     # the V-041 bound of ONE signature check per validator.
     best = max(rounds, key=lambda r: sum(vset_stakes[v] for v in rounds[r]), default=None)
-    if best is None: return False
-    ok = 0
+    if best is None: return None
+    ok = 0; good = []
     for v, m in rounds[best].items():
         try:
             pk = bytes.fromhex(m["pk"])
             if address(SUITE, pk) == v and reg.verify(SUITE, "vote", pk,
                     vote_bytes(height, best, PRECOMMIT, bid, chain), bytes.fromhex(m["sig"])):
-                ok += vset_stakes[v]
+                ok += vset_stakes[v]; good.append(strict_vote(m))
         except Exception:
             continue
-    return ok * 3 > total * 2                            # STRICTLY > 2/3
+    if ok * 3 <= total * 2: return None                  # STRICTLY > 2/3
+    return sorted(good, key=lambda m: m["v"])
 
 
-def incremental_sync(node, items, vset_by_height, reg, ids=None) -> int:
+def incremental_sync(node, items, vset_by_height, reg, ids=None, certs=None) -> int:
     """Apply a sequence of finalized blocks, each with its finality certificate, verifying the
     certificate against the validator set at that height BEFORE applying. Returns the number of
     blocks applied; stops at the first block whose certificate fails to verify.
 
     `items`: iterable of (block, cert_votes). `vset_by_height(h)`: returns the stake map at h.
     `ids`: a list that receives (height, block_id) of each applied block, in order (the id is
-    computed once, here)."""
+    computed once, here). `certs`: receives each applied block's canonical certificate (V-070)."""
     applied = 0
     # one durable commit for the whole run instead of one per block; each block still applies
     # whole or not at all, and what applied before a refusal or error is kept (Node.batch)
@@ -69,8 +81,8 @@ def incremental_sync(node, items, vset_by_height, reg, ids=None) -> int:
                 break                                    # must be contiguous
             vset = vset_by_height(blk.height)
             bid = block_id(blk)
-            if not verify_finality_cert(blk.height, bid, cert, vset, reg,
-                                        getattr(node, "chain_id", None)):
+            canon = canonical_cert(blk.height, bid, cert, vset, reg, getattr(node, "chain_id", None))
+            if canon is None:
                 break                                    # unverified certificate -> refuse
             if hasattr(node, "adopt_set_for"):
                 node.adopt_set_for(blk.height)           # V-031: historical set for proposer check
@@ -80,10 +92,11 @@ def incremental_sync(node, items, vset_by_height, reg, ids=None) -> int:
                 node.apply_block(blk, final=True)
             applied += 1
             if ids is not None: ids.append((blk.height, bid))
+            if certs is not None: certs.append(canon)
     return applied
 
 
-def sync_from_dicts(node, dict_items, reg, ids=None) -> int:
+def sync_from_dicts(node, dict_items, reg, ids=None, certs=None) -> int:
     """Live-sync entry point: `dict_items` is an iterable of {"blk": <block dict>, "cert": [votes]}
     as produced by certstore / the `get_blocks` wire reply. Reconstructs each Block and applies it
     via QC-verified `incremental_sync`, checking every certificate against the validator set active
@@ -94,4 +107,4 @@ def sync_from_dicts(node, dict_items, reg, ids=None) -> int:
     def items():
         for it in dict_items:
             yield block_from_dict(it["blk"]), it["cert"]
-    return incremental_sync(node, items(), node.validator_set_at, reg, ids)
+    return incremental_sync(node, items(), node.validator_set_at, reg, ids, certs)

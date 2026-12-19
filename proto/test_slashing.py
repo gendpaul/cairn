@@ -356,7 +356,8 @@ class TestMessages(unittest.TestCase):
                 await send(swapped); self.assertEqual(cv.stats.get("prop_bad_id"), 1)
                 nosig = {x: y for x, y in good.items() if x not in ("pk", "sig")}
                 await send(nosig); await send(self._prop(cv, pk, sign=OUT)); await send(dict(good, vr=0))
-                self.assertEqual(cv.stats.get("prop_bad_sig"), 3)
+                self.assertEqual(cv.stats.get("prop_malformed"), 1)          # no key/signature: refused unread (V-064)
+                self.assertEqual(cv.stats.get("prop_bad_sig"), 2)
                 await send(self._prop(cv, OUT)); self.assertEqual((e.proposals, cv.blocks), ({}, {}))
                 await send(good); self.assertEqual(e.proposals[0].block_hash, good["bid"])
                 await send(dict(swapped, x=1))                               # after the vote: must not replace the body
@@ -395,9 +396,14 @@ class TestMessages(unittest.TestCase):
                 nil_ = _vote(K[1], 1, 0, PREVOTE, None, cv.chain)
                 await send(nil_); await send(dict(nil_, b=""))
                 self.assertEqual((cv._evpool, cv.engine.equivocations), ({}, []))
-                up = _vote(K[2], 1, 0, PRECOMMIT, "ab", cv.chain); up["sig"] = up["sig"].upper()
-                await send(up)
+                good = _vote(K[2], 1, 0, PRECOMMIT, "ab", cv.chain)
+                up = dict(good, sig=good["sig"].upper())
+                await send(up)                                   # re-encoded: refused as malformed (V-064) ...
+                self.assertEqual(cv.stats.get("vote_malformed"), 1)
+                self.assertNotIn((K[2][0], 0, PRECOMMIT), cv._votes.get(1, {}))
+                await send(good)                                 # ... and it does not block the real one (V-071)
                 evd.check_vote(reg, strict_vote(cv._votes[1][(K[2][0], 0, PRECOMMIT)]), cv.chain)
+                self.assertEqual((cv._evpool, cv.engine.equivocations), ({}, []))
         asyncio.run(go())
 
     def test_evidence_pool(self):

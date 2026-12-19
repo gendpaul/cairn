@@ -35,9 +35,42 @@ def tx_to_dict(t: Tx):
     if t.kind != "transfer":
         d["kind"] = t.kind       # omitted for transfers: RC2 block ids are unchanged
     return d
+# V-064: everything decoded from a peer is type-checked here. Python treats True as 1, so a tx with
+# "suite": true passed its signature check and then made every proposer's block encoding raise; a
+# string where a number belongs did the same further in. Decoders accept exactly the types the
+# encoders produce, lowercase hex only, and no unknown fields; anything else is a ValueError.
+_TX_REQ = frozenset(("frm", "to", "amount", "nonce", "fee", "suite", "pk", "sig"))
+_TX_KEYS = _TX_REQ | {"kind"}
+_BLK_REQ = frozenset(("height", "parent", "proposer", "reward", "txs", "new_root"))
+_BLK_KEYS = _BLK_REQ | {"commit", "evidence"}
+U64 = (1 << 64) - 1
+_HEXCH = frozenset("0123456789abcdef")
+
+def wire_uint(x, what, hi=U64) -> int:
+    if type(x) is not int or not 0 <= x <= hi:
+        raise ValueError(f"{what}: expected an integer 0..{hi}")
+    return x
+
+def wire_str(x, what, maxlen=128) -> str:
+    if type(x) is not str or len(x) > maxlen:
+        raise ValueError(f"{what}: expected a string of at most {maxlen} characters")
+    return x
+
+def wire_hex(x, what, maxlen) -> bytes:
+    if type(x) is not str or len(x) > maxlen or len(x) % 2 or not _HEXCH.issuperset(x):
+        raise ValueError(f"{what}: expected lowercase hex of at most {maxlen} characters")
+    return bytes.fromhex(x)
+
+def _fields(d, req, allowed, what):
+    if type(d) is not dict or not req <= d.keys() or not d.keys() <= allowed:
+        raise ValueError(f"{what}: wrong fields")
+
 def tx_from_dict(d):
-    return Tx(d["frm"], d["to"], d["amount"], d["nonce"], d["fee"], d["suite"],
-              bytes.fromhex(d["pk"]), bytes.fromhex(d["sig"]), d.get("kind", "transfer"))
+    _fields(d, _TX_REQ, _TX_KEYS, "tx")
+    return Tx(wire_str(d["frm"], "tx frm"), wire_str(d["to"], "tx to"), wire_uint(d["amount"], "tx amount"),
+              wire_uint(d["nonce"], "tx nonce"), wire_uint(d["fee"], "tx fee"),
+              wire_uint(d["suite"], "tx suite", 0xFFFF), wire_hex(d["pk"], "tx pk", 8192),
+              wire_hex(d["sig"], "tx sig", 32768), wire_str(d.get("kind", "transfer"), "tx kind", 16))
 def block_to_dict(b: Block):
     d = {"height": b.height, "parent": b.parent_root.hex(), "proposer": b.proposer,
          "reward": b.reward, "txs": [tx_to_dict(t) for t in b.txs], "new_root": b.new_root.hex()}
@@ -45,9 +78,14 @@ def block_to_dict(b: Block):
     if b.evidence: d["evidence"] = b.evidence
     return d
 def block_from_dict(d):
-    return Block(d["height"], bytes.fromhex(d["parent"]), d["proposer"], d["reward"],
-                 [tx_from_dict(t) for t in d["txs"]], bytes.fromhex(d["new_root"]),
-                 d.get("commit") or [], d.get("evidence") or [])
+    _fields(d, _BLK_REQ, _BLK_KEYS, "block")
+    txs, commit, ev = d["txs"], d.get("commit") or [], d.get("evidence") or []
+    if type(txs) is not list or type(commit) is not list or type(ev) is not list:
+        raise ValueError("block: txs, commit and evidence must be lists")
+    return Block(wire_uint(d["height"], "block height"), wire_hex(d["parent"], "block parent", 128),
+                 wire_str(d["proposer"], "block proposer"), wire_uint(d["reward"], "block reward"),
+                 [tx_from_dict(t) for t in txs], wire_hex(d["new_root"], "block new_root", 128),
+                 commit, ev)
 
 
 class Peer:

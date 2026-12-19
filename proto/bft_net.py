@@ -20,9 +20,10 @@ from .bft import Engine, Proposal, Vote, QC, PROPOSE, PREVOTE, PRECOMMIT, COMMIT
 from .consensus_min import Block, Tx, verify_tx, overlay, apply_tx
 from .node import Node
 from .p2p import tx_from_dict, tx_to_dict, block_to_dict, block_from_dict
-from .mempool import Mempool, tx_cost
+from .mempool import Mempool
 from . import admission as adm
 from . import peerbook as PB
+from .evidence import wire_vote_ok, wire_prop_ok
 from .evidence import (SUITE, vote_bytes, proposal_bytes, block_id, verify_sig, strict_vote,
                        make_evidence, MAX_EVIDENCE_PER_BLOCK)
 
@@ -51,6 +52,37 @@ def clean_sw(v) -> str:
 ZFRAME = b"\x00z1"
 ZLEVEL = 3
 FRAME_MAX = 8_000_000        # largest frame accepted, on the wire and after decompression
+
+
+class _Seen:
+    """V-076: message ids seen recently, in two generations of at most `cap` each. The old plain set
+    grew without limit between heights (junk frames each added an id) and was then emptied at once,
+    which let every recent message be replayed as new."""
+    def __init__(self, cap):
+        self.cap = cap; self.cur = set(); self.old = set()
+    def __contains__(self, k): return k in self.cur or k in self.old
+    def add(self, k):
+        self.cur.add(k)
+        if len(self.cur) >= self.cap: self.old, self.cur = self.cur, set()
+    def discard(self, k): self.cur.discard(k); self.old.discard(k)
+    def __len__(self): return len(self.cur) + len(self.old)
+
+
+def _content_key(t, m):
+    """What makes a vote or proposal the same message, whatever its spacing or field order."""
+    try:
+        if t == "vote":
+            parts = [t, m["h"], m["r"], m["s"], m["b"], m["v"], m["sig"], m.get("again")]
+        else:
+            parts = [t, m["r"], m["bid"], m["v"], m.get("vr", -1), m["sig"], m.get("qc"),
+                     sorted(sv.get("sig", "") for sv in m.get("qc_sigs", []))]   # the QC is unsigned (V-079)
+        return "c" + hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()[:30]
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _loopback(ip: str) -> bool:
+    return ip.startswith("127.") or ip in ("::1", "localhost")
 
 
 def decode_frame(raw: bytes):
@@ -192,7 +224,7 @@ class ConsensusValidator:
         self.warmup = 3.0 if tls else 1.2
         self.stakes = dict(stakes); self.reg = reg or SuiteRegistry()
         self.host = host; self.port = port; self.bootstrap = bootstrap
-        self.peers = {}; self.seen = set(); self.mempool = Mempool()   # V-060/V-061: bounded, checked
+        self.peers = {}; self.seen = _Seen(100_000); self.mempool = Mempool()   # V-060/V-061: bounded, checked
         self.guard = DoubleSignGuard(node.path + ".votes")
         self._votelog = None                             # V-050 I/O thread, started by serve()
         self._shut = False                               # serve() has ended: sign nothing more
@@ -211,6 +243,7 @@ class ConsensusValidator:
         self._votes = {}; self._vsets = {}
         lag = node.admission.commit_lag if node.admission is not None else 0
         self.VOTE_KEEP = 8 + lag     # heights of votes retained for evidence and commit records
+        self._lag_window = (0.0, 0)  # V-074: (start, lag serves) of the current one-second window
         self._evpath = node.path + ".evidence"; self._evpool = self._load_evidence()
         self.round_deadline = 0
         self.stats = {"proposals": 0, "prevotes": 0, "precommits": 0, "committed": 0,
@@ -263,7 +296,8 @@ class ConsensusValidator:
         self._want_n = {}                                # V-047: id(peer) -> outstanding requests to it
         self._holes = set()                              # V-051: committed heights with no stored certificate
         self._fill = None; self._fill_t = 0.0            # outstanding hole-fill request; last attempt
-        self._hs_pending = 0; self._banned = {}; self._my_fp = None
+        self._hs_pending = 0; self._hs_out = 0; self._hs_ip = {}; self._banned = {}; self._my_fp = None
+        self._banned_ip = {}                                      # V-076
         # V-014 discovery (open mode): address table, our signed record, discovered outbound dials
         self.book = None; self._my_rec = None; self._my_rec_t = 0.0
         self.software = SOFTWARE_VERSION                 # announced in the greeting (RC3.1)
@@ -302,7 +336,11 @@ class ConsensusValidator:
                     d = obj.raw; t = obj.t
                 else:
                     d = json.dumps(obj).encode(); t = obj.get("t")
-                w.write(len(d).to_bytes(4, "big") + d); await w.drain()
+                w.write(len(d).to_bytes(4, "big") + d)
+                # V-077: a peer that stops reading is dropped. Without a limit it stayed connected for
+                # ever, holding its slot and up to 2,000 queued frames. 60 s for one frame of at most
+                # 8 MB: about 130 KB/s, far below any link a node can usefully run on.
+                await asyncio.wait_for(w.drain(), self.WRITE_TIMEOUT)
                 # instrumentation (V-046): outbound bytes split into sync history vs everything else
                 k = "bytes_out_sync" if t == "blocks" else "bytes_out_cons"
                 self.stats[k] = self.stats.get(k, 0) + len(d) + 4
@@ -390,6 +428,9 @@ class ConsensusValidator:
             if n > 0: self._want_n[k] = n
             else: self._want_n.pop(k, None)
 
+    def _is_val(self, q):
+        return getattr(q, "ident", None) in self.stakes
+
     async def _on_inv(self, m, q):
         ids = [i for i in (m.get("ids") or [])[:self.INV_MAX_IDS] if isinstance(i, str) and len(i) == 16]
         want = []; now = time.monotonic()
@@ -398,7 +439,13 @@ class ConsensusValidator:
             if mid in self.seen: continue
             w = self._wanted.get(mid)
             if w is not None:
-                if q is not None and q is not w[1] and len(w[2]) < 8: w[2].append(q)
+                if q is not None and q is not w[1] and q not in w[2]:
+                    if len(w[2]) < 8: w[2].append(q)
+                    elif self._is_val(q):
+                        # V-075: eight fake announcers first used to crowd out every honest one, and
+                        # the message was then never fetched. A validator takes a non-validator's place.
+                        i = next((i for i, a in enumerate(w[2]) if not self._is_val(a)), None)
+                        if i is not None: w[2][i] = q
                 continue
             if len(self._wanted) >= self.WANTED_CAP or self._want_n.get(id(q), 0) >= self.PEER_WANT_CAP:
                 self.stats["want_cap"] = self.stats.get("want_cap", 0) + 1; break
@@ -426,6 +473,7 @@ class ConsensusValidator:
             if mid in self.seen: self._want_drop(mid); continue
             if now - w[0] < self.WANT_TIMEOUT: continue
             alts = [a for a in w[2] if id(a) in live and self._want_n.get(id(a), 0) < self.PEER_WANT_CAP]
+            alts.sort(key=lambda a: not self._is_val(a))           # V-075: validators first
             self._want_drop(mid)
             if not alts:
                 self.stats["want_expired"] = self.stats.get("want_expired", 0) + 1; continue
@@ -476,6 +524,14 @@ class ConsensusValidator:
 
     # ---------- signing ----------
     VOTES_PER_VALIDATOR = 64     # per height: bounds memory against a validator signing many rounds
+    LAG_SERVE_EVERY = 2.0        # V-074: s between lag pushes to one connection
+    LAG_SERVES_PER_S = 4         # V-074: lag pushes per second, whole node
+    MSG_RATE = 2000.0            # V-076: messages/s from one non-validator connection
+    MSG_BURST = 10_000
+    WRITE_TIMEOUT = 60.0         # V-077: s a single frame may take to leave our send buffer
+    ROUND_AHEAD = 64             # V-072: votes/proposals at most this many rounds ahead of ours
+    FUTURE_VOTE_HEIGHTS = 4      # V-072: votes at most this many heights beyond our next one
+    NEXT_HEIGHT_BLOCKS = 8       # V-072: proposals held for the next height
 
     def _sign_vote(self, rnd, step, bh, height=None):
         h = self.node.height() + 1 if height is None else height
@@ -566,8 +622,9 @@ class ConsensusValidator:
             row = self.certstore.get(t)
             if row and row["bid"] == bid: votes += row["cert"]
         for m in votes:
+            if not wire_vote_ok(m): continue             # V-070: never let one bad entry break this
             if m["s"] == PRECOMMIT and m["b"] == bid and m["v"] in vset:
-                rounds.setdefault(m["r"], {})[m["v"]] = strict_vote(m)
+                rounds.setdefault(m["r"], {}).setdefault(m["v"], strict_vote(m))
         best = max(rounds.values(), key=lambda d: sum(vset[v] for v in d), default={})
         if sum(vset[v] for v in best) * 3 <= sum(vset.values()) * 2: return None
         return [best[v] for v in sorted(best)]
@@ -624,8 +681,20 @@ class ConsensusValidator:
             for k in sorted(self.finalized)[:-self._fin_window]:
                 del self.finalized[k]
         self.guard.prune(h - 256)
-        if len(self.seen) > self._seen_cap:
-            self.seen = set()                            # dedup is best-effort; old-height dups are height-gated
+        mono = time.monotonic()
+        for d in (self._banned, self._banned_ip):            # V-076: forget expired bans
+            for k in [k for k, t in d.items() if t <= mono]: del d[k]
+        if not isinstance(self.seen, _Seen) and len(self.seen) > self._seen_cap:
+            self.seen = set()                            # (a plain set put in by a test)
+        # V-065: a validator that precommitted a block at this height is LOCKED on it (Tendermint keeps
+        # the lock in its write-ahead log). A fresh engine forgot it on restart, so validators that
+        # crashed after precommitting could later finalize a different block at the same height. The
+        # durable vote log holds every precommit we signed: re-lock on the highest-round one.
+        lk = max(((r, b) for (gh, r, st), b in self.guard.signed.items()
+                  if gh == h and st == PRECOMMIT and b and type(r) is int), default=None)
+        if lk is not None:
+            self.engine.locked_round, self.engine.locked_value = lk
+            self.stats["lock_restored"] = self.stats.get("lock_restored", 0) + 1
         self.engine.start_round(0)
         self._t_round_start[h] = time.perf_counter()
         self.round_deadline = time.monotonic() + self.round_timeout + self.block_interval
@@ -783,32 +852,43 @@ class ConsensusValidator:
             cache[bid] = r
         return r
 
+    PER_SENDER_SHARE = 8         # V-068: one sender gets at most limit/8 of a block
+
     def _select_txs(self, limit=200):
         """Select a nonce-contiguous batch per sender starting at each sender's on-chain nonce+1,
         and TRIAL-APPLY each tx on a scratch overlay (V-052): a tx that would fail (overspend, bond
         below minimum, unbond above stake, disabled kind...) is left out together with the rest of
-        that sender's chain. The proposed block therefore always executes."""
+        that sender's chain. The proposed block therefore always executes.
+        V-068: senders are served by the fee of their next transaction, then by arrival (previously
+        by address, so a few low-sorting keys could take every block), and each sender gets at most
+        limit / PER_SENDER_SHARE transactions per block."""
         by_sender = {}
         for tx in self.mempool.values():
             by_sender.setdefault(tx.frm, []).append(tx)
+        for txs in by_sender.values(): txs.sort(key=lambda t: t.nonce)
+        arrived = self.mempool._t
+        order = sorted(by_sender, key=lambda f: (-by_sender[f][0].fee,
+                                                 arrived.get((f, by_sender[f][0].nonce), 0.0), f))
+        share = max(1, limit // self.PER_SENDER_SHARE)
         out = []
         trial = overlay(self.node.state)
         h = self.node.height() + 1
-        for frm in sorted(by_sender):                      # deterministic order
-            txs = by_sender[frm]
-            txs.sort(key=lambda t: t.nonce)
+        for frm in order:
+            txs = by_sender[frm]; taken = 0
             want = self.node.state.nonce(frm) + 1
             for tx in txs:
+                if taken >= share: break
                 if tx.nonce < want:                        # V-060: nonce already used; never stop at it
                     self.mempool.pop((tx.frm, tx.nonce), None); continue
                 if tx.nonce != want: break                 # stop at the first gap
                 try:
+                    codec.encode(tx_to_dict(tx))           # V-064: never propose what cannot be encoded
                     apply_tx(self.reg, trial, tx, h, self.me, self.node.admission)
                 except Exception:
                     self.stats["tx_skipped_invalid"] = self.stats.get("tx_skipped_invalid", 0) + 1
                     self.mempool.pop((tx.frm, tx.nonce), None)
                     break                                  # later txs of this sender depend on it
-                out.append(tx); want += 1
+                out.append(tx); want += 1; taken += 1
                 if len(out) >= limit: return out
         return out
 
@@ -907,7 +987,9 @@ class ConsensusValidator:
     # ---------- open (permissionless) admission: identity handshake + connection admission ----------
     MAX_INBOUND = 64             # non-validator inbound connections
     MAX_PER_IP = 8               # non-validator connections from one IP address
-    MAX_PENDING_HANDSHAKES = 32  # unauthenticated connections held at once
+    MAX_PENDING_HANDSHAKES = 32  # unauthenticated INBOUND connections held at once
+    MAX_PENDING_OUT = 32         # V-067: our own dials, a separate budget
+    HS_PER_IP = 4                # V-067: unfinished inbound handshakes per remote IP
     BAN_SCORE = 100              # misbehaviour score at which an identity is disconnected and banned
     BAN_SECONDS = 3600.0
     MAX_PER_GROUP = 16           # non-validator inbound connections from one /16 (V-014)
@@ -929,9 +1011,19 @@ class ConsensusValidator:
         """Mutual identity proof bound to this TLS channel (see proto.transport OPEN admission).
         Returns the peer's identity (address of its ML-DSA key) or None."""
         from . import transport as T
-        if self._hs_pending >= self.MAX_PENDING_HANDSHAKES:
-            self.stats["hs_overload"] = self.stats.get("hs_overload", 0) + 1; return None
-        self._hs_pending += 1
+        # V-067: inbound and outbound handshakes have separate budgets (one IP holding every shared slot
+        # blocked a node's outgoing connections too), and each remote IP may hold only a few unfinished
+        # inbound handshakes (loopback excepted: single-machine test networks).
+        ip = (writer.get_extra_info("peername") or ("?",))[0]
+        if inbound:
+            if self._hs_pending >= self.MAX_PENDING_HANDSHAKES or (
+                    self._hs_ip.get(ip, 0) >= self.HS_PER_IP and not _loopback(ip)):
+                self.stats["hs_overload"] = self.stats.get("hs_overload", 0) + 1; return None
+            self._hs_pending += 1; self._hs_ip[ip] = self._hs_ip.get(ip, 0) + 1
+        else:
+            if self._hs_out >= self.MAX_PENDING_OUT:
+                self.stats["hs_out_overload"] = self.stats.get("hs_out_overload", 0) + 1; return None
+            self._hs_out += 1
         net = self.tls["network"]
         try:
             nonce = os.urandom(16).hex()
@@ -950,19 +1042,31 @@ class ConsensusValidator:
                 fp = T.peer_fingerprint(writer.get_extra_info("ssl_object")); nc, ns = nonce, ph["n"]
                 mine, theirs = "c", "s"
             if not fp: raise ValueError("no server certificate")
+            def _their_auth_ok(pa):
+                return pa.get("t") == "auth" and isinstance(pa.get("sig"), str) and self.reg.verify(
+                    SUITE, "p2p", ppk, T.auth_transcript(net, fp, nc, ns, theirs), bytes.fromhex(pa["sig"]))
+            if inbound:
+                # V-067: the dialer proves its key first (it sends its auth without waiting for ours), so
+                # an unauthenticated connection can no longer make us sign (~7 ms) for free.
+                pa = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
+                if not _their_auth_ok(pa): raise ValueError("bad auth signature")
             sig = self.reg.sign(SUITE, "p2p", self.sk, T.auth_transcript(net, fp, nc, ns, mine))
             self._write_frame(writer, {"t": "auth", "sig": sig.hex()}); await writer.drain()
-            pa = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
-            if pa.get("t") != "auth" or not self.reg.verify(
-                    SUITE, "p2p", ppk, T.auth_transcript(net, fp, nc, ns, theirs), bytes.fromhex(pa["sig"])):
-                raise ValueError("bad auth signature")
+            if not inbound:
+                pa = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
+                if not _their_auth_ok(pa): raise ValueError("bad auth signature")
             writer._cairn_sw = clean_sw(ph.get("sw"))           # informational; see SOFTWARE_VERSION
             return address(SUITE, ppk)
         except Exception:
             self.stats["auth_fail"] = self.stats.get("auth_fail", 0) + 1
             return None
         finally:
-            self._hs_pending -= 1
+            if inbound:
+                self._hs_pending -= 1
+                if self._hs_ip.get(ip, 0) <= 1: self._hs_ip.pop(ip, None)
+                else: self._hs_ip[ip] -= 1
+            else:
+                self._hs_out -= 1
 
     def _admit(self, ident, inbound, ip, expected=None):
         """Connection admission. Validators (by STAKE in the current set) always get a slot; anyone
@@ -979,6 +1083,7 @@ class ConsensusValidator:
         if any(getattr(q, "ident", None) == ident and getattr(q, "inbound", None) == inbound
                for q in peers): return deny("admit_duplicate")
         if ident in self.stakes: return True                     # reserved validator slot
+        if inbound and self._banned_ip.get(ip, 0) > time.monotonic(): return deny("admit_banned_ip")
         if inbound:
             others = [q for q in peers if getattr(q, "inbound", False) and not getattr(q, "evicted", False)
                       and getattr(q, "ident", None) not in self.stakes]
@@ -1003,12 +1108,32 @@ class ConsensusValidator:
                 self.stats["admit_evict"] = self.stats.get("admit_evict", 0) + 1
         return True
 
+    def _msg_budget(self, q) -> bool:
+        """V-076: a non-validator connection gets MSG_RATE messages a second (burst MSG_BURST). Beyond
+        that its messages are dropped unread, and a peer that keeps going is banned. Validators are
+        not limited: dropping their votes would cost liveness."""
+        if not self._open_mode() or getattr(q, "ident", None) in self.stakes: return True   # pinned peers: configured
+        now = time.monotonic()
+        tok, t = getattr(q, "bucket", (self.MSG_BURST, now))
+        tok = min(self.MSG_BURST, tok + (now - t) * self.MSG_RATE)
+        if tok < 1:
+            q.bucket = (tok, now); q.over = getattr(q, "over", 0) + 1
+            self.stats["rate_dropped"] = self.stats.get("rate_dropped", 0) + 1
+            if q.over % 1000 == 0: self._penalize(q, 10, "rate")
+            return False
+        q.bucket = (tok - 1, now); return True
+
     def _penalize(self, q, pts, why):
         if q is None or not hasattr(q, "ident"): return
         q.score = getattr(q, "score", 0) + pts
         self.stats["penalty_" + why] = self.stats.get("penalty_" + why, 0) + 1
         if q.score >= self.BAN_SCORE and q.ident:
             self._banned[q.ident] = time.monotonic() + self.BAN_SECONDS
+            # V-076: identities are free, so a ban on one alone was evaded by making a new one. The
+            # address is banned too, for inbound non-validators (validators are admitted by stake).
+            ip = getattr(q, "ip", None)
+            if getattr(q, "inbound", False) and ip and not _loopback(ip) and q.ident not in self.stakes:
+                self._banned_ip[ip] = time.monotonic() + self.BAN_SECONDS
             self.stats["bans"] = self.stats.get("bans", 0) + 1
             q.kick = True
 
@@ -1044,8 +1169,20 @@ class ConsensusValidator:
                 if n <= 0 or n > FRAME_MAX: break
                 raw = await asyncio.wait_for(reader.readexactly(n), self.IDLE_TIMEOUT)
                 self.stats["bytes_in"] = self.stats.get("bytes_in", 0) + n + 4
+                if not self._msg_budget(q):
+                    if getattr(q, "kick", False): break
+                    continue
+                if raw[:1] == b"\x00" and not self._awaits_reply(q):
+                    # V-066: a compressed frame is only ever a reply to our own request. Unsolicited,
+                    # ~8 KB inflated to 8 MB and held the event loop ~0.4 s to parse: refused unread.
+                    self._penalize(q, 25, "unsolicited_compressed")
+                    if getattr(q, "kick", False): break
+                    continue
                 try: m, n_dec = decode_frame(raw)
-                except Exception: continue
+                except Exception:
+                    self._penalize(q, 5, "bad_frame")
+                    if getattr(q, "kick", False): break
+                    continue
                 if isinstance(m, dict) and m.get("t") == "blocks":
                     m["_n"] = n_dec                               # its size as JSON (reply-size estimate)
                     self.stats["sync_bytes_raw"] = self.stats.get("sync_bytes_raw", 0) + n_dec
@@ -1066,6 +1203,12 @@ class ConsensusValidator:
             try: writer.close()
             except Exception: pass
 
+    def _awaits_reply(self, q) -> bool:
+        """Do we have a sync request outstanding on this connection (the only time a compressed
+        reply may arrive)?"""
+        if self._fill is not None and self._fill.get("q") is q: return True
+        return any(req.get("q") is q for req in self._reqs.values())
+
     async def _on_msg(self, raw, m, q=None):
         t = m.get("t")
         # sync-control messages are point-to-point and NOT deduped/gossiped (they carry per-peer
@@ -1079,18 +1222,27 @@ class ConsensusValidator:
         if q is not None: self._mark_has(q, mid)
         if mid in self.seen: return
         self.seen.add(mid)
+        if t in ("vote", "prop"):
+            # V-071: duplicates by CONTENT, not bytes. A re-spaced copy of a public vote or proposal has
+            # different bytes, so it used to be accepted and relayed network-wide as a new message.
+            # The key is recorded only once the signature checks out (below): recorded here, a broken
+            # copy sent first would make every node drop the honest message as a "duplicate".
+            ck = _content_key(t, m)
+            if ck is not None and ck in self.seen:
+                self.stats["dup_content"] = self.stats.get("dup_content", 0) + 1; return
         if mid in self._wanted: self._want_drop(mid)
         self.stats["recv"] += 1
         if t == "tx":
-            tx = tx_from_dict(m["d"])
+            try: tx = tx_from_dict(m.get("d"))            # V-064: strict types, or refused
+            except ValueError:
+                self.stats["tx_malformed"] = self.stats.get("tx_malformed", 0) + 1
+                self._penalize(q, 10, "tx_malformed"); return
             if tx.kind != "transfer" and self.node.admission is None:
                 self.stats["tx_kind_disabled"] = self.stats.get("tx_kind_disabled", 0) + 1
                 return                                     # bond/unbond not enabled on this chain
             # V-060/V-061: cheap checks first (no signature work for what cannot be included soon)
-            st = self.node.state; cur = st.nonce(tx.frm)
-            why = ("stale" if tx.nonce <= cur else
-                   "nonce_too_far" if tx.nonce > cur + self.mempool.NONCE_WINDOW else
-                   "insufficient_balance" if tx_cost(tx) > st.balance(tx.frm) else None)
+            st = self.node.state
+            why = self.mempool.precheck(tx, st)
             if why is None and not verify_tx(self.reg, tx, self.chain):
                 self.stats["tx_bad_sig"] = self.stats.get("tx_bad_sig", 0) + 1
                 return                                     # never relay an unverifiable tx
@@ -1101,7 +1253,7 @@ class ConsensusValidator:
                     await self._relay(t, bytes(raw), q, mid); return
             k = "tx_refused_" + why
             self.stats[k] = self.stats.get(k, 0) + 1
-            if why in ("nonce_too_far", "insufficient_balance", "pool_full"):
+            if why in ("nonce_too_far", "insufficient_balance", "pool_full", "zero_cost_unfunded"):
                 self.seen.discard(mid)                     # may become acceptable later: let a resend in
             return                                         # refused: not stored, not relayed
         if t == "evid":
@@ -1109,19 +1261,37 @@ class ConsensusValidator:
             if self._pool_evidence(m.get("e"), q): await self._relay(t, bytes(raw), q, mid)
             return
         if t == "prop":
-            blk = block_from_dict(m["blk"])
+            try:                                           # V-064: strict types, or refused
+                if not wire_prop_ok(m): raise ValueError("proposal fields")
+                blk = block_from_dict(m["blk"]); bid_ok = block_id(blk) == m["bid"]
+            except (ValueError, TypeError):
+                self.stats["prop_malformed"] = self.stats.get("prop_malformed", 0) + 1
+                self._penalize(q, 25, "prop_malformed"); return
             if not self._known_validator(m["v"], blk.height): return
+            # V-072: only the current and the next height, rounds within reach, the real proposer of the
+            # current height's round, and a few next-height blocks. Proposals for any height used to be
+            # stored (and kept: pruning keeps everything above a cutoff) and relayed.
+            eh = self.engine.height if self.engine else self.node.height() + 1
+            er = self.engine.round if self.engine else 0
+            if not (eh <= blk.height <= eh + 1) or m["r"] > er + self.ROUND_AHEAD:
+                self.stats["prop_out_of_window"] = self.stats.get("prop_out_of_window", 0) + 1; return
+            if self.engine and blk.height == eh and m["v"] != self.engine.proposer(m["r"]):
+                self.stats["prop_not_proposer"] = self.stats.get("prop_not_proposer", 0) + 1; return
+            if blk.height == eh + 1 and m["bid"] not in self.blocks and \
+                    sum(1 for b in self.blocks.values() if b.height == eh + 1) >= self.NEXT_HEIGHT_BLOCKS:
+                self.stats["prop_next_full"] = self.stats.get("prop_next_full", 0) + 1; return
             # V-053: the id must be the hash of the body that came with it. Votes and certificates name
             # only the id; unchecked, any peer could attach another body to an honest id and the nodes
             # would finalize one id with different contents. V-054: and the proposer must have signed
             # it; unsigned, any peer could fill the proposer's slot before the proposer did.
-            if blk.new_root or block_id(blk) != m["bid"]:
+            if blk.new_root or not bid_ok:
                 self.stats["prop_bad_id"] = self.stats.get("prop_bad_id", 0) + 1
                 self._penalize(q, 25, "prop_bad_id"); return
             if not verify_sig(self.reg, m["v"], m.get("pk"), proposal_bytes(
                     blk.height, m["r"], m["bid"], m.get("vr", -1), self.chain), m.get("sig")):
                 self.stats["prop_bad_sig"] = self.stats.get("prop_bad_sig", 0) + 1
                 self._penalize(q, 25, "prop_bad_sig"); return
+            self.seen.add(_content_key("prop", m))                   # V-071: verified content only
             self.blocks[m["bid"]] = blk
             if self.engine and blk.height != self.engine.height:
                 k = "drop_prop_future" if blk.height > self.engine.height else "drop_prop_past"
@@ -1144,10 +1314,19 @@ class ConsensusValidator:
                 await self._pump_engine()
             await self._relay(t, bytes(raw), q, mid); return
         if t == "vote":
+            if not wire_vote_ok(m):                        # V-064: a string round broke every tally
+                self.stats["vote_malformed"] = self.stats.get("vote_malformed", 0) + 1
+                self._penalize(q, 25, "vote_malformed"); return
             if not self._known_validator(m["v"], m["h"]): return
+            # V-072: no votes for far heights or far rounds (a validator could make every node store and
+            # scan votes for a million rounds)
+            if m["h"] > self.node.height() + 1 + self.FUTURE_VOTE_HEIGHTS or (
+                    self.engine and m["h"] == self.engine.height and m["r"] > self.engine.round + self.ROUND_AHEAD):
+                self.stats["vote_out_of_window"] = self.stats.get("vote_out_of_window", 0) + 1; return
             if not self._verify_vote(m):
                 self.stats["bad_sig"] += 1
                 self._penalize(q, 25, "bad_sig"); return   # authenticated votes only
+            self.seen.add(_content_key("vote", m))         # V-071: verified content only
             ev = self._note_vote(m)                        # V-030: late (past-height) votes count too
             if ev is not None and self._pool_evidence(ev):
                 await self._bcast({"t": "evid", "e": ev})
@@ -1161,9 +1340,9 @@ class ConsensusValidator:
                     # V-042: key by (round, validator, BLOCK). Keyed by (round, validator), an
                     # equivocator's second vote overwrote the first, silently stripping a vote
                     # that had counted toward a quorum from the stored evidence.
-                    self.signed_pv[(m["r"], m["v"], m["b"])] = m   # retain signed prevote for QC evidence
+                    self.signed_pv.setdefault((m["r"], m["v"], m["b"]), strict_vote(m))   # QC evidence (V-070: strict, first copy)
                 elif m["s"] == PRECOMMIT and m["b"]:
-                    self.signed_pc[(m["r"], m["v"], m["b"])] = m   # retain signed precommit for finality cert
+                    self.signed_pc.setdefault((m["r"], m["v"], m["b"]), strict_vote(m))   # finality cert (V-070: strict, first copy)
                 before = list(self.engine.equivocations)
                 r0 = self.engine.round
                 self.engine.on_vote(Vote(m["h"], m["r"], m["s"], m["b"], m["v"]))
@@ -1185,8 +1364,12 @@ class ConsensusValidator:
             # V-039: a peer's claimed height is held PER CONNECTION and forgotten when it disconnects
             # (previously one unauthenticated claim raised a global maximum forever).
             if q is not None:
-                q.status_h = int(m.get("h", 0)); q.status_seen = True
-                q.role = m.get("role"); q.srv = bool(m.get("srv", True)); q.lo = int(m.get("lo", 1) or 1)
+                h, lo, role = m.get("h", 0), m.get("lo", 1) or 1, m.get("role")
+                if type(h) is not int or type(lo) is not int or not (0 <= h < 1 << 63 and 1 <= lo < 1 << 63) \
+                        or role not in (None, "v", "f"):
+                    self._penalize(q, 5, "bad_status"); return          # V-064/V-078: typed and bounded
+                q.status_h = h; q.status_seen = True
+                q.role = role; q.srv = bool(m.get("srv", True)); q.lo = lo
             return
         if t == "get_blocks":
             await self._serve_request(q, m)
@@ -1235,6 +1418,7 @@ class ConsensusValidator:
                     self.stats["sync_rejects"] += 1
                     if req["addr"]: self._peer_busy[req["addr"]] = time.monotonic() + 30.0
                     self._requeue(req["frm"], req["to"]); self._request_next(); return
+                req["q"].sync_ok = getattr(req["q"], "sync_ok", 0) + 1; req["q"].sync_fail = 0   # V-078
                 if hs[-1] < req["to"]:
                     self._requeue(hs[-1] + 1, req["to"])  # byte cap or a gap on the server: rest elsewhere
                 self._request_next()                     # keep the pipe full BEFORE verifying this one
@@ -1279,8 +1463,8 @@ class ConsensusValidator:
         False when not all of it applied (the rest is fetched again, from another peer)."""
         t0 = time.perf_counter()
         try:
-            ids = []
-            applied = self._apply_sync_items(items, ids)
+            ids = []; certs = []
+            applied = self._apply_sync_items(items, ids, certs)
             self.stats["sync_apply_s"] = self.stats.get("sync_apply_s", 0.0) + time.perf_counter() - t0
         except Exception as ex:
             from .diskguard import is_storage_error
@@ -1299,10 +1483,16 @@ class ConsensusValidator:
                 try:
                     # ids: (height, block_id) of each block as verified and applied, never the
                     # sender-supplied "height"/"bid" fields, which are not trusted
+                    # V-070: store the canonical block and the verified quorum only, never the
+                    # peer's bytes (padding filled disks; junk entries broke commit records)
+                    blks = [block_from_dict(it["blk"]) for it in items[:applied]]
                     if len(ids) != applied:
-                        ids = [(b.height, block_id(b)) for b in map(block_from_dict, (it["blk"] for it in items[:applied]))]
-                    rows = [(h, bid, it["blk"], it["cert"]) for (h, bid), it in zip(ids, items[:applied])]
-                    self.certstore.put_many(rows)                # one commit per reply
+                        ids = [(b.height, block_id(b)) for b in blks]
+                    if len(certs) == applied:
+                        rows = [(h, bid, block_to_dict(b), c) for (h, bid), b, c in zip(ids, blks, certs)]
+                        self.certstore.put_many(rows)            # one commit per reply
+                    else:                                        # (a load-only client): no certificates
+                        self._holes.update(h for h, _b in ids)
                 except Exception as ex:
                     self._cert_write_failed(ex)
             self._start_height()                     # rebuild the engine at the new height
@@ -1315,17 +1505,18 @@ class ConsensusValidator:
             return False
         return True
 
-    def _apply_sync_items(self, items, ids=None) -> int:
+    def _apply_sync_items(self, items, ids=None, certs=None) -> int:
         """Verify every finality certificate and apply the contiguous verified prefix (overridable
-        by load-only benchmark clients, proto.massjoin). `ids` receives each applied block's id."""
+        by load-only benchmark clients, proto.massjoin). `ids` receives each applied block's id,
+        `certs` its canonical certificate."""
         from . import finality
-        return finality.sync_from_dicts(self.node, items, self.reg, ids)
+        return finality.sync_from_dicts(self.node, items, self.reg, ids, certs)
 
     MAX_SYNC_BYTES = 2_000_000   # hard cap per sync reply (V-039 bound; V-046 lowered from 4 MB)
     LAG_GRACE = 1.5              # s after our commit before a past-height vote counts as "stuck" (V-045)
     # V-046 defaults (instance overrides via constructor where noted)
     SYNC_BUDGET_BPS = 8_000_000  # global history-serving budget, bytes/s, all peers together
-    SYNC_PEER_SHARE = 0.5        # one peer may use at most this fraction of the budget
+    SYNC_PEER_SHARE = 0.25       # one peer may use at most this fraction of the budget (V-078: was 0.5)
     SYNC_MAX_PENDING = 4         # serve jobs queued for the sync worker before answering `busy`
     SYNC_REPLY_INIT = 512_000    # requester's initial reply size; adapts between MIN and MAX_SYNC_BYTES
     SYNC_REPLY_MIN = 128_000
@@ -1453,13 +1644,21 @@ class ConsensusValidator:
         if t_c is not None and time.monotonic() - t_c < self.LAG_GRACE:
             self.stats["lag_skip_grace"] = self.stats.get("lag_skip_grace", 0) + 1; return
         now = time.monotonic(); last_h, last_t = getattr(q, "last_lag_serve", (None, 0.0))
-        if last_h == h and now - last_t < 1.0: return
+        # V-074: old votes are public and plentiful, so each one used to be able to trigger a push of
+        # up to SYNC_LAG blocks, outside the sync budget (once per height per second). Now: once per
+        # LAG_SERVE_EVERY per connection whatever the height, and LAG_SERVES_PER_S for the whole node.
+        if now - last_t < self.LAG_SERVE_EVERY:
+            self.stats["lag_skip_rate"] = self.stats.get("lag_skip_rate", 0) + 1; return
+        win_t, win_n = self._lag_window
+        if now - win_t >= 1.0: win_t, win_n = now, 0
+        if win_n >= self.LAG_SERVES_PER_S:
+            self.stats["lag_skip_rate"] = self.stats.get("lag_skip_rate", 0) + 1; return
         # A peer SYNC_LAG or more behind is caught up by its own targeted sync loop; pushing
         # unsolicited ranges at it as well only races with (and throttles) that request.
         tip = self.node.height()
         if tip - (h - 1) >= self.SYNC_LAG:
             self.stats["lag_skip_syncing"] = self.stats.get("lag_skip_syncing", 0) + 1; return
-        q.last_lag_serve = (h, now)
+        q.last_lag_serve = (h, now); self._lag_window = (win_t, win_n + 1)
         self._serve_range(q, h, min(h + self.SYNC_LAG - 1, tip), "lag_serves")
 
     # -- requesting side
@@ -1515,8 +1714,13 @@ class ConsensusValidator:
                 if not sent and not self._reqs:
                     self.stats["sync_no_peer"] = self.stats.get("sync_no_peer", 0) + 1
                 return
-            full = [q for q in cands if getattr(q, "role", None) == "f"]
-            q = random.choice(full or cands)
+            # V-078: a peer's role and height are its own claims. Prefer peers that have already served a
+            # valid range, and validators; never-tried peers get an occasional turn. (Every peer claiming
+            # to be a full node used to be preferred, so liars took every request.)
+            proven = [q for q in cands if getattr(q, "sync_ok", 0) > 0 or self._is_val(q)]
+            pool = proven if proven and random.random() >= 0.2 else cands
+            full = [q for q in pool if getattr(q, "role", None) == "f"]
+            q = random.choice(full or pool)
             n = (self.SYNC_BATCH if self._blk_est <= 0
                  else max(1, min(self.SYNC_BATCH, int(self._sync_mb / self._blk_est))))
             if self._todo:
@@ -1552,7 +1756,9 @@ class ConsensusValidator:
                 for rid, req in list(self._reqs.items()):
                     if now - req["t"] > self.SYNC_REQ_TIMEOUT or id(req["q"]) not in live:
                         self.stats["sync_timeouts"] = self.stats.get("sync_timeouts", 0) + 1
-                        if req["addr"]: self._peer_busy[req["addr"]] = now + 5.0
+                        rq = req["q"]; rq.sync_fail = getattr(rq, "sync_fail", 0) + 1
+                        if req["addr"]:                  # V-078: repeated failures, longer pauses
+                            self._peer_busy[req["addr"]] = now + min(600.0, 5.0 * 2 ** (rq.sync_fail - 1))
                         self._sync_mb = max(self.SYNC_REPLY_MIN, self._sync_mb // 2)
                         del self._reqs[rid]; self._requeue(req["frm"], req["to"])
                 if gap >= self.SYNC_LAG:
@@ -1625,7 +1831,7 @@ class ConsensusValidator:
     def _fill_holes(self, items, f):
         """Store certificates for our holes, each verified exactly as a syncing peer would verify it
         (>2/3 of the validator set at that height, bound to this chain). Nothing else is trusted."""
-        from .finality import verify_finality_cert
+        from .finality import canonical_cert
         from .evidence import block_id
         lo = self._fill_lo(); bad = False
         for it in items:
@@ -1636,10 +1842,11 @@ class ConsensusValidator:
             if h not in self._holes or h < lo or h > self.node.height():
                 continue
             bid = block_id(blk)
-            if not verify_finality_cert(h, bid, cert, self.node.validator_set_at(h), self.reg, self.node.chain_id):
+            canon = canonical_cert(h, bid, cert, self.node.validator_set_at(h), self.reg, self.node.chain_id)
+            if canon is None:
                 bad = True; continue
             try:
-                self.certstore.put(h, bid, block_to_dict(blk), cert)
+                self.certstore.put(h, bid, block_to_dict(blk), canon)   # V-070: canonical only
             except Exception as ex:
                 self._cert_write_failed(ex); return
             self._holes.discard(h)
@@ -1685,17 +1892,28 @@ class ConsensusValidator:
             await asyncio.sleep(g.interval)
 
     async def _timeout_loop(self):
+        # V-064: one exception here used to end round timeouts for good (the task was never restarted),
+        # so a single bad input could leave a validator unable to leave a stuck round.
         while self.running:
             await asyncio.sleep(0.2)
-            if self.engine and time.monotonic() > self.round_deadline and not self.engine.decision:
-                # advance the engine's step/round on timeout
-                if self.engine.step == PROPOSE: self.engine.on_timeout(PROPOSE)
-                elif self.engine.step == PREVOTE: self.engine.on_timeout(PREVOTE)
-                else:
-                    self.engine.on_timeout(PRECOMMIT)       # round change
-                    self._propose_if_proposer()
+            try: await self._timeout_tick()
+            except asyncio.CancelledError: raise
+            except Exception as ex:
+                self.stats["timeout_loop_errors"] = self.stats.get("timeout_loop_errors", 0) + 1
+                if self.stats["timeout_loop_errors"] <= 5:
+                    print(f"[{self.me[:8]}] round timer error (kept running): {type(ex).__name__}: {ex}", flush=True)
                 self.round_deadline = time.monotonic() + self.round_timeout
-                await self._pump_engine()
+
+    async def _timeout_tick(self):
+        if self.engine and time.monotonic() > self.round_deadline and not self.engine.decision:
+            # advance the engine's step/round on timeout
+            if self.engine.step == PROPOSE: self.engine.on_timeout(PROPOSE)
+            elif self.engine.step == PREVOTE: self.engine.on_timeout(PREVOTE)
+            else:
+                self.engine.on_timeout(PRECOMMIT)       # round change
+                self._propose_if_proposer()
+            self.round_deadline = time.monotonic() + self.round_timeout
+            await self._pump_engine()
 
     async def _diag_loop(self):
         """Env-gated (CAIRN_DIAG) liveness tracer: append per-interval consensus state to

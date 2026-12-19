@@ -1,7 +1,7 @@
 """
 crypto_validation.py — Phase VI §5 cryptographic hardening checks.
 - negative/positive validation (KAT-style self-consistency)
-- CROSS-IMPLEMENTATION interoperability: pqcrypto (PQClean C) <-> dilithium-py (pure Python),
+- CROSS-IMPLEMENTATION interoperability: pqcrypto (Rust, backbone-ml-dsa) <-> dilithium-py (pure Python),
   both FIPS 204 ML-DSA-44 — a strong surrogate for official NIST KAT vectors
 - domain-separation enforcement (via crypto_core)
 - runtime CPU/backend detection
@@ -10,7 +10,7 @@ Run: python audit/pq_bench/crypto_validation.py
 """
 import sys, os, platform, hashlib
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from pqcrypto.sign import ml_dsa_44 as C          # compiled PQClean reference-C
+from pqcrypto.sign import ml_dsa_44 as C          # pqcrypto 1.0.0: Rust (backbone-ml-dsa), not PQClean
 from proto.crypto_core import SuiteRegistry, address
 
 P = []; F = []
@@ -26,7 +26,7 @@ print("="*88); print("CAIRN CRYPTOGRAPHIC VALIDATION (Phase VI §5)"); print("="
 pk, sk = C.keygen()
 msg = b"cairn-validation-message"
 sig = C.sign(sk, msg)
-ck("roundtrip verify (ML-DSA-44, PQClean C)", cverify(pk, msg, sig))
+ck("roundtrip verify (ML-DSA-44, pqcrypto)", cverify(pk, msg, sig))
 ok = cverify(pk, msg, sig[:-1] + bytes([sig[-1] ^ 1]))
 ck("tampered signature rejected", not ok)
 ok = cverify(pk, msg + b"x", sig)
@@ -70,7 +70,7 @@ print("\n[runtime detection]")
 print(f"  python          : {sys.version.split()[0]}")
 print(f"  platform        : {platform.platform()}  machine={platform.machine()}")
 print(f"  processor       : {platform.processor()[:60]}")
-print(f"  ML-DSA backend  : pqcrypto 1.0.0 (PQClean REFERENCE-C) — portable, NO AVX2 requirement")
+print(f"  ML-DSA backend  : pqcrypto 1.0.0 (Rust, backbone-ml-dsa 0.2.0) — portable, NO AVX2 requirement")
 print(f"  pk/sk/sig sizes : pk={C.PUBLIC_KEY_SIZE} sk={C.SECRET_KEY_SIZE} sig={C.SIGNATURE_SIZE} bytes")
 print(f"  OS randomness   : os.urandom (CSPRNG) used for keygen salts/nonces")
 

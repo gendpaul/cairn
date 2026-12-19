@@ -18,10 +18,14 @@ service yet.
 python -m proto.wallet new my-wallet.json
 ```
 
-It asks for a password twice and prints your address: `crn1` followed by 61 small letters
-and digits, 65 characters in all (for example `crn1qqq…`).
+It asks for a password twice (at least 12 characters) and prints your address: `crn1`
+followed by 61 small letters and digits, 65 characters in all (for example `crn1qqq…`).
 
-- The key is encrypted with scrypt (N = 2^14, r = 8, p = 1) and AES-256-GCM.
+- The key is encrypted with scrypt (N = 2^17, r = 8, p = 1, 128 MiB) and AES-256-GCM. Files
+  written before 2026-12-19 use N = 2^14 and still open.
+- The file is readable by your user only, and is written completely or not at all.
+- When the key is unlocked, the wallet checks that it belongs to the address in the file, so an
+  edited file is refused rather than used.
 - **There is no recovery phrase and no password reset.** If you lose the file or forget the
   password, the CRN in that address is gone. Make a backup (below) and keep the password
   somewhere safe.
@@ -46,7 +50,9 @@ python -m proto.wallet backup my-wallet.json my-wallet.backup.json   # still enc
 python -m proto.wallet recover my-wallet.json                         # asks for the password
 ```
 
-`recover` only confirms that the password opens the key; it never shows the key.
+`recover` only confirms that the password opens the key; it never shows the key. `backup`
+never overwrites an existing file. Keep backups outside any project or shared folder (and
+never in a folder that is synced or published, such as a git repository).
 
 ## Check a balance
 

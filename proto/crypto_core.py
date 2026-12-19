@@ -4,7 +4,10 @@ proto.crypto_core — compiled PQ signature core + versioned suite registry.
 ISOLATED PROTOTYPE (Phase III). Does NOT import or modify the cairn/ package.
 Architecture-neutral: knows nothing about accounts vs UTXO.
 
-Backend: `pqcrypto` (compiled PQClean C). ML-DSA-44/65 (FIPS 204) + SLH-DSA-128s
+Backend: `pqcrypto` 1.0.0, Python bindings to Rust code. Its ML-DSA is the `backbone-ml-dsa` crate
+(0.2.0); keys and signing randomness come from `getrandom` (the OS source). It is NOT PQClean (an
+earlier note said so; corrected 2026-12-19, V-095) and it has no independent audit: Cairn checks it
+against NIST ACVP vectors and the pure-Python dilithium-py (audit/pq_bench). ML-DSA-44/65 (FIPS 204) + SLH-DSA-128s
 (FIPS 205) as a conservative fallback/break-glass suite. A liboqs backend can be
 slotted behind the same SuiteSpec interface for AVX2-optimized speed on target HW.
 
@@ -48,6 +51,9 @@ class SuiteSpec:
         return self._sign(sk, msg)
 
     def verify(self, pk: bytes, msg: bytes, sig: bytes) -> bool:
+        # V-084: exact sizes before the library sees them (a short key must never reach native code)
+        if len(pk) != self.pk_len or len(sig) != self.sig_len:
+            return False
         # pqcrypto raises on invalid; normalize to bool.
         try:
             self._verify(pk, msg, sig)

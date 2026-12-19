@@ -56,12 +56,25 @@ def _write_tmp(data: bytes, suffix: str) -> str:
     return path
 
 
+def _load_chain(ctx, cert_pem: bytes, key_pem: bytes):
+    """V-092: ssl loads a key only from a file; the temporary copies are removed at once (they were
+    left in the temp folder, one per dial in pinned mode)."""
+    import os
+    c = _write_tmp(cert_pem, ".crt"); k = _write_tmp(key_pem, ".key")
+    try:
+        ctx.load_cert_chain(c, k)
+    finally:
+        for p in (c, k):
+            try: os.unlink(p)
+            except OSError: pass
+
+
 def server_context(cert_pem: bytes, key_pem: bytes, peer_cert_pems: list[bytes], network_id: str) -> ssl.SSLContext:
     """TLS 1.3 server context requiring a client cert pinned to one of peer_cert_pems."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3            # TLS 1.3 only
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-    ctx.load_cert_chain(_write_tmp(cert_pem, ".crt"), _write_tmp(key_pem, ".key"))
+    _load_chain(ctx, cert_pem, key_pem)
     ctx.verify_mode = ssl.CERT_REQUIRED                     # mutual auth: client MUST present a cert
     ctx.check_hostname = False                              # we pin by cert, not hostname
     if peer_cert_pems:
@@ -75,7 +88,7 @@ def client_context(cert_pem: bytes, key_pem: bytes, server_cert_pem: bytes, netw
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-    ctx.load_cert_chain(_write_tmp(cert_pem, ".crt"), _write_tmp(key_pem, ".key"))
+    _load_chain(ctx, cert_pem, key_pem)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.load_verify_locations(cadata=server_cert_pem.decode())   # pin: only this cert is trusted
@@ -113,7 +126,7 @@ AUTH_VERSION = 1
 def open_server_context(cert_pem: bytes, key_pem: bytes, network_id: str) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3; ctx.maximum_version = ssl.TLSVersion.TLSv1_3
-    ctx.load_cert_chain(_write_tmp(cert_pem, ".crt"), _write_tmp(key_pem, ".key"))
+    _load_chain(ctx, cert_pem, key_pem)
     ctx.verify_mode = ssl.CERT_NONE                 # identity is proven in the auth handshake instead
     ctx.set_alpn_protocols([ALPN_PREFIX + network_id])
     return ctx
