@@ -33,7 +33,7 @@ network.json (published by the network's operator; every node of a network uses 
    "block_interval": 1.0, "seeds": [{"host": "203.0.113.5", "port": 7200, "id": "crn1…"}]}
 """
 from __future__ import annotations
-import asyncio, getpass, json, os, shutil, signal, sys, tempfile, time
+import asyncio, getpass, json, os, re, shutil, signal, sys, tempfile, time
 
 from . import admission as adm
 from . import diskguard as DG
@@ -89,6 +89,8 @@ def load_network(path) -> dict:
     for k in ("network", "alloc", "admission"):
         if k not in n: raise NodeError(f"network file lacks '{k}' (on-chain admission is required)")
     if not isinstance(n["network"], str) or not n["network"]: raise NodeError("network name must be a string")
+    if "chain_id" in n and not (isinstance(n["chain_id"], str) and re.fullmatch(r"[0-9a-f]{16,128}", n["chain_id"])):
+        raise NodeError("network file: chain_id must be the lowercase hex printed by `network-id`")
     try:
         AdmissionParams(**n["admission"]).validate()
         alloc, locks = [], []
@@ -174,6 +176,16 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     net = load_network(network_file)
     if os.path.exists(os.path.join(datadir, "config.json")):
         raise NodeError(f"{datadir} is already a node directory; refusing to overwrite")
+    # V-089: the network file is the trust root (balances, stakes, rules), so it must state the chain ID
+    # its contents produce, and the operator compares that ID with the one the network publishes
+    # through a second channel. A file with a missing or wrong ID is refused here, not at first run.
+    if not net.get("chain_id"):
+        raise NodeError("the network file has no chain_id. Ask the network for a complete file; if you are "
+                        "creating the network, add the ID that `network-id` prints (see NETWORK_FILE.md)")
+    cid = chain_id_of(net)
+    if net["chain_id"] != cid:
+        raise NodeError(f"the network file states chain_id {net['chain_id'][:16]}…, but its contents produce "
+                        f"{cid[:16]}…: the file was altered or damaged. Get it again from the network")
     os.makedirs(datadir, exist_ok=True)
     try: os.chmod(datadir, 0o700)
     except OSError: pass
@@ -202,6 +214,8 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     _jdump(os.path.join(datadir, "config.json"), cfg)
     print(f"node directory : {datadir}")
     print(f"network        : {net['network']}")
+    print(f"chain id       : {cid}")
+    print("                 compare it with the chain ID the network publishes (its website, for example)")
     print(f"node identity  : {ident}")
     print(f"listens on     : {host}:{port}" + (f" (advertised as {advertise}:{port})" if advertise else ""))
     print("start it with  : python -m proto.cairn_node run " + datadir)
@@ -254,6 +268,9 @@ def cmd_run(datadir):
     except DG.StorageHalted as e:
         raise NodeError(f"storage check refused to start: {e}")
     cid = _cid(nd)
+    if not net.get("chain_id"):
+        print("WARNING: this node's network file states no chain_id (V-089). Check this chain's ID with the "
+              f"network and add it to {os.path.join(datadir, 'network.json')}: {cid}")
     if net.get("chain_id") and net["chain_id"] != cid:
         nd.close()
         raise NodeError(f"this chain's id {cid[:16]}… is not the network's {net['chain_id'][:16]}…: "

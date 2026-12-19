@@ -24,7 +24,7 @@ from .mempool import Mempool
 from . import admission as adm
 from . import peerbook as PB
 from .evidence import wire_vote_ok, wire_prop_ok
-from .evidence import (SUITE, vote_bytes, proposal_bytes, block_id, verify_sig, strict_vote,
+from .evidence import (SUITE, vote_bytes, proposal_bytes, qc_digest, block_id, verify_sig, strict_vote,
                        make_evidence, MAX_EVIDENCE_PER_BLOCK)
 
 STEP_RANK = {PREVOTE: 1, PRECOMMIT: 2}
@@ -787,9 +787,8 @@ class ConsensusValidator:
                     self.stats["proposals"] += 1
                     msg = {"t": "prop", "r": m.round, "bid": m.block_hash,
                            "blk": block_to_dict(blk), "v": self.me, "vr": m.valid_round,
-                           "pk": self.pk.hex(),          # V-054: proposals are signed
-                           "sig": self.reg.sign(SUITE, "vote", self.sk, proposal_bytes(
-                               blk.height, m.round, m.block_hash, m.valid_round, self.chain)).hex()}
+                           "pk": self.pk.hex()}          # V-054: proposals are signed
+                    q = None
                     if m.valid_round >= 0 and m.qc is not None:
                         # attach the SIGNED prevotes backing the QC so receivers verify it (V-022)
                         sigs = [self.signed_pv[(m.qc.round, v, m.qc.block_hash)] for v in m.qc.voters
@@ -797,6 +796,9 @@ class ConsensusValidator:
                         msg["qc"] = {"h": m.qc.height, "r": m.qc.round, "bh": m.qc.block_hash,
                                      "vset": m.qc.vset, "voters": list(m.qc.voters)}
                         msg["qc_sigs"] = sigs
+                        q = qc_digest(msg["qc"], sigs)    # V-079: and sign what is attached
+                    msg["sig"] = self.reg.sign(SUITE, "vote", self.sk, proposal_bytes(
+                        blk.height, m.round, m.block_hash, m.valid_round, self.chain, q)).hex()
                     await self._bcast(msg)
             else:  # Vote
                 await self._emit_vote(m)
@@ -1295,10 +1297,20 @@ class ConsensusValidator:
             if blk.new_root or not bid_ok:
                 self.stats["prop_bad_id"] = self.stats.get("prop_bad_id", 0) + 1
                 self._penalize(q, 25, "prop_bad_id"); return
+            try:
+                qd = qc_digest(m["qc"], m.get("qc_sigs")) if "qc" in m else None
+            except (TypeError, ValueError):
+                qd = "unencodable"
             if not verify_sig(self.reg, m["v"], m.get("pk"), proposal_bytes(
-                    blk.height, m["r"], m["bid"], m.get("vr", -1), self.chain), m.get("sig")):
+                    blk.height, m["r"], m["bid"], m.get("vr", -1), self.chain, qd), m.get("sig")):
                 self.stats["prop_bad_sig"] = self.stats.get("prop_bad_sig", 0) + 1
                 self._penalize(q, 25, "prop_bad_sig"); return
+            if m.get("vr", -1) < 0 and blk.proposer != m["v"]:
+                # V-083: a new block names whoever signed its proposal as its proposer (who receives
+                # the block reward and fees). A re-proposal (vr >= 0) keeps the original proposer: its
+                # block already gathered > 2/3 prevotes when it was new, so it passed this check then.
+                self.stats["prop_wrong_proposer"] = self.stats.get("prop_wrong_proposer", 0) + 1
+                self._penalize(q, 25, "prop_wrong_proposer"); return
             self.seen.add(_content_key("prop", m))                   # V-071: verified content only
             self.blocks[m["bid"]] = blk
             if self.engine and blk.height != self.engine.height:

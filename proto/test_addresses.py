@@ -130,6 +130,8 @@ class TestOlderFiles(unittest.TestCase):
                    "alloc": [[new, 0, 1000]]}
             np_ = os.path.join(d, "net.json")
             with open(np_, "w") as f: json.dump(net, f)
+            net["chain_id"] = CN.chain_id_of(CN.load_network(np_))       # V-089: init requires it
+            with open(np_, "w") as f: json.dump(net, f)
             r = subprocess.run([sys.executable, "-m", "proto.cairn_node", "init", os.path.join(d, "n1"), np_, "--key", ks],
                                env=env, cwd=ROOT, capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr); self.assertIn(new, r.stdout)

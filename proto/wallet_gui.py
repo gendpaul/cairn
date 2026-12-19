@@ -159,6 +159,13 @@ class Setup(ttk.Frame):
                     "Your wallet is a file holding your key, locked with a password. The password is asked "
                     "for every transaction. There is no password reset: if you forget it, nobody can open "
                     "the wallet, including you.")
+        try:                                               # V-089: the network the node was set up for
+            n = WC.CN._jload(os.path.join(self.svc.node_dir, "network.json"))
+            ttk.Label(b, text=f"Network {n['network']}, chain ID {n['chain_id']}. Check that this ID is the one "
+                              "the network publishes (on its website, for example).", style="Muted.TLabel",
+                      wraplength=640, justify="left").pack(anchor="w", pady=(8, 0))
+        except (OSError, ValueError, KeyError):
+            pass
         self.mode = tk.StringVar(value="new")
         ttk.Radiobutton(b, text="Create a new wallet", variable=self.mode, value="new", command=self._mode).pack(anchor="w", pady=(12, 0))
         ttk.Radiobutton(b, text="Restore from a backup file", variable=self.mode, value="restore", command=self._mode).pack(anchor="w")
@@ -280,16 +287,19 @@ class Review(tk.Toplevel):
         return not self.p.confirm_unknown or len("".join(self.retyped.get().split())) == WC.RETYPE
 
     def _ready(self):
-        ok = self._retype_ok() and bool(self.pw.get())
+        ok = self._retype_ok() and bool(self.pw.get()) and not getattr(self, "_busy", False)
         self.go.state(["!disabled"] if ok else ["disabled"])
 
     def send(self):
+        if getattr(self, "_busy", False): return           # one attempt at a time (Enter pressed twice)
         if not (self._retype_ok() and self.pw.get()): return
+        self._busy = True
         self.go.state(["disabled"]); self.msg.config(text="Signing and sending…", style="Muted.TLabel")
         pw = self.pw.get(); self.pw.set("")
         def ok(rec):
-            self.destroy(); self.on_sent(rec)
+            self._busy = False; self.destroy(); self.on_sent(rec)
         def bad(m):
+            self._busy = False
             self.msg.config(text=m, style="Bad.TLabel"); self._ready()
         self.app.worker.call(self.app.svc.submit, self.p, pw, retyped=self.retyped.get(), ok=ok, err=bad)
 
@@ -414,7 +424,8 @@ class Main(ttk.Frame):
         f = self.tabs["Node"]
         self.node_vars = {}
         grid = ttk.Frame(f); grid.pack(anchor="w")
-        for i, (k, label) in enumerate([("state", "Node"), ("network", "Network"), ("node", "Node identity"),
+        for i, (k, label) in enumerate([("state", "Node"), ("network", "Network"), ("chain_id", "Chain ID"),
+                                        ("node", "Node identity"),
                                         ("height", "Height (finalized)"), ("peers", "Connections"),
                                         ("validators", "Validators"), ("software", "Software"), ("dir", "Data folder")]):
             ttk.Label(grid, text=label, style="Muted.TLabel").grid(row=i, column=0, sticky="w", padx=(0, 16), pady=2)
@@ -454,7 +465,7 @@ class Main(ttk.Frame):
             self.pending_note.config(text=f"{len(pend)} transaction(s) waiting to be included." if pend else "")
             self.stake_text.set(stake_summary(st, ch) if st else "Staking is not available on this network.")
             self.fill_history(pend, ov.get("history") or [])
-        for k in ("network", "node", "software"):
+        for k in ("network", "chain_id", "node", "software"):
             self.node_vars[k].set(nd.get(k) or "–")
         self.node_vars["state"].set("running" + (" (synced)" if nd.get("synced") else " (catching up)") if nd.get("running") else "stopped")
         self.node_vars["height"].set(f"{nd.get('height', 0):,} ({nd.get('finalized', 0):,})" if nd.get("height") is not None else "–")

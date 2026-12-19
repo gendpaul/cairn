@@ -31,7 +31,7 @@ connect. Whoever launches a network publishes it; node operators pass it to
 |---|---|
 | `network` | the network's name. Nodes on different names cannot connect (it is part of the TLS setup and of every connection greeting) |
 | `tag` | distinguishes relaunches of otherwise identical files; it changes the chain ID |
-| `chain_id` | the ID the starting state produces; nodes refuse a chain with a different ID |
+| `chain_id` | the ID the starting state produces. Required: `init` refuses a file without it, or one whose contents produce a different ID |
 | `block_interval` | target seconds between blocks |
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
 | `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults)) |

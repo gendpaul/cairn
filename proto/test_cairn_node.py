@@ -73,9 +73,22 @@ class TestFiles(unittest.TestCase):
             code, out = py("-m", "proto.cairn_node", "init", os.path.join(d, "x"), np_)
             self.assertEqual(code, 1); self.assertIn("admission is required", out)
 
+            # V-089: init needs the chain id in the file, and refuses one that the contents do not produce
+            code, out = py("-m", "proto.cairn_node", "init", os.path.join(d, "y"), bp)
+            self.assertEqual(code, 1); self.assertIn("altered or damaged", out)
+            nocid = {k: v for k, v in net.items() if k != "chain_id"}; ncp = os.path.join(d, "nocid.json")
+            with open(ncp, "w") as f: json.dump(nocid, f)
+            code, out = py("-m", "proto.cairn_node", "init", os.path.join(d, "z"), ncp)
+            self.assertEqual(code, 1); self.assertIn("has no chain_id", out)
+            for x in ("y", "z"): self.assertFalse(os.path.exists(os.path.join(d, x, "config.json")))
+            with open(ncp, "w") as f: json.dump(dict(nocid, chain_id="NOT-HEX"), f)
+            code, out = py("-m", "proto.cairn_node", "init", os.path.join(d, "w"), ncp)
+            self.assertEqual(code, 1); self.assertIn("lowercase hex", out)
+
             nd = os.path.join(d, "full")
             code, out = py("-m", "proto.cairn_node", "init", nd, p, "--port", 7300)
             self.assertEqual(code, 0, out); self.assertIn("node identity  : crn1q", out)
+            self.assertIn(f"chain id       : {net['chain_id']}", out)
             for f in ("config.json", "network.json", "node.key", "tls.cert", "tls.key"):
                 self.assertTrue(os.path.exists(os.path.join(nd, f)), f)
             if os.name == "posix":

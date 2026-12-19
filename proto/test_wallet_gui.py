@@ -114,7 +114,8 @@ class TestWindow(unittest.TestCase):
                 app.close()
                 until(lambda: not app.winfo_exists(), 60, "the window closes")
             except tk.TclError:
-                pass                                           # the window is gone: closed
+                if not getattr(app, "_closing", False): raise   # a Tk error before closing is a failure
+                # otherwise the window is gone: closed
             finally:
                 if app.svc.node and app.svc.node.p and app.svc.node.p.poll() is None: app.svc.node.stop()
                 for p_ in procs: p_.terminate()

@@ -36,6 +36,13 @@ and prints the node's identity (`crn1qqq…`). Options:
 A node without `--key` gets a new identity key. It holds no funds and only names the node on
 the network. `init` refuses to touch a folder that is already a node folder.
 
+`init` also checks the network file. The file must state its `chain_id`, and the file's
+contents must produce that ID; otherwise `init` refuses, because the file was altered or is
+incomplete. `init` prints the chain ID: **compare it with the one the network publishes**
+(on its website, for example). The file sets everyone's starting balances and the rules, so a
+substituted file means a different chain. The desktop wallet shows the chain ID during setup
+and on its Node tab.
+
 ## 2. Open the port
 
 To accept connections from other nodes, allow incoming TCP on the port (7200 by default) in
@@ -188,6 +195,14 @@ one replaces it if its fee is at least as high, at most three times.
 
 A validator fills its blocks by fee, highest first, then in order of arrival. One account gets at
 most an eighth of a block (25 transactions), so a few accounts cannot fill every block.
+
+## Upgrading: re-proposals and block proposers
+
+When a validator proposes a block again in a later round, it attaches proof that more than
+two-thirds of validators already backed it, and its signature now covers that proof. A new
+block must also name the validator that signed its proposal as its proposer (who receives the
+block reward and fees). Nodes refuse proposals that break either rule. Older nodes cannot check
+the new signatures, so every validator of a network must upgrade together.
 
 ## Upgrading: transaction expiry
 

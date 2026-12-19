@@ -628,5 +628,93 @@ class TestAddressPoisoning(unittest.TestCase):                    # V-090
         asyncio.run(go())
 
 
+class TestProposalBinding(unittest.TestCase):                     # V-079, V-083
+    def _setup(self, d, rnd):
+        from .test_slashing import BY
+        for i in range(len(K)):
+            n = _node(d, f"pb{i}")
+            cv = ConsensusValidator(n, *K[i], n.validator_set_at(1), "127.0.0.1", 0, [], reg)
+            cv._start_height(); cv.engine.outbox.clear()
+            if cv.engine.proposer(rnd) != cv.me: return cv, BY[cv.engine.proposer(rnd)]
+        raise AssertionError("no validator other than the proposer")
+
+    def _sign(self, cv, k, blk, r, vr, qc=None, sigs=None):
+        from .evidence import proposal_bytes, qc_digest
+        bid = block_id(blk); h = blk.height
+        m = {"t": "prop", "r": r, "bid": bid, "blk": block_to_dict(blk), "v": k[0], "vr": vr, "pk": k[1].hex()}
+        q = None
+        if qc is not None:
+            m["qc"] = qc; m["qc_sigs"] = sigs; q = qc_digest(qc, sigs)
+        m["sig"] = reg.sign(SUITE, "vote", k[2], proposal_bytes(h, r, bid, vr, cv.chain, q)).hex()
+        return m
+
+    def test_new_block_names_its_signer(self):                        # V-083
+        async def go():
+            with tempfile.TemporaryDirectory() as d:
+                cv, pk = self._setup(d, 0); h = cv.node.height() + 1
+                other = next(k[0] for k in K if k[0] != pk[0])
+                bad = Block(h, cv.node.stored_root(), other, cv.node.policy.permitted_reward(h))
+                m = self._sign(cv, pk, bad, 0, -1)
+                await cv._on_msg(_raw(m), m)
+                self.assertEqual(cv.stats.get("prop_wrong_proposer"), 1)
+                self.assertNotIn(m["bid"], cv.blocks); self.assertEqual(cv.engine.proposals, {})
+                good = Block(h, cv.node.stored_root(), pk[0], cv.node.policy.permitted_reward(h))
+                m = self._sign(cv, pk, good, 0, -1)
+                await cv._on_msg(_raw(m), m)
+                self.assertIn(m["bid"], cv.blocks)
+        asyncio.run(go())
+
+    def test_reproposal_certificate_is_signed(self):                  # V-079
+        from .evidence import strict_vote
+        async def go():
+            with tempfile.TemporaryDirectory() as d:
+                cv, pk = self._setup(d, 1); h = cv.node.height() + 1
+                orig = next(k for k in K if k[0] != pk[0])       # proposed in round 0 by someone else
+                blk = Block(h, cv.node.stored_root(), orig[0], cv.node.policy.permitted_reward(h))
+                bid = block_id(blk)
+                sigs = [strict_vote(_vote(K[i], h, 0, PREVOTE, bid, cv.chain)) for i in range(3)]
+                qc = {"h": h, "r": 0, "bh": bid, "vset": cv.engine.vset,
+                      "voters": [s_["v"] for s_ in sigs]}
+                honest = self._sign(cv, pk, blk, 1, 0, qc, sigs)
+                for forged in ({k_: v_ for k_, v_ in honest.items() if k_ not in ("qc", "qc_sigs")},  # stripped
+                               dict(honest, qc_sigs=sigs[:1]),                                     # thinned
+                               dict(honest, qc=dict(qc, voters=qc["voters"][:1]))):                # edited
+                    await cv._on_msg(_raw(forged), forged)
+                self.assertEqual(cv.stats.get("prop_bad_sig"), 3, "a relay cannot alter the certificate")
+                self.assertNotIn(bid, cv.blocks)
+                await cv._on_msg(_raw(honest), honest)
+                self.assertEqual(cv.stats.get("prop_bad_sig"), 3)
+                self.assertIn(bid, cv.blocks, "the original proposer is kept on a re-proposal")
+                self.assertIsNone(cv.stats.get("prop_wrong_proposer"))
+        asyncio.run(go())
+
+    def test_real_reproposal_round_trips(self):
+        """The sender's own path (_emit_all) and the receiver's check agree on the signed certificate
+        after the message has been through JSON, as on the wire."""
+        from .evidence import strict_vote
+        from .bft import QC
+        async def go():
+            with tempfile.TemporaryDirectory() as d:
+                cv, pk = self._setup(d, 1)                         # cv receives; pk proposes round 1
+                n2 = _node(d, "sender")
+                snd = ConsensusValidator(n2, *pk, n2.validator_set_at(1), "127.0.0.1", 0, [], reg)
+                snd._start_height(); snd.engine.outbox.clear(); h = n2.height() + 1
+                orig = next(k for k in K if k[0] != pk[0])
+                blk = Block(h, n2.stored_root(), orig[0], n2.policy.permitted_reward(h)); bid = block_id(blk)
+                snd.blocks[bid] = blk
+                for i in range(3):
+                    snd.signed_pv[(0, K[i][0], bid)] = strict_vote(_vote(K[i], h, 0, PREVOTE, bid, snd.chain))
+                out = []
+                async def grab(m): out.append(json.loads(json.dumps(m)))
+                snd._bcast = grab
+                await snd._emit_all([Proposal(h, 1, bid, pk[0], 0,
+                                              QC(h, 0, bid, snd.engine.vset, tuple(K[i][0] for i in range(3))))])
+                m = out[0]; self.assertEqual(len(m["qc_sigs"]), 3)
+                await cv._on_msg(_raw(m), m)
+                self.assertIsNone(cv.stats.get("prop_bad_sig")); self.assertIn(bid, cv.blocks)
+                self.assertEqual(cv.engine.proposals[1].valid_round, 0)
+        asyncio.run(go())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,11 +37,19 @@ def vote_bytes(height, rnd, step, block_hash, chain=None):
     if chain: d["c"] = chain                 # absent on chains without admission (RC2 preimage)
     return codec.encode(d)
 
-def proposal_bytes(height, rnd, bid, valid_round, chain=None):
+def proposal_bytes(height, rnd, bid, valid_round, chain=None, qc=None):
     # step "propose" can never be parsed as a vote; valid_round is shifted (the codec is unsigned)
     d = {"h": height, "r": rnd, "s": "propose", "b": bid, "vr": valid_round + 1}
     if chain: d["c"] = chain
+    if qc: d["q"] = qc                       # V-079: the attached certificate (qc_digest), when there is one
     return codec.encode(d)
+
+def qc_digest(qc, qc_sigs) -> str:
+    """V-079: what a re-proposal's signature covers of the certificate attached to it (the QC and the
+    signed prevotes backing it, as sent). Unsigned, anyone relaying an honest re-proposal could strip
+    or thin the certificate and have that copy arrive first, so nodes saw an unproven re-proposal and
+    prevoted nil: a liveness attack needing no key."""
+    return hashlib.sha256(codec.encode({"qc": qc, "sigs": list(qc_sigs or [])})).hexdigest()
 
 def block_id(blk) -> str:
     from .p2p import block_to_dict           # lazy: p2p imports consensus_min
