@@ -13,7 +13,7 @@ config.json (all amounts in pebbles; 1 CRN = 100,000,000 pebbles):
   {"keystore": "faucet.keystore.json",   "node_db": "node.db",
    "node": ["127.0.0.1", 7200],          "net": "cairn-testnet-x",   "node_id": null,
    "listen": ["127.0.0.1", 8780],        "allow_origin": "https://example.org",
-   "grant": 10000000000, "fee": 0,       "pow_bits": 18,
+   "grant": 10000000000, "fee": "min",   "pow_bits": 18,
    "per_address_s": 86400, "per_ip_s": 86400, "per_hour": 60, "reserve": 0,
    "state": "faucet.state.json",         "trust_proxy": false}
 
@@ -26,6 +26,9 @@ Spam guard: the requester's browser must find `solution` such that SHA-256(c ":"
 `bits` zero bits (about 2^bits hashes, a few seconds). The puzzle is bound to the address, expires,
 and is accepted once. It is a cost on each request, not a way of earning CRN. Limits on top: one grant
 per address and per IP address per period, a cap per hour, and a stop when the faucet runs low.
+
+"fee": "min" (the default) pays the default minimum fee that nodes relay (proto.mempool); a number sets
+the fee in pebbles. If the faucet's node requires more, grants fail with a message saying so.
 """
 from __future__ import annotations
 import asyncio, getpass, hashlib, hmac, ipaddress, json, os, re, sqlite3, sys, threading, time
@@ -43,7 +46,7 @@ RESUBMIT_AFTER = 30.0     # s: a pending grant the chain has not taken by then i
 CHALLENGE_TTL = 300       # s
 
 DEFAULTS = {"node": ["127.0.0.1", 7200], "net": None, "node_id": None, "listen": ["127.0.0.1", 8780],
-            "allow_origin": None, "grant": 100 * 10**8, "fee": 0, "pow_bits": 18,
+            "allow_origin": None, "grant": 100 * 10**8, "fee": "min", "pow_bits": 18,
             "per_address_s": 86400, "per_ip_s": 86400, "per_hour": 60, "reserve": 0,
             "state": "faucet.state.json", "trust_proxy": False}
 
@@ -115,6 +118,11 @@ class ChainView:
 class Faucet:
     def __init__(self, cfg: dict, sk: bytes, keystore: dict, chain: ChainView, clock=time.time, submit=None):
         self.cfg = dict(DEFAULTS, **cfg); self.sk = sk; self.chain = chain; self.clock = clock
+        if self.cfg["fee"] == "min":                     # the default minimum fee nodes relay
+            from .mempool import DEFAULT_MIN_FEE_PER_BYTE, suite_min_fee
+            self.cfg["fee"] = suite_min_fee(wallet.reg, wallet.SUITE, DEFAULT_MIN_FEE_PER_BYTE)
+        if type(self.cfg["fee"]) is not int or self.cfg["fee"] < 0:
+            raise ValueError('faucet config: "fee" must be "min" or a whole number of pebbles')
         self.addr = keystore["address"]; self.pk = bytes.fromhex(keystore["pubkey"])
         self.secret = os.urandom(32)                     # challenges die with a restart, by design
         self.lock = threading.Lock()

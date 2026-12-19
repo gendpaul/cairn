@@ -467,6 +467,13 @@ class WalletService:
 
     @property
     def node_dir(self): return os.path.join(self.home, "node")
+
+    def min_fee(self) -> int:
+        """The smallest fee (pebbles) the wallet's own node relays for this wallet's transactions."""
+        from .mempool import DEFAULT_MIN_FEE_PER_BYTE, suite_min_fee
+        try: per_byte = CN.min_fee_setting(CN._jload(os.path.join(self.node_dir, "config.json")))
+        except (OSError, ValueError, CN.NodeError): per_byte = DEFAULT_MIN_FEE_PER_BYTE
+        return suite_min_fee(wallet.reg, SUITE, per_byte)
     @property
     def chain_db(self): return os.path.join(self.node_dir, CN.DB)
     @property
@@ -550,12 +557,16 @@ class WalletService:
         return out
 
     # ---- building, signing, sending ----
-    def prepare(self, kind: str, to_text: str = "", amount_text: str = "0", fee_text: str = "0") -> Prepared:
+    def prepare(self, kind: str, to_text: str = "", amount_text: str = "0", fee_text: str = "") -> Prepared:
         if kind not in ("transfer", "bond", "unbond", "unjail"):
             raise WalletError(f"unknown transaction type {kind}")
         to = check_address(to_text) if kind == "transfer" else self.address
         amount = 0 if kind == "unjail" else parse_crn(amount_text)
-        fee = parse_crn(fee_text or "0", "fee", allow_zero=True)
+        least = self.min_fee()
+        fee = parse_crn(fee_text, "fee", allow_zero=True) if (fee_text or "").strip() else least
+        if fee < least:
+            raise WalletError(f"The fee must be at least {plain_crn(least)} CRN: your node does not pass on "
+                              "transactions that pay less. (Fees go to the validator that includes it.)")
         st = self.node_status()
         if not st.get("running"):
             raise WalletError("Start the node first: the wallet sends through its own node.")

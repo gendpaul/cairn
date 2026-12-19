@@ -95,7 +95,7 @@ class TestGrants(Base):
         f = self.make(); r = self.claim(A[0])
         self.assertEqual((r["ok"], r["amount"], r["to"]), (True, GRANT, A[0]))
         tx = self.sent[0]
-        self.assertEqual((tx.frm, tx.to, tx.amount, tx.nonce, tx.fee, tx.kind), (FADDR, A[0], GRANT, 1, 0, "transfer"))
+        self.assertEqual((tx.frm, tx.to, tx.amount, tx.nonce, tx.fee, tx.kind), (FADDR, A[0], GRANT, 1, 96_500, "transfer"), "the default minimum fee")
         self.assertTrue(verify_tx(reg, tx, None))
 
     def test_limits(self):

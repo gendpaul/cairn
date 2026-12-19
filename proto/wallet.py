@@ -29,7 +29,10 @@ The wallet greets the node with a throwaway key made for that one connection, ne
 It reports a submission only after the node has proved its identity and admitted the connection; the
 node then relays the transaction. Inclusion in a block is NOT confirmed: check with `balance`.
 
-Amounts and fees are in pebbles (1 CRN = 100,000,000 pebbles). bond/unbond/unjail need a chain with
+Amounts and fees are in pebbles (1 CRN = 100,000,000 pebbles). <fee> may be `min`: the default minimum
+that nodes relay, 25 peb per byte, which is 96,500 peb (about 0.001 CRN) for a standard transaction.
+A node may set its own minimum; the wallet learns it in the greeting and sends nothing that pays less.
+bond/unbond/unjail need a chain with
 on-chain validator admission. Bonding makes you a CANDIDATE; the chain decides at each epoch
 boundary whether you join the set, and your node must be running to validate. Bonded stake can be
 burned for double-signing; unbonded stake stays slashable until it is released.
@@ -242,6 +245,14 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> d
         ident = address(SUITE, ppk)
         if node_id is not None and ident != node_id:
             raise SubmitError(f"the node proved identity {ident}, not the expected {node_id}: nothing sent")
+        mf = ph.get("mf", 0)
+        if type(mf) is int and mf > 0:
+            from .mempool import tx_min_fee
+            need = tx_min_fee(tx, mf)
+            if tx.fee < need:
+                raise SubmitError(f"this node relays only transactions paying at least {need:,} peb "
+                                  f"({mf} peb per byte); this one pays {tx.fee:,}: nothing sent. "
+                                  "Use the fee `min`, or at least that amount")
         # admitted? the node announces its height to every admitted peer about once a second
         status = None
         try:
@@ -301,11 +312,21 @@ def _delivered(info, host, port):
             "the node relays it to the validators")
 
 
+def parse_fee(fee) -> int:
+    """A fee in pebbles, or `min`: the default minimum that nodes relay (proto.mempool)."""
+    from .mempool import DEFAULT_MIN_FEE_PER_BYTE, suite_min_fee
+    if str(fee).strip().lower() == "min":
+        return suite_min_fee(reg, SUITE, DEFAULT_MIN_FEE_PER_BYTE)
+    try: v = int(fee)
+    except ValueError: print(f"not submitted: the fee must be a number of pebbles or `min`, not {fee!r}"); sys.exit(1)
+    if v < 0: print("not submitted: the fee cannot be negative"); sys.exit(1)
+    return v
+
 def _build(ks, node_db, kind, to, amount, fee):
     """Sign a tx for the chain of `node_db`, after checking it against that node's state with the
     chain's own rules (the same apply_tx that block execution uses, on a scratch overlay)."""
     from .consensus_min import apply_tx, overlay
-    d = _load(ks); amount = int(amount); fee = int(fee)
+    d = _load(ks); amount = int(amount); fee = parse_fee(fee)
     n = _open_state(node_db)
     try:
         frm = d["address"]

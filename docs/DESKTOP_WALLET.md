@@ -83,7 +83,9 @@ With only one of the two, nobody can, including you.
 
 - **Overview:** your address with a Copy button; the available, staked, locked and unstaking
   amounts; whether the balances are final.
-- **Send:** paste the address, enter the amount and fee, then Review.
+- **Send:** paste the address, enter the amount, then Review. The fee starts at your node's
+  minimum (0.000965 CRN by default; see [Node: minimum fee](NODE.md#minimum-fee)). You may raise
+  it, not lower it: your node does not pass on a transaction that pays less.
 - **Staking:** your validator status, any stake lock and what you can unstake now, plus
   stake, unstake and unjail. See [Becoming a validator](VALIDATOR.md).
 - **History:** payments sent and received, with their status (pending, in a block, finalized,

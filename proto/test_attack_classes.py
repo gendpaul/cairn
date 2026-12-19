@@ -490,5 +490,52 @@ class TestSmallFixes(unittest.TestCase):
         self.assertIn(",", format_crn(1000 * PEB))                 # the display form keeps separators
 
 
+class TestMinimumFee(unittest.TestCase):                          # V-068 residual: block space is not free
+    def test_amount(self):
+        from .mempool import suite_min_fee, DEFAULT_MIN_FEE_PER_BYTE, tx_min_fee
+        self.assertEqual(DEFAULT_MIN_FEE_PER_BYTE, 25)
+        self.assertEqual(suite_min_fee(reg, SUITE, 25), 96_500)           # 3,860 bytes x 25 peb
+        t = _pay(K[1], OUT[0], 5, 1, "c", fee=0)
+        self.assertEqual(tx_min_fee(t, 25), 96_500, "known before signing = after signing")
+
+    def test_pool_and_relay(self):
+        async def go():
+            with tempfile.TemporaryDirectory() as d:
+                n = _node(d); cv, peer = _cv(n)
+                await cv._on_msg(*_msg(_pay(K[1], OUT[0], 5, 1, n.chain_id, fee=0)))
+                self.assertEqual(len(cv.mempool), 1, "no minimum set: zero fee accepted (library default)")
+                n2 = _node(d, "b")
+                cv2 = ConsensusValidator(n2, *K[0], n2.validator_set_at(1), "127.0.0.1", 0, [], reg,
+                                         min_fee_per_byte=25)
+                peer2 = _Q(); cv2.peers = {"p": (None, peer2)}
+                for fee in (0, 96_499):
+                    await cv2._on_msg(*_msg(_pay(K[1], OUT[0], 5, 1, n2.chain_id, fee=fee)))
+                self.assertEqual(cv2.stats.get("tx_refused_fee_below_minimum"), 2)
+                self.assertEqual(len(cv2.mempool), 0); self.assertEqual(_relayed(peer2), 0)
+                await cv2._on_msg(*_msg(_pay(K[1], OUT[0], 5, 1, n2.chain_id, fee=96_500)))
+                self.assertEqual(len(cv2.mempool), 1); self.assertEqual(_relayed(peer2), 1)
+                with self.assertRaises(ValueError):
+                    ConsensusValidator(n2, *K[0], n2.validator_set_at(1), "127.0.0.1", 0, [], reg, min_fee_per_byte=-1)
+        asyncio.run(go())
+
+    def test_node_announces_its_minimum(self):
+        async def go():
+            with tempfile.TemporaryDirectory() as d:
+                n = _node(d)
+                cv = ConsensusValidator(n, *K[0], n.validator_set_at(1), "127.0.0.1", 0, [], reg, min_fee_per_byte=25)
+                cv.tls = {"mode": "open", "network": "net"}; cv._my_fp = "fp"
+                w, sent = TestNetworkLimits._fake_io(None, cv, lambda sent: (_ for _ in ()).throw(ValueError("x")))
+                await cv._handshake(None, w, True)
+                self.assertEqual(sent[0]["mf"], 25)
+        asyncio.run(go())
+
+    def test_node_setting(self):
+        from .cairn_node import min_fee_setting, NodeError
+        self.assertEqual(min_fee_setting({}), 25, "nodes set up before the setting get the default")
+        self.assertEqual(min_fee_setting({"min_fee_per_byte": 0}), 0)
+        for bad in (-1, 2.5, "25", True):
+            with self.assertRaises(NodeError): min_fee_setting({"min_fee_per_byte": bad})
+
+
 if __name__ == "__main__":
     unittest.main()

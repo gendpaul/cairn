@@ -141,7 +141,10 @@ class TestLive(unittest.TestCase):
                 self.assertEqual(code, 0, out); self.assertIn("RUNNING", out)
                 code, out = py("-m", "proto.wallet", "balance", ks, full)
                 self.assertEqual(code, 0, out); self.assertIn("100,000,000,000 pebbles", out)
+                self.assertEqual(status(full).get("min_fee_per_byte"), 25, "new nodes get the default minimum fee")
                 code, out = py("-m", "proto.wallet", "send", ks, full, dest, 777, 1)
+                self.assertEqual(code, 1, out); self.assertIn("relays only transactions paying at least 96,500 peb", out)
+                code, out = py("-m", "proto.wallet", "send", ks, full, dest, 777, "min")
                 self.assertEqual(code, 0, out)
                 self.assertIn(f"node {st['node']} on network 'cairn-node-test'", out)
 

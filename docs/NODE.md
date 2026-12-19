@@ -19,7 +19,7 @@ This creates `~/cairn-node` (readable only by you) with:
 | File | What it is |
 |---|---|
 | `network.json` | a copy of the network file |
-| `config.json` | listening address, port, disk thresholds |
+| `config.json` | listening address, port, disk thresholds, minimum fee |
 | `node.key` | the node's identity key (secret; mode 0600) |
 | `tls.cert`, `tls.key` | the node's TLS certificate and key (`tls.key` is secret) |
 
@@ -161,7 +161,22 @@ refuses, and does not pass on, a transaction:
 - whose number (nonce) the account has already used;
 - whose nonce is more than 64 ahead of the account's last used one;
 - that the account cannot pay, together with its other waiting transactions (amount plus fee);
-- that costs nothing (amount and fee both 0) from an account that holds nothing.
+- that costs nothing (amount and fee both 0) from an account that holds nothing;
+- that pays less than the node's minimum fee (below).
+
+### Minimum fee
+
+A node passes on and includes only transactions that pay at least `min_fee_per_byte` pebbles per
+byte, set in `config.json`. The default is **25**. The bytes counted are the public key, the
+signature and 128 for the other fields: 3,860 bytes for a standard (ML-DSA-44) transaction, so
+the default minimum is **96,500 pebbles (0.000965 CRN)**. A node set up before this setting
+existed uses the default.
+
+This is each node's own policy, not a chain rule: a block that holds a cheaper transaction is
+still valid, and an operator may set any amount, including 0. A node tells wallets its minimum
+when they connect, and `status` shows it. It exists so that filling blocks costs something:
+spam that fills every block of a network with 5-second blocks costs about 3,300 CRN a day at the
+default. The amount is a testnet value, to be reviewed before any mainnet.
 
 It keeps at most 10,000 waiting transactions. When full, a new one gets in only by paying a higher
 fee than the cheapest one waiting at the end of another account's queue. A waiting transaction is

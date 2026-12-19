@@ -75,6 +75,7 @@ class TestWindow(unittest.TestCase):
                 until(lambda: m.status.cget("text").startswith("Synced"), 120, "the node syncs")
                 until(lambda: m.cards["bal"].cget("text") == "1,000 CRN", 30, "the balance card")
 
+                self.assertEqual(m.fee.get(), "0.000965", "the fee starts at the node's minimum")
                 m.to.set(" " + dest + "\n"); m.amount.set("12.5"); m.review_send()
                 until(lambda: any(isinstance(w, G.Review) for w in app.winfo_children()), 30, "the review dialog")
                 r = next(w for w in app.winfo_children() if isinstance(w, G.Review))
@@ -100,9 +101,9 @@ class TestWindow(unittest.TestCase):
                 def row_status():
                     for iid in m.tree.get_children():
                         v = m.tree.item(iid, "values")
-                        if v[2] == "−12.5 CRN": return v[4]
+                        if v[2] == "−12.500965 CRN": return v[4]   # amount plus the minimum fee
                 until(lambda: row_status() == "finalized", 90, "the payment is finalized in History")
-                until(lambda: m.cards["bal"].cget("text") == "987.5 CRN", 30, "the balance drops by the amount")
+                until(lambda: m.cards["bal"].cget("text") == "987.499035 CRN", 30, "the balance drops by amount and fee")
                 self.assertIn("Not staking", m.stake_text.get())
                 errors = [x for x in shown if x[0] == "showerror"]
                 self.assertEqual(errors, [], errors)

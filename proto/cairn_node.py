@@ -42,6 +42,7 @@ from .admission import AdmissionParams
 from .bft_net import ConsensusValidator, SOFTWARE_VERSION
 from .crypto_core import SuiteRegistry, address, parse_address, address_of_record, AddressError
 from .evidence import SUITE
+from .mempool import DEFAULT_MIN_FEE_PER_BYTE, suite_min_fee
 from .monetary import ScheduleGPolicy
 from .node import Node
 
@@ -197,7 +198,7 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     shutil.copyfile(network_file, os.path.join(datadir, "network.json"))
     cfg = {"listen": [host, int(port)], "advertise": advertise, "allow_local_addrs": bool(local),
            "local_groups": bool(local),
-           "disk_warn_gb": 10, "disk_critical_gb": 2}
+           "disk_warn_gb": 10, "disk_critical_gb": 2, "min_fee_per_byte": DEFAULT_MIN_FEE_PER_BYTE}
     _jdump(os.path.join(datadir, "config.json"), cfg)
     print(f"node directory : {datadir}")
     print(f"network        : {net['network']}")
@@ -216,6 +217,15 @@ def cmd_network_id(network_file):
     return 0
 
 
+def min_fee_setting(cfg) -> int:
+    """The node's minimum fee in pebbles per byte (config.json "min_fee_per_byte"; nodes set up before
+    this setting existed get the default). Node policy, not a chain rule: each operator chooses."""
+    v = cfg.get("min_fee_per_byte", DEFAULT_MIN_FEE_PER_BYTE)
+    if type(v) is not int or v < 0:
+        raise NodeError('config.json: "min_fee_per_byte" must be a whole number of pebbles, 0 or more')
+    return v
+
+
 def _status(cv, nd, me, net, t0) -> dict:
     h = nd.height()
     return {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "t": time.time(), "pid": os.getpid(),
@@ -225,11 +235,13 @@ def _status(cv, nd, me, net, t0) -> dict:
             "inbound": sum(1 for (_w, q) in list(cv.peers.values()) if getattr(q, "inbound", False)),
             "validator": me in cv.stakes, "validators": len(cv.stakes),
             "jailed_until": (adm.jail_info(nd.state, me)[0] or None),
-            "halted": cv.halted, "uptime_s": int(time.monotonic() - t0)}
+            "halted": cv.halted, "uptime_s": int(time.monotonic() - t0),
+            "min_fee_per_byte": cv.mempool.min_fee_per_byte}
 
 
 def cmd_run(datadir):
     cfg = _jload(os.path.join(datadir, "config.json"))
+    mf = min_fee_setting(cfg)
     net = load_network(os.path.join(datadir, "network.json"))
     me, pk, sk = load_key(datadir)
     db = os.path.join(datadir, DB)
@@ -257,11 +269,14 @@ def cmd_run(datadir):
     boot = [(s["host"], int(s["port"])) for s in net["seeds"] if s.get("id") != me]
     tls["expect"] = seed_pins(net, me)
     cv = ConsensusValidator(nd, me, pk, sk, nd.validator_set_at(nd.height() + 1), host, int(port), boot, reg,
-                            tls=tls, block_interval=float(net["block_interval"]), disk_guard=guard)
+                            tls=tls, block_interval=float(net["block_interval"]), disk_guard=guard,
+                            min_fee_per_byte=mf)
     status_p = os.path.join(datadir, "status.json"); t0 = time.monotonic()
     print("*** CAIRN NODE: pre-launch software; test-network CRN has NO value ***")
     print(f"network {net['network']}  chain {cid[:16]}…  node {me}")
     print(f"listening on {host}:{port}; height {nd.height()}; {len(boot)} seed(s)")
+    print(f"minimum fee {mf} peb/byte ({suite_min_fee(reg, SUITE, mf):,} peb for a standard transaction)"
+          if mf else "minimum fee: none (this node relays zero-fee transactions)")
 
     async def reporter():
         last_log = 0.0

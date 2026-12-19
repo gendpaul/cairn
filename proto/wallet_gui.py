@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
 from . import wallet_core as WC
-from .wallet_core import WalletError, format_crn, chunked
+from .wallet_core import WalletError, format_crn, chunked, plain_crn
 
 VOID, MIDNIGHT, SLATE, GLACIER, ICE = "#050810", "#101827", "#253D59", "#729BB9", "#E1EBF4"
 WARN_BG, WARN_FG, BAD_FG, GOOD_FG = "#3A2E10", "#F2D27A", "#F29A8A", "#8FD6A8"
@@ -327,10 +327,11 @@ class Main(ttk.Frame):
     # ---- send ----
     def build_send(self):
         f = self.tabs["Send"]
-        self.to, self.amount, self.fee = tk.StringVar(), tk.StringVar(), tk.StringVar(value="0")
+        least = plain_crn(self.svc.min_fee())
+        self.to, self.amount, self.fee = tk.StringVar(), tk.StringVar(), tk.StringVar(value=least)
         labeled_entry(f, "Send to (paste the address; do not type it)", self.to, font=mono(), width=76)
         labeled_entry(f, "Amount (CRN)", self.amount, width=24)
-        labeled_entry(f, "Fee (CRN; this network has no minimum fee)", self.fee, width=24)
+        labeled_entry(f, f"Fee (CRN; at least {least}, paid to the validator that includes it)", self.fee, width=24)
         self.send_msg = ttk.Label(f, text="", style="Bad.TLabel", wraplength=820); self.send_msg.pack(anchor="w", pady=8)
         self.review_btn = ttk.Button(f, text="Review…", style="Primary.TButton", command=self.review_send)
         self.review_btn.pack(anchor="w")
@@ -343,7 +344,8 @@ class Main(ttk.Frame):
                              ok=ok, err=lambda m: self.send_msg.config(text=m))
 
     def sent(self, rec):
-        self.to.set(""); self.amount.set(""); self.fee.set("0")
+        self.to.set(""); self.amount.set(""); self.fee.set(plain_crn(self.svc.min_fee()))
+        self.stake_fee.set(plain_crn(self.svc.min_fee()))
         note = f" ({rec['note']})" if rec.get("note") else ""
         messagebox.showinfo("Sent", f"{KIND_LABEL[rec['kind']]} handed to your node{note}.\n\n"
                             "It is final once a finalized block includes it: follow it under History.")
@@ -354,9 +356,10 @@ class Main(ttk.Frame):
         f = self.tabs["Staking"]
         self.stake_text = tk.StringVar(value="")
         ttk.Label(f, textvariable=self.stake_text, wraplength=820, justify="left").pack(anchor="w")
-        self.stake_amount, self.stake_fee = tk.StringVar(), tk.StringVar(value="0")
+        least = plain_crn(self.svc.min_fee())
+        self.stake_amount, self.stake_fee = tk.StringVar(), tk.StringVar(value=least)
         labeled_entry(f, "Amount (CRN)", self.stake_amount, width=24)
-        labeled_entry(f, "Fee (CRN)", self.stake_fee, width=24)
+        labeled_entry(f, f"Fee (CRN; at least {least})", self.stake_fee, width=24)
         row = ttk.Frame(f); row.pack(anchor="w", pady=10)
         for kind, label in (("bond", "Stake…"), ("unbond", "Unstake…"), ("unjail", "Unjail…")):
             ttk.Button(row, text=label, command=lambda k=kind: self.review_stake(k)).pack(side="left", padx=(0, 8))

@@ -44,7 +44,7 @@ This guide is for whoever runs the faucet. People requesting CRN use the page on
      "listen": ["127.0.0.1", 8780],
      "allow_origin": "https://your-site.example",
      "grant": 1000000000,
-     "fee": 0,
+     "fee": "min",
      "pow_bits": 18,
      "per_address_s": 86400,
      "per_ip_s": 86400,
@@ -61,7 +61,7 @@ This guide is for whoever runs the faucet. People requesting CRN use the page on
    | `node`, `net`, `node_id` | where grants are sent, and the network and identity that node must prove (`status` shows the identity) |
    | `listen` | where the HTTP service listens |
    | `allow_origin` | the website's origin; only pages from it may call the faucet |
-   | `grant`, `fee` | pebbles per grant, and the fee on each (no minimum fee exists) |
+   | `grant`, `fee` | pebbles per grant, and the fee on each: `"min"` (the default) pays the default minimum fee nodes pass on (see [Node: minimum fee](NODE.md#minimum-fee)) |
    | `pow_bits` | puzzle difficulty; each extra bit doubles the visitor's work |
    | `per_address_s`, `per_ip_s`, `per_hour` | the limits |
    | `reserve` | pebbles the faucet never gives away |

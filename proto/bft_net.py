@@ -200,7 +200,8 @@ class ConsensusValidator:
                  stakes: dict[str, int], host: str, port: int, bootstrap, reg=None, tls=None,
                  serve_sync: bool = True, bind_src: bool = False, block_interval: float = 0.0,
                  disk_guard=None, cert_retain: int | None = None,
-                 history_depth: int | None = None, sync_budget_bps: int | None = None):
+                 history_depth: int | None = None, sync_budget_bps: int | None = None,
+                 min_fee_per_byte: int = 0):
         self.node = node; self.me = me; self.pk = pk; self.sk = sk
         # V-044 storage protection: optional DiskGuard (proto.diskguard). On a CRITICAL level or any
         # storage write failure the validator stops signing and shuts down gracefully, leaving a
@@ -225,6 +226,9 @@ class ConsensusValidator:
         self.stakes = dict(stakes); self.reg = reg or SuiteRegistry()
         self.host = host; self.port = port; self.bootstrap = bootstrap
         self.peers = {}; self.seen = _Seen(100_000); self.mempool = Mempool()   # V-060/V-061: bounded, checked
+        if type(min_fee_per_byte) is not int or min_fee_per_byte < 0:
+            raise ValueError("min_fee_per_byte must be a whole number of pebbles, 0 or more")
+        self.mempool.min_fee_per_byte = min_fee_per_byte          # node policy (proto.mempool)
         self.guard = DoubleSignGuard(node.path + ".votes")
         self._votelog = None                             # V-050 I/O thread, started by serve()
         self._shut = False                               # serve() has ended: sign nothing more
@@ -1029,6 +1033,8 @@ class ConsensusValidator:
             nonce = os.urandom(16).hex()
             hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "pk": self.pk.hex(), "n": nonce}
             if self.software: hello["sw"] = self.software
+            if self.mempool.min_fee_per_byte:                     # so a wallet can refuse to send too little
+                hello["mf"] = self.mempool.min_fee_per_byte
             self._write_frame(writer, hello)
             await writer.drain()
             ph = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)

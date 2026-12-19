@@ -33,6 +33,35 @@ def same_tx(a, b) -> bool:
            (b.frm, b.to, b.amount, b.nonce, b.fee, b.kind, b.suite_id, b.pubkey, b.sig)
 
 
+# ---- minimum fee (node policy, NOT a consensus rule: a block with a cheaper transaction is still valid)
+# A node relays and proposes only transactions paying at least `per_byte` pebbles per byte. The size
+# counted is the key, the signature and a fixed allowance for the other fields, so it is known before
+# signing. ML-DSA-44: 1,312 + 2,420 + 128 = 3,860 bytes; at the default 25 peb/byte, 96,500 peb
+# (about 0.001 CRN) per transaction.
+DEFAULT_MIN_FEE_PER_BYTE = 25      # what the node program (proto.cairn_node) uses unless configured
+FEE_OVERHEAD_BYTES = 128
+
+
+def fee_bytes(pk_len: int, sig_len: int) -> int:
+    return pk_len + sig_len + FEE_OVERHEAD_BYTES
+
+
+def min_fee(pk_len: int, sig_len: int, per_byte: int) -> int:
+    return per_byte * fee_bytes(pk_len, sig_len)
+
+
+def tx_min_fee(tx, per_byte: int) -> int:
+    """A transaction's minimum fee. A signature of the wrong length cannot lower it: such a transaction
+    fails signature verification anyway."""
+    return min_fee(len(tx.pubkey), len(tx.sig), per_byte)
+
+
+def suite_min_fee(reg, suite_id: int, per_byte: int) -> int:
+    """The minimum fee for a transaction signed with `suite_id`, before signing (for wallets)."""
+    s = reg.get(suite_id)
+    return min_fee(s.pk_len, s.sig_len, per_byte)
+
+
 def _stake(state, addr) -> int:
     f = getattr(state, "stake", None)
     return f(addr) if f is not None else 0
@@ -46,6 +75,7 @@ class Mempool(dict):
     REFUSED_TTL = 10.0          # s: V-069, a refused transaction sent again is refused from a memo
     REFUSED_CAP = 50_000
     EXPIRE_EVERY = 5.0          # s: V-069, the full expiry scan runs at most this often
+    min_fee_per_byte = 0        # set by the node (proto.cairn_node: DEFAULT_MIN_FEE_PER_BYTE unless configured)
 
     def __init__(self):
         super().__init__()
@@ -99,6 +129,8 @@ class Mempool(dict):
         cur = state.nonce(tx.frm)
         if tx.nonce <= cur: return "stale"                         # V-060: that nonce is used already
         if tx.nonce > cur + self.NONCE_WINDOW: return "nonce_too_far"
+        if self.min_fee_per_byte and tx.fee < tx_min_fee(tx, self.min_fee_per_byte):
+            return "fee_below_minimum"                             # V-068: block space is not free
         bal = state.balance(tx.frm); cost = tx_cost(tx)
         if cost > bal: return "insufficient_balance"
         if cost == 0 and bal == 0 and _stake(state, tx.frm) == 0:

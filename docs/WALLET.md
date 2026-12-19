@@ -77,11 +77,14 @@ grant. Grants are small, for trying Cairn out. No main network exists yet.
 python -m proto.wallet send my-wallet.json ~/cairn-node <to-address> <amount> <fee>
 ```
 
-Example: send 2.5 CRN with no fee:
+Example: send 2.5 CRN with the minimum fee:
 
 ```sh
-python -m proto.wallet send my-wallet.json ~/cairn-node crn1qqq… 250000000 0
+python -m proto.wallet send my-wallet.json ~/cairn-node crn1qqq… 250000000 min
 ```
+
+`min` is the default minimum fee that nodes pass on: 96,500 pebbles (0.000965 CRN) for a
+standard transaction. You may pay more; a validator fills its blocks highest fee first.
 
 What happens:
 
@@ -100,7 +103,9 @@ The wallet then says `delivered`. That means your node accepted the connection, 
 the transaction is in a block yet. Check with `balance` after a few blocks: the nonce goes up
 by one when it is included.
 
-There is **no minimum fee** at present. Fees go to the validator that proposes the block.
+Fees go to the validator that proposes the block. Each node sets a minimum fee (see
+[Node: minimum fee](NODE.md#minimum-fee)) and announces it when the wallet connects. If your fee
+is below it, the wallet says so and sends nothing.
 
 ### Sending through another node
 

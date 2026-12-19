@@ -106,7 +106,7 @@ class TestLiveTLS(unittest.TestCase):
                     tls = {"mode": "open", "cert": cert, "key": key, "network": NET, "allow_local_addrs": True}
                     cvs.append(ConsensusValidator(n, *k, {kk[0]: W for kk in K}, "127.0.0.1", ports[i],
                                                   [("127.0.0.1", ports[j]) for j in range(i)], reg, tls=tls,
-                                                  bind_src=True, block_interval=0.2))
+                                                  bind_src=True, block_interval=0.2, min_fee_per_byte=25))
                 v0 = cvs[0]
                 real_admit = v0._admit
                 def spy(ident, inbound, ip, expected=None):
@@ -119,14 +119,15 @@ class TestLiveTLS(unittest.TestCase):
                 async def operator():
                     await relay.start()
                     db = os.path.join(d, "n0.db")
-                    async def send(amount, *opts, port=ports[0]):
+                    async def send(amount, *opts, port=ports[0], fee="min"):
                         v0.node.db.commit()
-                        return await run_cli("send", ks, db, DEST, amount, 1, "127.0.0.1", port, *opts)
+                        return await run_cli("send", ks, db, DEST, amount, fee, "127.0.0.1", port, *opts)
                     while v0.node.height() < 3: await asyncio.sleep(0.2)
                     log["wrong_net"] = await send(11, "--net", "cairn-other")
                     log["wrong_id"] = await send(12, "--node-id", K[2][0])
                     log["relay"] = await send(13, port=relay_port)
                     log["dead"] = await send(14, port=dead_port)
+                    log["low_fee"] = await send(15, fee=1)      # below the node's minimum: nothing sent
                     log["bal0"] = v0.node.state.balance(DEST)
                     log["ok"] = await send(777, "--net", NET, "--node-id", K[0][0])
                     h0 = v0.node.height()
@@ -144,7 +145,7 @@ class TestLiveTLS(unittest.TestCase):
                 return cvs
 
             cvs = asyncio.run(go())
-            for k in ("wrong_net", "wrong_id", "relay", "dead", "ok", "ok_default"):
+            for k in ("wrong_net", "wrong_id", "relay", "dead", "low_fee", "ok", "ok_default"):
                 print(f"    {k}: exit {log[k][0]}: {log[k][1].strip().splitlines()[-1][:150]}")
 
             code, out = log["wrong_net"]
@@ -156,6 +157,8 @@ class TestLiveTLS(unittest.TestCase):
             self.assertGreaterEqual(log["auth_fail"], 1, "the real node also rejected the relayed greeting")
             code, out = log["dead"]
             self.assertEqual(code, 1, out); self.assertIn("not submitted:", out)
+            code, out = log["low_fee"]                     # the node's minimum, learned in its greeting
+            self.assertEqual(code, 1, out); self.assertIn("relays only transactions paying at least 96,500 peb", out)
 
             code, out = log["ok"]
             self.assertEqual(code, 0, out)

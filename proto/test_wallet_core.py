@@ -265,14 +265,19 @@ class TestLive(unittest.TestCase):
                 wait(lambda: entry(r1["id"]) and entry(r2["id"]), 90, "both transfers finalized")
                 self.assertEqual([entry(r1["id"])["status"], entry(r2["id"])["status"]], ["finalized"] * 2)
                 self.assertEqual(s.overview()["pending"], [])
-                self.assertEqual(s.overview()["chain"]["balance"], 1000 * PEB - 350_000_000)
+                FEE = s.min_fee(); self.assertEqual(FEE, 96_500, "the default minimum, filled in by prepare")
+                self.assertEqual((r1["tx"]["fee"], r2["tx"]["fee"]), (FEE, FEE))
+                self.assertEqual(s.overview()["chain"]["balance"], 1000 * PEB - 350_000_000 - 2 * FEE)
+                with self.assertRaises(WC.WalletError) as e: s.prepare("transfer", friend, "1", "0.0009")
+                self.assertIn("The fee must be at least 0.000965 CRN", str(e.exception))
+                self.assertEqual(s.prepare("transfer", friend, "1", "0.002").fee, 200_000, "more than the minimum is fine")
 
                 # an incoming payment (signed by a validator's key, sent to a validator node)
                 import asyncio
                 from .consensus_min import Tx, sign_tx
                 with open(vs[0][0]) as f: vk = json.load(f)
                 with WC.ChainView(s.chain_db) as v: vnonce = v.account(vk["addr"])["nonce"]; cid = v.chain_id
-                tin = sign_tx(reg, Tx(vk["addr"], me, 3 * PEB, vnonce + 1, 0, SUITE, bytes.fromhex(vk["pk"])),
+                tin = sign_tx(reg, Tx(vk["addr"], me, 3 * PEB, vnonce + 1, FEE, SUITE, bytes.fromhex(vk["pk"])),
                               bytes.fromhex(vk["sk"]), cid)
                 asyncio.run(wallet.submit_open(tin, "127.0.0.1", ports[0], net["network"], vk["addr"]))
                 wait(lambda: any(x["dir"] == "in" and x["amount"] == 3 * PEB for x in s.overview()["history"]),
@@ -302,7 +307,11 @@ class TestLive(unittest.TestCase):
                 s._send = lambda rec: None
                 r6 = s.submit(s.prepare("transfer", friend, "0.1"), GOOD_PW); s._send = real_send
                 ks = WC.load_keystore(kp); sk = WC.unlock(ks, GOOD_PW)
-                other = sign_tx(reg, Tx(me, friend, 4 * PEB // 10, r6["nonce"], 0, SUITE, bytes.fromhex(ks["pubkey"])), sk, cid)
+                low = sign_tx(reg, Tx(me, friend, 4 * PEB // 10, r6["nonce"], 0, SUITE, bytes.fromhex(ks["pubkey"])), sk, cid)
+                with self.assertRaises(wallet.SubmitError) as e:  # the node's greeting names its minimum
+                    asyncio.run(wallet.submit_open(low, "127.0.0.1", ports[1], net["network"], vs[1][1]))
+                self.assertIn("relays only transactions paying at least 96,500 peb", str(e.exception))
+                other = sign_tx(reg, Tx(me, friend, 4 * PEB // 10, r6["nonce"], FEE, SUITE, bytes.fromhex(ks["pubkey"])), sk, cid)
                 asyncio.run(wallet.submit_open(other, "127.0.0.1", ports[1], net["network"], vs[1][1]))
                 wait(lambda: not s.overview()["pending"], 90, "the other transaction is finalized")
                 self.assertTrue(any(x["id"] == r6["id"] and x["status"].startswith("replaced") for x in s.overview()["history"]))
@@ -316,7 +325,8 @@ class TestLive(unittest.TestCase):
                 self.assertIn("Start the node first", str(e.exception))
                 with WC.ChainView(s.chain_db) as v:
                     self.assertEqual(v.account(me)["nonce"], 5, "1, 2, 3, then 4 (r5 reused r4's) and 5 (the other one)")
-                    self.assertEqual(v.account(me)["bal"], 1000 * PEB - 350_000_000 + 3 * PEB - 25_000_000 - 75_000_000 - 40_000_000)
+                    self.assertEqual(v.account(me)["bal"], 1000 * PEB - 350_000_000 + 3 * PEB - 25_000_000 - 75_000_000 - 40_000_000
+                                     - 5 * FEE, "fees for r1, r2, r3, r5 and the other one")
             finally:
                 WC.RESEND_AFTER = WC_RESEND
                 if s.node: s.node.stop()
