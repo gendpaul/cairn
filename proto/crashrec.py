@@ -280,7 +280,7 @@ def verify(work, cfg):
     trans = nodes[3]._meta("vset_transitions", []) or []
     for h, bid, cert in css[3].db.execute("SELECT height, bid, cert FROM certs"):
         vset = nodes[3].validator_set_at(h)
-        if not verify_finality_cert(h, bid, json.loads(cert), vset, reg): bad += 1
+        if not verify_finality_cert(h, bid, css[3].get(h)["cert"], vset, reg): bad += 1
         checked += 1
         if trans and h >= trans[0][0]: post_transition += 1
     out["v3_certs_verified"] = checked; out["v3_certs_failed"] = bad

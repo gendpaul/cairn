@@ -219,6 +219,58 @@ On macOS, run it in a terminal you leave open, or under `tmux`.
 After such a stop it starts again only once free space is back above twice the stop level
 and the stored chain re-verifies. Free some space, then start it again.
 
+### How much the chain takes
+
+Almost all of it is the block history in `chain.db.certs`: every block with its finality
+certificate, the signed votes of more than 2/3 of the validators' stake. An ML-DSA-44 signature
+is 2,420 bytes and signatures cannot be combined, so each vote costs about 2.5 KB. Measured with
+`python -m proto.bench_certstore` (blocks without transactions, every validator voting, a commit
+record in every tenth block; transactions add to this):
+
+| Validators | Per block | Per day at 5 s blocks | 21 days | A year |
+|---|---|---|---|---|
+| 4 | 9.5 KB | 0.16 GB | 3.4 GB | 60 GB |
+| 21 | 43 KB | 0.74 GB | 16 GB | 270 GB |
+| 100 | 190 KB | 3.3 GB | 69 GB | 1.2 TB |
+
+The node keeps every vote it received for the newest 64 blocks, then only the fewest votes that
+still hold more than 2/3 of the stake. A certificate cut that way proves the same thing.
+
+### Pruned and archive nodes
+
+- **Pruned** (the default). The node keeps the newest blocks and drops older ones, in small
+  steps. On a network with validator admission it keeps the weak-subjectivity window
+  (`unbond_delay`: 362,880 blocks, 21 days, in the [proposed main network values](MAINNET_PARAMETERS.md)).
+  It also keeps the blocks at its [checkpoints](#checkpoints-and-the-weak-subjectivity-period).
+  Its disk use then stops growing: about 69 GB at 100 validators. It serves catch-up to nodes
+  that were offline for less than the window. It tells its peers the lowest block it has, and
+  refuses a request below that at once, so the peer asks another node.
+- **Archive**: `"archive": true` in `config.json`. The node keeps every block. Its disk use grows
+  by the per-day figure above for as long as it runs. A new node syncs from the network's first
+  block, so **some nodes must be archive nodes**. The network's seeds should be.
+- `"prune_keep_blocks": N` keeps another number of blocks (at least 1,000).
+
+A network without validator admission has no such window, and its nodes keep every block unless
+`prune_keep_blocks` is set. `status` shows the setting as `history`.
+
+Blocks a pruned node has dropped do not come back. To turn a pruned node into an archive node,
+set up a new node folder with `"archive": true` and let it sync from an archive node.
+
+Bitcoin Core keeps every block unless it is started with `-prune`; a pruned Bitcoin node keeps
+recent blocks only and does not serve old ones. Cairn is pruned by default because its blocks
+are much larger: at 100 validators an archive node adds about 1.2 TB a year, mostly signatures.
+
+A node checks every block's certificate when it syncs, as a Bitcoin node checks every block's
+proof of work. Checking only the certificates at validator-set changes, and trusting the blocks
+in between through their hash links, would need far less history. It is not done, for two
+reasons. The set at a height is computed from the state before it, so the node would have to
+run blocks it has not yet checked and undo them if the final certificate failed. And a false
+history would then need signatures only at its last height: validators that have since left the
+set signed nothing there in the real chain, so their signatures would contradict nothing and
+could not be punished. With a certificate for every block, a false history needs more than 2/3
+of the set to sign a second block at a height where they already signed the real one, which is
+evidence against each of them.
+
 ## Updating
 
 Stop the node, update the code (`git pull`, or check out the new release), reinstall
@@ -460,6 +512,25 @@ gives a different chain ID**: compute it again with `network-id` and publish the
 network relaunches for chain ID v2 anyway: start every node from a fresh directory. The new
 software refuses to open a chain database whose state uses the old form, with a message that
 names this section. Wallets read both forms of a node's history.
+
+## Upgrading: certificate store format and pruning
+
+`chain.db.certs` used to hold each block and certificate as JSON text, with every key and
+signature written out in hex: about 7.7 KB per vote, 0.85 MB per block at 100 validators. It now
+uses a binary form. Each validator's public key and address are stored once instead of in every
+vote, and old certificates keep only a minimal quorum (see [Disk space](#disk-space)). At 100
+validators a block takes about 190 KB instead of 850 KB.
+
+This is not a chain rule. Block ids, votes and what nodes send each other do not change: a node
+rebuilds the same bytes when it serves history. Nodes of both versions work together.
+
+- The first start converts an existing `chain.db.certs`, before the node joins the network. An
+  interrupted conversion continues at the next start. The file does not shrink; the space is
+  reused for new blocks.
+- Older versions cannot read the converted file. To go back to one, delete `chain.db.certs`
+  first (not `chain.db` or `chain.db.votes`).
+- Pruning is now the default on networks with validator admission. A node that should keep
+  every block needs `"archive": true` in its `config.json` before it starts with this version.
 
 ## What a node does not do yet
 

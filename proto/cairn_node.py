@@ -366,8 +366,7 @@ def checkpoint_startup_check(nd: Node, cps: dict, certs_path) -> list:
     cs = CertStore(certs_path)
     try:
         def stored(h):
-            r = cs.get(h)
-            return r["bid"] if r else None
+            return cs.bid(h)               # a pruned node keeps its checkpoints' rows
         conflicts, unconfirmed = CP.check_stored(nd.height(), cps, stored)
     finally:
         cs.close()
@@ -387,6 +386,38 @@ def cmd_network_id(network_file):
     if net.get("chain_id") and net["chain_id"] != cid:
         print(f"NOTE: the file states chain_id {net['chain_id']}, which does not match"); return 1
     return 0
+
+
+MIN_KEEP_BLOCKS = 1000        # a pruned node keeps at least this many (the certificate refill window)
+
+
+def history_setting(cfg, nd) -> int | None:
+    """How many recent blocks (with their certificates) the node keeps; None = all of them.
+    config.json "archive": true keeps everything (serves sync from genesis, like a Bitcoin node
+    without -prune). Otherwise "prune_keep_blocks", default the weak-subjectivity window
+    (unbond_delay) on chains with admission, so a node that was offline less than the window can
+    catch up from any peer. A chain without admission has no such window: it keeps everything."""
+    arch = cfg.get("archive", False)
+    if type(arch) is not bool:
+        raise NodeError('config.json: "archive" must be true or false')
+    keep = cfg.get("prune_keep_blocks")
+    if keep is not None and (type(keep) is not int or keep < MIN_KEEP_BLOCKS):
+        raise NodeError(f'config.json: "prune_keep_blocks" must be a whole number of blocks, at least {MIN_KEEP_BLOCKS}')
+    if arch:
+        if keep is not None:
+            raise NodeError('config.json: "archive": true keeps every block; remove "prune_keep_blocks"')
+        return None
+    if keep is not None:
+        return keep
+    return max(nd.admission.unbond_delay, MIN_KEEP_BLOCKS) if nd.admission is not None else None
+
+
+def history_text(keep, block_interval) -> str:
+    if keep is None:
+        return "history: archive (keeps every block and certificate; serves sync from genesis)"
+    days = keep * float(block_interval or 0) / 86400
+    return (f"history: pruned (keeps the newest {keep:,} blocks" + (f", about {days:.1f} days" if days else "")
+            + '; set "archive": true in config.json to keep everything)')
 
 
 def min_fee_setting(cfg) -> int:
@@ -418,6 +449,7 @@ def _status(cv, nd, me, net, t0) -> dict:
             "jailed_until": (adm.jail_info(nd.state, me)[0] or None),
             "halted": cv.halted, "uptime_s": int(time.monotonic() - t0),
             "min_fee_per_byte": cv.mempool.min_fee_per_byte, "latest_block": _latest_block(cv),
+            "history": "archive" if not cv.cert_retain else f"pruned {cv.cert_retain}",
             **cv.ws_status(), **key_status(cv, nd)}
 
 
@@ -426,8 +458,8 @@ def _latest_block(cv):
     node as its --checkpoint."""
     try:
         h = cv.certstore.max_height() if cv.certstore is not None else 0
-        r = cv.certstore.get(h) if h else None
-        return f"{h}:{r['bid']}" if r else None
+        bid = cv.certstore.bid(h) if h else None
+        return f"{h}:{bid}" if bid else None
     except Exception:
         return None
 
@@ -472,6 +504,10 @@ def cmd_run(datadir, checkpoints=None):
         cfg["checkpoints"] = CP.to_list({**cfg_cps, **cli_cps}); _jdump(cfg_p, cfg)
     window = nd.admission.unbond_delay if nd.admission is not None else None
     wsm = ws_mode_setting(cfg, net, window) if window else None
+    try:
+        keep = history_setting(cfg, nd)
+    except NodeError:
+        nd.close(); raise
     host, port = cfg["listen"]
     tls = {"mode": "open", "cert": open(os.path.join(datadir, "tls.cert"), "rb").read(),
            "key": open(os.path.join(datadir, "tls.key"), "rb").read(), "network": net["network"],
@@ -484,7 +520,8 @@ def cmd_run(datadir, checkpoints=None):
     tls["expect"] = seed_pins(net, ident)
     cv = ConsensusValidator(nd, me, pk, sk, nd.validator_set_at(nd.height() + 1), host, int(port), boot, reg,
                             tls=tls, block_interval=float(net["block_interval"]), disk_guard=guard,
-                            min_fee_per_byte=mf, checkpoints=cps, ws_window=window, ws_mode=wsm)
+                            min_fee_per_byte=mf, checkpoints=cps, ws_window=window, ws_mode=wsm,
+                            cert_retain=keep)
     status_p = os.path.join(datadir, "status.json"); t0 = time.monotonic()
     print("*** CAIRN NODE: pre-launch software; test-network CRN has NO value ***")
     print(f"network {net['network']}  chain {cid[:16]}…  node {ident}")
@@ -501,6 +538,7 @@ def cmd_run(datadir, checkpoints=None):
     p = CP.passed(nd.height(), cps)
     print(f"checkpoints {len(cps)}" + (f"; newest passed {p[0]}:{p[1][:16]}…" if p else "")
           + (f"; weak-subjectivity window {window} blocks ({wsm})" if window else ""))
+    print(history_text(keep, net.get("block_interval")))
     if unconfirmed:
         print(f"NOTE: no record of this node's blocks at checkpoint height(s) {unconfirmed[:5]}: cannot confirm them")
 
@@ -550,7 +588,7 @@ def cmd_status(datadir):
     running = not st.get("stopped") and age < 3 * STATUS_EVERY
     print(f"state          : {'RUNNING' if running else 'NOT RUNNING'} (status {int(age)} s old)")
     for k in ("network", "chain_id", "node", "software", "height", "finalized", "best_peer_height", "syncing",
-              "peers", "inbound", "validator", "validators", "jailed_until", "halted", "latest_block",
+              "peers", "inbound", "validator", "validators", "jailed_until", "halted", "latest_block", "history",
               "checkpoints", "checkpoint_passed", "checkpoint_next",
               "validator_account", "registered_key", "key_in_force", "key_matches"):
         print(f"{k:<15}: {st.get(k)}")

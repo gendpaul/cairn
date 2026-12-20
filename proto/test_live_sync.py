@@ -76,6 +76,7 @@ def _build_chain(d, vals, n_blocks, policy, cert_signers=None, transition=None):
         src.apply_block(blk)
         cs.put(h, bid, blk_dict, cert)
     root = src.stored_root(); src.close()
+    cs.close()                                  # checkpoints the WAL: callers copy the file
     return cs.path, root, genesis, gsupply, (transition[0] if transition else None), \
         (transition[1] if transition else None)
 

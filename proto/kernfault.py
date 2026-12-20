@@ -473,8 +473,10 @@ def _certs(datadir, i):
     import sqlite3
     p = os.path.join(datadir, f"v{i}", f"v{i}.db.certs")
     if not os.path.exists(p): return {}
-    db = sqlite3.connect(p)
-    out = {h: (bid, blk, cert) for h, bid, blk, cert in db.execute("SELECT height,bid,blk,cert FROM certs")}
+    from .certstore import Interned, wire_json
+    db = sqlite3.connect(p); lk = Interned(db)          # rows as their JSON (compact rows decoded)
+    out = {h: (bid, wire_json(blk, lk), wire_json(cert, lk))
+           for h, bid, blk, cert in db.execute("SELECT height,bid,blk,cert FROM certs")}
     db.close(); return out
 
 

@@ -26,6 +26,7 @@ from . import peerbook as PB
 from . import pqkex as PQ
 from .evidence import wire_vote_ok, wire_prop_ok
 from .checkpoints import CheckpointConflict
+from .certstore import minimal_quorum
 from .evidence import (SUITE, vote_bytes, proposal_bytes, qc_digest, block_id, verify_sig, strict_vote,
                        make_evidence, MAX_EVIDENCE_PER_BLOCK, signer)
 
@@ -121,17 +122,21 @@ class RawFrame(Mapping):
     def __len__(self): return len(self._dec())
 
 
-def build_blocks_frame(db, a: int, b: int, max_bytes: int, rid=None):
-    """Build a `blocks` sync reply for heights a..b straight from the cert store's stored JSON,
-    without decoding or re-encoding it (V-046). Contiguous from `a`, stops at the first gap, at most
-    `max_bytes` (always at least one block). Returns (RawFrame | None, n_blocks)."""
+def build_blocks_frame(db, a: int, b: int, max_bytes: int, rid=None, lookup=None):
+    """Build a `blocks` sync reply for heights a..b from the cert store (V-046), with the same JSON
+    bytes the store's old format held (certstore.wire_json: the wire format is unchanged). Contiguous
+    from `a`, stops at the first gap, at most `max_bytes` (always at least one block). `lookup`: the
+    connection's certstore.Interned cache. Returns (RawFrame | None, n_blocks)."""
+    from .certstore import Interned, wire_json
+    lookup = lookup or Interned(db)
     parts = []; size = 0; expect = int(a)
     for h, bid, blk, cert in db.execute(
             "SELECT height, bid, blk, cert FROM certs WHERE height BETWEEN ? AND ? ORDER BY height",
             (int(a), int(b))):
         if h != expect:
             break
-        piece = b'{"height": %d, "bid": "%s", "blk": %s, "cert": %s}' % (h, bid.encode(), bytes(blk), bytes(cert))
+        piece = b'{"height": %d, "bid": "%s", "blk": %s, "cert": %s}' % (
+            h, bid.encode(), wire_json(blk, lookup), wire_json(cert, lookup))
         if parts and size + len(piece) > max_bytes:
             break
         parts.append(piece); size += len(piece) + 2; expect += 1
@@ -1039,11 +1044,8 @@ class ConsensusValidator:
                     gone += (self.mempool.drop_used(self.node.state) + self.mempool.expire()
                              + self.mempool.drop_expired(blk.height + 1))
                 if gone: self.stats["tx_dropped_used"] = self.stats.get("tx_dropped_used", 0) + gone
-            if self.certstore is not None and self.cert_retain and blk.height % 1000 == 0 \
-                    and blk.height > self.cert_retain:
-                try: self.stats["cert_pruned"] = self.stats.get("cert_pruned", 0) + \
-                        self.certstore.prune_below(blk.height - self.cert_retain)
-                except Exception as ex: self._cert_write_failed(ex)
+            if self.certstore is not None and blk.height % self.PRUNE_EVERY == 0:
+                self._store_upkeep(blk.height)
             if blk.height % self.ckpt_every == 0:        # periodic bounded agreement checkpoint
                 self.checkpoints.append([blk.height, blk.new_root.hex(),
                                          self.stats["committed"], self.fin_txs, self.node.state.supply()])
@@ -1658,8 +1660,18 @@ class ConsensusValidator:
                     if len(ids) != applied:
                         ids = [(b.height, block_id(b)) for b in blks]
                     if len(certs) == applied:
-                        rows = [(h, bid, block_to_dict(b), c) for (h, bid), b, c in zip(ids, blks, certs)]
+                        # verified certificates more than THIN_AGE below the network's tip are stored
+                        # as a minimal quorum at once (see _store_upkeep); recent ones keep every vote
+                        top = max(self._max_peer_h, self.node.height()) - self.THIN_AGE
+                        rows = [(h, bid, block_to_dict(b),
+                                 (minimal_quorum(h, bid, c, self.node.validator_set_at(h)) or c) if h <= top else c)
+                                for (h, bid), b, c in zip(ids, blks, certs)]
                         self.certstore.put_many(rows)            # one commit per reply
+                        if ids[0][0] <= top:
+                            self.certstore.thin_done(ids[0][0], min(ids[-1][0], top))
+                        if self.cert_retain and self.node.height() > self.cert_retain:
+                            # a pruned node catching up a long way keeps to its window as it goes
+                            self._prune_certs(self.node.height(), limit=2 * applied + self.PRUNE_BATCH)
                     else:                                        # (a load-only client): no certificates
                         self._holes.update(h for h, _b in ids)
                 except Exception as ex:
@@ -1800,9 +1812,10 @@ class ConsensusValidator:
         history reads, reply assembly and compression never run on the consensus event loop)."""
         db = getattr(self._tl, "db", None)
         if db is None:
+            from .certstore import Interned
             db = sqlite3.connect(f"file:{self.certstore.path}?mode=ro", uri=True)
-            self._tl.db = db
-        frame, n = build_blocks_frame(db, a, b, mb, rid)
+            self._tl.db = db; self._tl.lookup = Interned(db)
+        frame, n = build_blocks_frame(db, a, b, mb, rid, self._tl.lookup)
         if z and frame is not None:
             c = ZFRAME + zlib.compress(frame.raw, ZLEVEL)
             if len(c) < len(frame.raw):
@@ -1828,8 +1841,11 @@ class ConsensusValidator:
             self.stats["sync_throttled"] = self.stats.get("sync_throttled", 0) + 1
             if rid is not None: self._send_busy(q, rid, 0.3)
             return
-        if self.history_depth is not None and a <= self.node.height() - self.history_depth:
-            self._send_busy(q, rid, 30.0, nohist=True); return       # role: validator keeps recent only
+        if a < self._lowest_served():
+            # history_depth (validator keeps recent only) or a pruned store: say so at once, so the
+            # requester asks an archive node instead of waiting for a reply that will not come
+            self.stats["sync_nohist"] = self.stats.get("sync_nohist", 0) + 1
+            self._send_busy(q, rid, 30.0, nohist=True); return
         now = time.monotonic(); self._refill(now)
         ptok = self._peer_tokens(q, now)
         if self._sync_tokens <= 0 or ptok <= 0 or self._sync_pending >= self.SYNC_MAX_PENDING:
@@ -1847,8 +1863,10 @@ class ConsensusValidator:
         finally:
             self._sync_pending -= 1
         self.stats["serve_s"] = self.stats.get("serve_s", 0.0) + time.perf_counter() - t0
-        if frame is None:
-            q.sync_inflight = max(0, q.sync_inflight - 1); return
+        if frame is None:                               # nothing stored at `a` (pruned since the
+            q.sync_inflight = max(0, q.sync_inflight - 1)    # last status) or a read error
+            self.stats["sync_nohist"] = self.stats.get("sync_nohist", 0) + 1
+            self._send_busy(q, rid, 30.0, nohist=True); return
         n = len(frame.raw); self._sync_tokens -= n; q.sync_tok = getattr(q, "sync_tok", 0.0) - n
         try:
             self._enqueue(q, frame, sync=True)
@@ -1862,7 +1880,8 @@ class ConsensusValidator:
         if getattr(q, "sync_inflight", 0) >= 1:
             self.stats["sync_throttled"] = self.stats.get("sync_throttled", 0) + 1; return
         t0 = time.perf_counter()
-        frame, _n = build_blocks_frame(self.certstore.db, a, b, max_bytes or self.LAG_SERVE_BYTES)
+        frame, _n = build_blocks_frame(self.certstore.db, a, b, max_bytes or self.LAG_SERVE_BYTES,
+                                       lookup=self.certstore._lookup)
         self.stats["serve_s"] = self.stats.get("serve_s", 0.0) + time.perf_counter() - t0
         if frame is None: return
         try:
@@ -1921,6 +1940,8 @@ class ConsensusValidator:
                 except Exception: lo = 1
             self._lo_cache = (now, lo)
         lo = self._lo_cache[1]
+        if self.cert_retain:                         # pruned: checkpoint rows kept below the window
+            lo = max(lo, self.node.height() - self.cert_retain + 1)    # are not a servable range
         if self.history_depth is not None:
             lo = max(lo, self.node.height() - self.history_depth + 1)
         return lo
@@ -2046,6 +2067,8 @@ class ConsensusValidator:
         p = self.node.admission
         if p is not None:
             lo = max(lo, tip - max(p.evidence_max_age, p.commit_lag))
+        if self.cert_retain:                         # a pruned node does not refill what it pruned
+            lo = max(lo, tip - self.cert_retain + 1)
         return max(1, lo)
 
     def _scan_holes(self):
@@ -2104,6 +2127,8 @@ class ConsensusValidator:
                                    getattr(self.node, "consensus_keys_at", lambda _h: {})(h))
             if canon is None:
                 bad = True; continue
+            if h <= self.node.height() - self.THIN_AGE:
+                canon = minimal_quorum(h, bid, canon, self.node.validator_set_at(h)) or canon
             try:
                 self.certstore.put(h, bid, block_to_dict(blk), canon)   # V-070: canonical only
             except Exception as ex:
@@ -2113,6 +2138,36 @@ class ConsensusValidator:
         if bad:
             self.stats["cert_fill_bad"] = self.stats.get("cert_fill_bad", 0) + 1
             if f["addr"]: self._peer_busy[f["addr"]] = time.monotonic() + 30.0
+
+    # ---------- certificate-store retention (pruned node) ----------
+    PRUNE_EVERY = 10             # blocks between upkeep steps
+    PRUNE_BATCH = 100            # rows removed or thinned per step at most: a backlog (an archive store
+                                 # switched to pruned) goes in small steps, not one long pause in consensus
+    THIN_AGE = 64                # own certificates keep every vote this many heights, then a minimal quorum
+
+    def _store_upkeep(self, tip):
+        """Every PRUNE_EVERY blocks: thin the node's own certificates once they are THIN_AGE old
+        (CertStore.thin: votes past > 2/3 of the stake are dropped; the certificate stays valid), and
+        on a pruned node drop what is below the window."""
+        try:
+            if tip > self.THIN_AGE:
+                self.stats["cert_thinned"] = self.stats.get("cert_thinned", 0) + self.certstore.thin(
+                    tip - self.THIN_AGE, self.node.validator_set_at, self.PRUNE_BATCH)
+        except Exception as ex:
+            self._cert_write_failed(ex); return
+        if self.cert_retain and tip > self.cert_retain:
+            self._prune_certs(tip)
+
+    def _prune_certs(self, tip, limit=None):
+        """Keep the newest `cert_retain` heights, plus the node's trusted checkpoints (the start-up
+        check compares them with the stored chain). Everything else below the window goes."""
+        try:
+            n = self.certstore.prune_below(tip - self.cert_retain + 1,
+                                           keep=getattr(self.node, "checkpoints", None) or (),
+                                           limit=limit or self.PRUNE_BATCH)
+            self.stats["cert_pruned"] = self.stats.get("cert_pruned", 0) + n
+        except Exception as ex:
+            self._cert_write_failed(ex)
 
     # ---------- V-044 storage protection ----------
     def _cert_write_failed(self, ex):

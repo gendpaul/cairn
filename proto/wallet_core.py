@@ -337,13 +337,15 @@ def finalized_blocks(chain_db: str, after: int, upto: int, limit: int = 500) -> 
     """Finalized blocks (dicts) with after < height <= upto, ascending, from the node's certificate store."""
     p = chain_db + ".certs"
     if not os.path.exists(p): return []
+    from .certstore import Interned, decode
     db = _ro_connect(p)
     try:
         rows = db.execute("SELECT height, blk FROM certs WHERE height > ? AND height <= ? ORDER BY height LIMIT ?",
                           (after, upto, limit)).fetchall()
+        lk = Interned(db)                     # keys and addresses are stored once (proto.certstore)
+        return [decode(b, lk) for _, b in rows]
     finally:
         db.close()
-    return [json.loads(b) for _, b in rows]
 
 
 def tx_id(d: dict) -> str:

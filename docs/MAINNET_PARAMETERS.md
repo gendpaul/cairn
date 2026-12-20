@@ -111,8 +111,19 @@ validators, each with a consensus key, and a set and key change every epoch
 - Each node also keeps every set since genesis (to check old certificates): one row per change,
   at most about 180 MB a year if the set changed every hour.
 
-**Open before launch: certificate storage.** Each finalized block's certificate is stored with
-every vote's key and signature written out in hex, about 7.6 KB per vote. With 100 equal
-validators that is about 0.5 MB per block, roughly 9 GB a day at 5 s blocks. The certificate
-store needs a compact format, or pruning that the node program enables, before the main
-network runs at these values.
+**Certificate storage.** Each block is stored with its certificate, the signed votes of more than
+2/3 of the stake. It used to be JSON with every key and signature in hex: about 7.7 KB per vote,
+0.85 MB per block at 100 validators with every validator voting, 14.6 GB a day at 5 s blocks.
+It is now binary, with each key stored once and old certificates cut to a minimal quorum (see
+"Upgrading: certificate store format and pruning" in [Running a node](NODE.md)). Measured
+with `python -m proto.bench_certstore`, blocks without transactions:
+
+| Validators | Per block | Per day | 21 days (pruned node) | A year (archive node) |
+|---|---|---|---|---|
+| 21 | 43 KB | 0.74 GB | 16 GB | 270 GB |
+| 100 | 190 KB | 3.3 GB | 69 GB | 1.2 TB |
+
+What is left is signatures (2,420 bytes each, no aggregation), so `max_validators` sets the
+cost. A node keeps the 21-day window by default and drops older blocks; `"archive": true` keeps
+everything. New nodes sync from the first block, so the network needs archive nodes: the seeds
+should run as archive nodes, with about 1.2 TB a year of disk at 100 validators.
