@@ -204,6 +204,17 @@ block must also name the validator that signed its proposal as its proposer (who
 block reward and fees). Nodes refuse proposals that break either rule. Older nodes cannot check
 the new signatures, so every validator of a network must upgrade together.
 
+## Upgrading: validator exits and full sets
+
+Unbonds may now lower the validator set's stake by less than a third per epoch; beyond that
+the chain refuses them until the next epoch. When the set is full, a newcomer that outbids
+its smallest member now takes that member's place only if the entry cap still holds (before,
+outbid members were dropped even when the newcomers were then refused, which could shrink the
+set). Both are chain rules: nodes from before them would compute a different validator set or
+accept a different block, so every validator of a network must upgrade together. The code's
+default minimum bond is now 1,000 CRN; networks that set `min_bond` in their network file are
+unaffected by that.
+
 ## Upgrading: transaction expiry
 
 Transactions may carry a "valid until" block height, and a block that includes one after that

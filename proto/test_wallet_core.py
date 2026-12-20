@@ -152,7 +152,7 @@ class TestServiceFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "chain.db"); a = address(SUITE, reg.get(SUITE).keygen()[0])
             n = Node(p, {}, reg, policy=ScheduleGPolicy(10 * PEB + 1000))
-            n.genesis([(a, 10 * PEB, 1000)], admission=AdmissionParams(epoch=4, delay=2, unbond_delay=8, evidence_max_age=2))
+            n.genesis([(a, 10 * PEB, 1000)], admission=AdmissionParams(epoch=4, delay=2, min_bond=100, unbond_delay=8, evidence_max_age=2))
             cid = n.chain_id; n.close()
             def digest():
                 with open(p, "rb") as f: return hashlib.sha256(f.read()).hexdigest()

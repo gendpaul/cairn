@@ -416,6 +416,9 @@ def stake_status(n, addr) -> dict:
         out["lock"] = {"amount": lk[0], "cliff": lk[1], "end": lk[2], "locked_now": adm.locked_at(lk, h + 1)}
     if p is not None:
         out["next_boundary"] = (h // p.epoch + 1) * p.epoch
+        room, cur, _used = adm.exit_room(n.state, h + 1, p)
+        if addr in cur:
+            out["exit"] = {"room": room, "until": adm.next_exit_window(h + 1, p), "weight": cur[addr]}
         out["params"] = {k: getattr(p, k) for k in ("min_bond", "epoch", "delay", "unbond_delay",
                          "jail_blocks", "live_window", "min_signed_bps")}
     return out
@@ -467,6 +470,11 @@ def cmd_stake(ks, node_db):
         print(f"locked stake   : {lk['locked_now']:,} peb of a genesis lock of {lk['amount']:,} "
               f"(nothing released until after height {lk['cliff']:,}, all released at height {lk['end']:,}); "
               f"can unbond now: {free:,} peb")
+    if "exit" in st:
+        ex = st["exit"]
+        print(f"exit limit     : validators may withdraw less than a third of the set's stake per epoch; "
+              f"{ex['room']:,} peb of it can still leave before height {ex['until']:,} "
+              f"(stake you bonded above your weight of {ex['weight']:,} is not counted)")
     for rel, amt in st["unbonding"]:
         print(f"unbonding      : {amt:,} peb, released at height {rel}")
 

@@ -19,7 +19,7 @@ connect. Whoever launches a network publishes it; node operators pass it to
     ["crn1qqq…", 0, 100000000000000, {"amount": 100000000000000, "cliff": 31557600, "end": 126230400}]
   ],
   "admission": {
-    "epoch": 100, "delay": 2, "min_bond": 100, "max_validators": 100, "unbond_delay": 300
+    "epoch": 100, "delay": 2, "min_bond": 100000000000, "max_validators": 100, "unbond_delay": 300
   },
   "seeds": [
     {"host": "203.0.113.5", "port": 7200, "id": "crn1qqq…"}

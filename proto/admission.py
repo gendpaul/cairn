@@ -14,12 +14,18 @@ harness) chooses it:
      atomically with the block commit (historical certificate verification).
 
 Selection (deterministic, no randomness):
-  - candidates with stake >= min_bond, ranked by (-stake, address); top max_validators;
+  - candidates with stake >= min_bond, ranked by (-stake, address); at most max_validators;
   - voting weight = stake at the boundary;
   - ENTRY CAP: stake entering in one transition must stay < 1/3 of the new total, so newcomers
     alone can never hold a blocking third in the epoch they arrive (deferred ones wait, in rank
-    order, for later epochs). If no incumbent remains, the cap cannot apply and the ranked set is
-    taken as is;
+    order, for later epochs). When the set is full, a newcomer takes the place of the lowest-ranked
+    member only if it outranks it AND the cap still holds (V-085: newcomers that outbid every member
+    can no longer replace the whole set in one step). If no incumbent remains, the cap cannot apply
+    and the ranked set is taken as is;
+  - EXIT LIMIT (V-085): UNBOND txs may lower the voting weight of the most recently scheduled set by
+    less than 1/3 of its total within one epoch window; beyond that they are refused until the next
+    window. Together with the entry cap, the set can never be swapped out at once, and its last stake
+    can never leave (a sole validator can withdraw less than a third per epoch, never everything);
   - an empty selection never replaces a set (the chain cannot select itself into a halt).
 
 Supply: bond/unbond/release only move value between balance, stake and the unbonding queue.
@@ -57,6 +63,7 @@ K_LIVE = b"sys:adm:live"        # {addr: [samples seen, samples missed]} for the
 K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1]
 K_BURN = b"sys:adm:burned"      # total burned by slashing
 K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end]: genesis stake lock (written at genesis only)
+K_EXIT = b"sys:adm:exit"        # [epoch window, voting weight unbonded from the scheduled set in it] (V-085)
 
 KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL = "transfer", "bond", "unbond", "unjail"
 KINDS = (KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL)
@@ -69,7 +76,7 @@ class AdmissionError(Exception): pass
 class AdmissionParams:
     epoch: int = 100            # blocks between set computations
     delay: int = 2              # set computed at boundary h is effective from h + delay
-    min_bond: int = 100         # pebbles; minimum stake of a candidate (bounds the candidate list)
+    min_bond: int = 1_000 * 10**8   # pebbles (1,000 CRN); minimum stake of a candidate (owner decision, V-085)
     max_validators: int = 100   # cap on set size
     unbond_delay: int = 300     # blocks an unbonded amount stays slashable before release
     max_unbonding: int = 7      # pending withdrawals per account
@@ -169,6 +176,24 @@ def set_at(state, height) -> dict:
 
 def _set_cands(state, cands): state._w(K_CANDS, codec.encode(sorted(set(cands))))
 
+# ---- exit limit (V-085) ----
+# Window w holds heights w*epoch+1 .. (w+1)*epoch: exactly the unbonds the selection at (w+1)*epoch sees.
+def exit_window(height: int, p: "AdmissionParams") -> int: return (height - 1) // p.epoch
+def next_exit_window(height: int, p: "AdmissionParams") -> int: return (exit_window(height, p) + 1) * p.epoch + 1
+
+def exit_room(state, height: int, p: "AdmissionParams"):
+    """(weight that may still leave the scheduled set in this window, the set, weight already gone)."""
+    sched = schedule(state); cur = sched[-1][1] if sched else {}
+    w, used = _get(state, K_EXIT, [-1, 0])
+    if w != exit_window(height, p): used = 0
+    return max(0, (sum(cur.values()) + 2) // 3 - 1 - used), cur, used     # used + x < total / 3
+
+def exit_leaving(cur: dict, addr: str, before: int, after: int) -> int:
+    """How much an unbond from `before` to `after` stake lowers addr's weight in the set `cur`
+    (stake bonded above that weight since the boundary leaves freely)."""
+    w = cur.get(addr, 0)
+    return max(0, min(before, w) - min(after, w))
+
 # The withdrawal queue (bounded work per block). Pending release heights lie in (h, h + unbond_delay],
 # so they are distinct modulo unbond_delay: a ring of unbond_delay slots holds them, each block touches
 # only the slot that matures, and no key is left behind (the trie cannot delete). Each account also has
@@ -260,6 +285,15 @@ def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
     if len(mine) >= p.max_unbonding and mine[-1][0] != rel:
         raise AdmissionError(f"too many pending withdrawals ({p.max_unbonding}); "
                              f"wait for one to be released (next at height {mine[0][0]})")
+    room, cur, used = exit_room(state, height, p)
+    leaving = exit_leaving(cur, frm, a["stake"], left)
+    if leaving > room:
+        raise AdmissionError(
+            f"exit limit: validators may withdraw less than a third of the set's stake "
+            f"({sum(cur.values())}) per epoch; {room} can still leave before height "
+            f"{next_exit_window(height, p)}, this unbond takes {leaving} out of the set")
+    if leaving:
+        state._w(K_EXIT, codec.encode([exit_window(height, p), used + leaving]))
     a["bal"] -= fee; a["stake"] = left; a["nonce"] = nonce
     state._put_acct(frm, a)
     if fee:
@@ -366,15 +400,24 @@ def select(state, current: dict, p: AdmissionParams) -> dict:
         s = state._get_acct(addr)["stake"]
         if s >= p.min_bond: ranked.append((-s, addr))
     ranked.sort()
-    chosen = [(addr, -ns) for ns, addr in ranked[:p.max_validators]]
-    base = {a: w for a, w in chosen if a in current}
-    if not base:
-        return dict(chosen)          # no incumbent left: the cap cannot apply (documented)
-    out = dict(base); entering = 0
-    for a, w in chosen:              # rank order
-        if a in base: continue
-        if (entering + w) * 3 < sum(out.values()) + w:
-            out[a] = w; entering += w
+    ranked = [(addr, -ns) for ns, addr in ranked]
+    stay = [(a, w) for a, w in ranked if a in current][:p.max_validators]
+    if not stay:
+        return dict(ranked[:p.max_validators])     # no incumbent left: the cap cannot apply (documented)
+    out = dict(stay); entering = set()
+    for a, w in ranked:              # rank order
+        if a in current: continue
+        came = sum(out[x] for x in entering)
+        if len(out) < p.max_validators:
+            if (came + w) * 3 < sum(out.values()) + w:
+                out[a] = w; entering.add(a)
+            continue
+        # full: take the lowest-ranked member's place, if this newcomer outranks it and the cap holds
+        low = max(out, key=lambda x: (-out[x], x))
+        if (-w, a) > (-out[low], low): break        # nobody further down outranks it either
+        came_after = came - (out[low] if low in entering else 0) + w
+        if came_after * 3 < sum(out.values()) - out[low] + w:
+            del out[low]; entering.discard(low); out[a] = w; entering.add(a)
     return out
 
 

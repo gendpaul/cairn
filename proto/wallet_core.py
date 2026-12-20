@@ -832,4 +832,6 @@ def _explain(kind, e) -> str:
         return "Part of your stake is locked: " + m.split("stake is locked: ", 1)[1]
     if "min_bond" in m:
         return f"Staking has a minimum amount: {m}"
+    if m.startswith("exit limit: "):
+        return "Validators can leave only gradually: " + m[len("exit limit: "):]
     return m[:1].upper() + m[1:]

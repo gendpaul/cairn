@@ -228,11 +228,66 @@ class TestAdmissionRules(unittest.TestCase):
     def test_selection_never_empties_the_set(self):
         with tempfile.TemporaryDirectory() as d:
             n = _node(d, "a.db")
-            for v in VALS:
-                _advance(n, 1, [_tx(v, 100, 1, kind="unbond")])
-            while n.height() % P.epoch != 0: _advance(n)
-            _advance(n, P.delay + 1)
-            self.assertEqual(set(n.validators), {v[0] for v in VALS})
+            sched = adm.schedule(n.state)
+            adm.end_block(n.state, 1, P, removed=set(n.validators))  # every member removed at once
+            self.assertEqual(adm.schedule(n.state), sched, "an empty set never replaces one")
+
+    def test_exit_limit(self):                                      # V-085
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d, "a.db"); vs = sorted(VALS, key=lambda k: k[0]); u = USERS[0]
+            # h=1: 100 of the set's 400 leaves (below a third); vs0 also bonds 200 above its weight
+            _advance(n, 1, [_tx(vs[3], 100, 1, kind="unbond"), _tx(vs[0], 200, 1, kind="bond")])
+            err = n.block_error(_block(n, [_tx(vs[2], 100, 1, kind="unbond")]))
+            self.assertIn("exit limit", err); self.assertIn("33 can still leave before height 5", err)
+            self.assertIn("this unbond takes 100 out of the set", err)
+            # stake bonded above the set weight since the boundary leaves freely; below it, it does not
+            self.assertIsNone(n.block_error(_block(n, [_tx(vs[0], 200, 2, kind="unbond")])))
+            _advance(n, 1, [_tx(vs[0], 200, 2, kind="unbond")])
+            self.assertIn("exit limit", n.block_error(_block(n, [_tx(vs[0], 100, 3, kind="unbond")])))
+            while n.height() % P.epoch != 0: _advance(n)            # h=4: the set without vs3 is scheduled
+            self.assertEqual(set(n.validator_set_at(n.height() + P.delay)), {v[0] for v in vs[:3]})
+            # a new window, but three equal validators: none may take a third of the set with it
+            self.assertIn("exit limit", n.block_error(_block(n, [_tx(vs[2], 100, 1, kind="unbond")])))
+            # a newcomer makes room: the next set has 400 again, so one more may leave in the next window
+            _advance(n, 1, [_tx(u, 100, 1, kind="bond")])
+            while n.height() % P.epoch != 0: _advance(n)            # h=8
+            self.assertIn(u[0], n.validator_set_at(n.height() + P.delay))
+            self.assertIsNone(n.block_error(_block(n, [_tx(vs[2], 100, 1, kind="unbond")])))
+            self.assertEqual(_held(n), n.state.supply())
+
+    def test_last_stake_cannot_leave(self):                         # V-085
+        with tempfile.TemporaryDirectory() as d:
+            v = VALS[0]; gen = [(v[0], 1_000 * PEB, 1_000)]
+            n = Node(os.path.join(d, "s.db"), {v[0]: 1_000}, reg, policy=ScheduleGPolicy(sum(b + s for _, b, s in gen)))
+            n.genesis(gen, admission=P); CHAIN["cur"] = n.chain_id
+            self.assertIn("exit limit", n.block_error(_block(n, [_tx(v, 1_000, 1, kind="unbond")])))
+            self.assertIn("exit limit", n.block_error(_block(n, [_tx(v, 334, 1, kind="unbond")])))
+            _advance(n, 1, [_tx(v, 333, 1, kind="unbond")])          # just under a third
+            self.assertIn("0 can still leave", n.block_error(_block(n, [_tx(v, 100, 2, kind="unbond")])))
+            for _ in range(6):                                       # later windows: a third of what is left
+                while n.height() % P.epoch != 0: _advance(n)
+                _advance(n, 1)
+                room = adm.exit_room(n.state, n.height() + 1, P)[0]
+                if n.state.stake(v[0]) - room < P.min_bond: room = n.state.stake(v[0]) - P.min_bond
+                if room < P.min_bond: break
+                _advance(n, 1, [_tx(v, room, n.state._get_acct(v[0])["nonce"] + 1, kind="unbond")])
+            left = n.state.stake(v[0])
+            self.assertGreaterEqual(left, P.min_bond, "the sole validator never withdraws everything")
+            self.assertIn("exit limit", n.block_error(_block(n, [_tx(v, left, n.state._get_acct(v[0])["nonce"] + 1, kind="unbond")])))
+            self.assertEqual(set(n.validators), {v[0]})
+
+    def test_full_set_is_not_taken_over_at_once(self):              # V-085
+        p = AdmissionParams(**{**P.to_dict(), "max_validators": 4})
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d, "f.db", admission=p); vs = sorted(v[0] for v in VALS)
+            _advance(n, 1, [_tx(u, 120, 1, kind="bond") for u in USERS])   # each outranks every validator
+            while n.height() % p.epoch != 0: _advance(n)
+            s = n.validator_set_at(n.height() + p.delay)
+            # one newcomer takes the lowest member's place (360 < 420); a second would make the entering
+            # stake 240 of 440. Before V-085 the three outbidders displaced three members, were then
+            # refused by the cap, and the set fell to vs0 alone.
+            first = min(u[0] for u in USERS)
+            self.assertEqual(s, {vs[0]: 100, vs[1]: 100, vs[2]: 100, first: 120})
 
     def test_max_validators_ranking_is_deterministic(self):
         p = AdmissionParams(epoch=4, delay=2, min_bond=100, max_validators=5, unbond_delay=8, evidence_max_age=2)
@@ -242,11 +297,11 @@ class TestAdmissionRules(unittest.TestCase):
             _advance(n, 1, [_tx(USERS[1], 120, 1, kind="bond")])
             _advance(n, 2)
             s = n.validator_set_at(6)
-            # ranked top 5: u1 (120), u0 (110), then the three lowest-address genesis validators
-            # (stake ties broken by address). Entry cap: u1 enters (360 < 420); u0 would make the
-            # entering stake 230 of 530 (>= 1/3), so u0 waits for a later epoch.
+            # u1 (120) fills the fifth place (entering 360 < 420). u0 (110) outranks the lowest member
+            # (the highest-address genesis validator), but taking its place would make the entering stake
+            # 230 of 530 (>= 1/3), so u0 waits and that member stays (V-085: it used to be dropped anyway).
             vs = sorted(v[0] for v in VALS)
-            self.assertEqual(s, {vs[0]: 100, vs[1]: 100, vs[2]: 100, USERS[1][0]: 120})
+            self.assertEqual(s, {vs[0]: 100, vs[1]: 100, vs[2]: 100, vs[3]: 100, USERS[1][0]: 120})
 
     def test_two_nodes_agree_and_restart_keeps_history(self):
         with tempfile.TemporaryDirectory() as d:

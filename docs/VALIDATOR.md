@@ -21,15 +21,15 @@ The minimum is a parameter of each network (`min_bond` in its [network file](NET
 so it is whatever the network you join sets. Two further rules can make the practical
 minimum higher:
 
-- **Set size.** The set holds at most `max_validators` validators (100 by default). If more
-  candidates have bonded than that, the largest bonds are taken, so you must bond more than
-  the smallest validator in the set.
+- **Set size.** The set holds at most `max_validators` validators (100 by default). When it is
+  full, you must bond more than the smallest validator in the set, and you take its place
+  only if the entry cap below still holds.
 - **Entry cap.** Stake joining the set in one step must stay below one third of the new total.
   On a young network with little stake, a large newcomer is therefore deferred until the set
   has grown. The `stake` command says when this applies to you.
 
-No value has been chosen for a public network. The code's default, 100 pebbles
-(0.000001 CRN), is a test value. Faucet grants are deliberately smaller than a useful bond:
+The code's default is 1,000 CRN (100,000,000,000 pebbles); a network file can set another
+value, and test networks often use a much smaller one. Faucet grants are deliberately smaller than a useful bond:
 the faucet is for trying Cairn out, not for becoming a validator.
 
 ## Steps
@@ -135,6 +135,13 @@ python -m proto.wallet unbond my-wallet.json ~/cairn-validator <amount> <fee>
 
 - If your remaining stake falls below the minimum, you leave the set at the next
   recomputation.
+- **Exit limit.** Within one epoch, unbonds may lower the validator set's stake by less than
+  a third of its total. When that much has already left, the chain refuses further unbonds
+  from validators until the next epoch, and the wallet says how much can still leave and
+  from which height. Stake you bonded above your current voting weight is not counted. In
+  a small set this can mean leaving over several epochs: the last validator can never
+  withdraw everything, and in a set of three equal validators none can leave fully until
+  others join. This keeps the set from being emptied or swapped out at once.
 - Unbonded CRN returns to your balance after the unbonding delay (300 blocks by default).
   Until then it can still be burned for double signing committed while it was bonded.
 - At most 7 withdrawals can be pending per account.
@@ -148,7 +155,7 @@ its network file; `stake` shows the ones in force.
 
 | Parameter | Default |
 |---|---|
-| `min_bond` | 100 pebbles (test value) |
+| `min_bond` | 1,000 CRN (100,000,000,000 pebbles) |
 | `max_validators` | 100 |
 | `epoch` / `delay` | 100 / 2 blocks |
 | `live_window` / `min_signed_bps` | 100 records / 10 % |
