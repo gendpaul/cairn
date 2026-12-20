@@ -28,6 +28,10 @@ Selection (deterministic, no randomness):
     less than 1/3 of its total within one epoch window; beyond that they are refused until the next
     window. Together with the entry cap, the set can never be swapped out at once, and its last stake
     can never leave (a sole validator can withdraw less than a third per epoch, never everything);
+  - CANDIDATE LIST: at most max_candidates (> max_validators). When it is full, a bond takes the place
+    of a tombstoned candidate, or of the smallest candidate outside the scheduled set if it outbids it.
+    It never pushes a member of the set out of the list (that let newcomers bypass the entry cap and
+    take the whole set at once);
   - an empty selection never replaces a set (the chain cannot select itself into a halt).
 
 Supply: bond/unbond/release only move value between balance, stake and the unbonding queue.
@@ -87,7 +91,7 @@ class AdmissionParams:
     max_validators: int = 100   # cap on set size
     unbond_delay: int = 300     # blocks an unbonded amount stays slashable before release
     max_unbonding: int = 7      # pending withdrawals per account
-    max_candidates: int = 400   # candidate list size; when full, a newcomer must outbid the smallest
+    max_candidates: int = 400   # candidate list size; when full, a newcomer must outbid the smallest non-member
     # accountability (V-030)
     double_sign_bps: int = 500  # penalty, in 1/10000 of the voting weight at the infraction
     evidence_max_age: int = 100 # evidence older than this many blocks is not accepted
@@ -104,7 +108,9 @@ class AdmissionParams:
         if self.min_bond < 1: raise ValueError("min_bond must be >= 1")
         if self.max_validators < 1: raise ValueError("max_validators must be >= 1")
         if self.max_unbonding < 1: raise ValueError("max_unbonding must be >= 1")
-        if self.max_candidates < self.max_validators: raise ValueError("max_candidates must be >= max_validators")
+        if self.max_candidates <= self.max_validators:
+            # a full list then always holds a candidate outside the set, which a newcomer can outbid
+            raise ValueError("max_candidates must be > max_validators")
         if self.evidence_max_age < 1: raise ValueError("evidence_max_age must be >= 1")
         if self.unbond_delay < self.epoch + self.delay + self.evidence_max_age:
             # stake unbonded at u can still vote until u + epoch + delay, and evidence of that vote
@@ -287,15 +293,28 @@ def _queue_release(state, height, p):
     state._w(K_UNB_TOT, codec.encode(unbonding_total(state) - sum(e[2] for e in due)))
 
 def _add_candidate(state, addr, p):
-    """Keep the candidate list bounded. When full, the smallest-stake candidate (ties: highest address)
-    is dropped if the newcomer has more stake; otherwise the bond is refused."""
+    """Keep the candidate list bounded. When full, a tombstoned candidate (it can never be selected
+    again) gives way first; otherwise the smallest-stake candidate outside the most recently scheduled
+    set (ties: highest address) is dropped if the newcomer has more stake, and the bond is refused if not.
+    Members of that set are never dropped here: only the epoch selection replaces them, under the entry
+    cap. (Before, a bond could push members out of the list, and newcomers could then take the whole set
+    at the next boundary: the "no incumbent left" case of select.)"""
     c = candidates(state)
     if addr in c: return
     if len(c) >= p.max_candidates:
-        low = max(c, key=lambda x: (-state._get_acct(x)["stake"], x))
-        if state._get_acct(addr)["stake"] <= state._get_acct(low)["stake"]:
-            raise AdmissionError(f"candidate list full ({p.max_candidates}): need more than "
-                                 f"{state._get_acct(low)['stake']} stake to enter")
+        rank = lambda x: (-state._get_acct(x)["stake"], x)
+        dead = [x for x in c if jail_info(state, x)[1]]
+        if dead:
+            low = max(dead, key=rank)
+        else:
+            sched = schedule(state); cur = sched[-1][1] if sched else {}
+            free = [x for x in c if x not in cur]
+            if not free:                         # unreachable while max_candidates > max_validators
+                raise AdmissionError(f"candidate list full ({p.max_candidates}) of validators")
+            low = max(free, key=rank)
+            if state._get_acct(addr)["stake"] <= state._get_acct(low)["stake"]:
+                raise AdmissionError(f"candidate list full ({p.max_candidates}): need more than "
+                                     f"{state._get_acct(low)['stake']} stake to enter")
         c = [x for x in c if x != low]          # it keeps its stake and may unbond or bond more later
     _set_cands(state, c + [addr])
 

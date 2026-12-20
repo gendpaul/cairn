@@ -163,7 +163,7 @@ class TestAdmissionRules(unittest.TestCase):
     def test_params_validated(self):
         for bad in [dict(epoch=1), dict(delay=0), dict(delay=4), dict(min_bond=0),
                     dict(max_validators=0), dict(unbond_delay=5), dict(max_unbonding=0),
-                    dict(max_candidates=9)]:
+                    dict(max_candidates=9), dict(max_candidates=10)]:   # must exceed max_validators (10)
             with self.assertRaises(ValueError):
                 AdmissionParams(**{**P.to_dict(), **bad}).validate()
 
@@ -426,20 +426,38 @@ class TestWithdrawalQueue(unittest.TestCase):
                 self.assertEqual(_held(n), n.state.supply())
 
     def test_candidate_list_is_bounded(self):
+        # Changed with the candidate-list fix (fuzz finding): this test used to expect a bond of 150 to
+        # push the genesis validator with the highest address (100) out of the list. Members of the
+        # scheduled set are no longer pushed out; the smallest candidate OUTSIDE the set is.
         p = AdmissionParams(**{**P.to_dict(), "max_validators": 4, "max_candidates": 5})
         with tempfile.TemporaryDirectory() as d:
             n = _node(d, "c.db", admission=p)                    # 4 genesis validators, 100 each
             _advance(n, 1, [_tx(USERS[0], 300, 1, kind="bond")])  # 5th: list now full
-            self.assertIn("candidate list full (5): need more than 100",
-                          n.block_error(_block(n, [_tx(USERS[1], 100, 1, kind="bond")])))
-            _advance(n, 1, [_tx(USERS[1], 150, 1, kind="bond")])  # outbids the smallest
+            self.assertIn("candidate list full (5): need more than 300",
+                          n.block_error(_block(n, [_tx(USERS[1], 150, 1, kind="bond")])))
+            _advance(n, 1, [_tx(USERS[1], 400, 1, kind="bond")])  # outbids the smallest non-member
             c = adm.candidates(n.state); self.assertEqual(len(c), 5); self.assertIn(USERS[1][0], c)
-            out = (set(v[0] for v in VALS) | {USERS[0][0]}) - set(c)
-            self.assertEqual(len(out), 1); gone = out.pop()
-            self.assertEqual(gone, max(v[0] for v in VALS), "smallest stake, ties broken by highest address")
-            self.assertEqual(n.state.stake(gone), 100, "it keeps its stake")
-            k = next(v for v in VALS if v[0] == gone)
-            self.assertIsNone(n.block_error(_block(n, [_tx(k, 100, 1, kind="unbond")])), "and can withdraw it")
+            self.assertEqual(set(c), {v[0] for v in VALS} | {USERS[1][0]})
+            gone = USERS[0]
+            self.assertEqual(n.state.stake(gone[0]), 300, "it keeps its stake")
+            self.assertIsNone(n.block_error(_block(n, [_tx(gone, 300, 2, kind="unbond")])), "and can withdraw it")
+            self.assertEqual(_held(n), n.state.supply())
+
+    def test_bonds_cannot_push_the_set_out_of_the_candidate_list(self):
+        # Fuzz finding (proto.fuzz_stateful, AdmissionMachine): newcomers outbid the validators in a
+        # full candidate list, pushed every one of them out, and at the next boundary select() found no
+        # incumbent and took the newcomers as the whole set, bypassing the entry cap (V-085).
+        p = AdmissionParams(**{**P.to_dict(), "max_validators": 4, "max_candidates": 5})
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d, "p.db", admission=p)                    # 4 genesis validators, 100 each
+            _advance(n, 1, [_tx(USERS[0], 300, 1, kind="bond")])  # list full
+            _advance(n, 1, [_tx(USERS[1], 400, 1, kind="bond")])
+            _advance(n, 1, [_tx(USERS[2], 500, 1, kind="bond")])
+            vals = {v[0] for v in VALS}
+            self.assertTrue(vals <= set(adm.candidates(n.state)), "no validator was pushed out")
+            while n.height() % p.epoch != 0: _advance(n)
+            s = n.validator_set_at(n.height() + p.delay)
+            self.assertEqual(s, {v: 100 for v in vals}, "500 entering a set of 400 is over the cap: deferred")
             self.assertEqual(_held(n), n.state.supply())
 
     def test_genesis_respects_the_cap(self):
@@ -447,6 +465,58 @@ class TestWithdrawalQueue(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             n = _node(d, "g.db", admission=p)
             self.assertEqual(len(adm.candidates(n.state)), 3)
+
+
+class TestCandidateListUnit(unittest.TestCase):
+    """The candidate-list rule on a bare State (deterministic regressions of fuzz findings)."""
+    U = [k[0] for k in USERS]
+
+    def _state(self, p, stakes):
+        from .txmodel import State
+        s = State()
+        for a, st in stakes: s.credit_genesis(a, 10_000, st)
+        adm.genesis_set(s, p)
+        return s
+
+    def _run_to(self, s, p, h0, h1):
+        for h in range(h0, h1 + 1): adm.end_block(s, h, p)
+
+    def test_sole_validator_is_not_replaced_at_once(self):
+        # the shrunk fuzz case: one validator; a newcomer that outbids it used to push it out of the
+        # full list, and the next boundary scheduled the newcomer alone (1000 of 1000 entering)
+        p = AdmissionParams(epoch=2, delay=1, min_bond=100, max_validators=1, max_candidates=2,
+                            unbond_delay=6, evidence_max_age=2, commit_every=10**6).validate()
+        v = VALS[0][0]; a, b = self.U[0], self.U[1]
+        s = self._state(p, [(v, 100), (a, 0), (b, 0)])
+        adm.apply_bond(s, a, 150, 1, 0, v, p)                   # list full: [v, a]
+        adm.apply_bond(s, b, 1000, 1, 0, v, p)                  # takes a's place, not v's
+        self.assertEqual(adm.candidates(s), sorted([v, b]))
+        self._run_to(s, p, 1, 2)
+        self.assertEqual(adm.schedule(s)[-1][1], {v: 100}, "1000 entering a set of 100 is deferred")
+        with self.assertRaises(adm.AdmissionError):              # a then cannot outbid b
+            adm.apply_bond(s, a, 1, 2, 0, v, p)
+
+    def test_tombstoned_candidate_gives_way_first(self):
+        # the second shrunk fuzz case: a tombstoned validator kept its place in a full list and the bond
+        # pushed out the other validator instead (then the whole set was replaced)
+        p = AdmissionParams(epoch=3, delay=1, min_bond=100, max_validators=2, max_candidates=3,
+                            unbond_delay=6, evidence_max_age=1, commit_every=10**6).validate()
+        x, y = VALS[0][0], VALS[1][0]; c, d = self.U[0], self.U[1]
+        s = self._state(p, [(x, 150), (y, 120), (c, 100), (d, 0)])
+        self.assertEqual(adm.schedule(s), [[1, {x: 150, y: 120}]])
+        self.assertEqual(len(adm.candidates(s)), 3)
+        adm._set_jail(s, x, 2, 1)                                # x double-signed: tombstoned
+        adm.end_block(s, 2, p, removed={x})
+        adm.apply_bond(s, d, 100, 1, 0, x, p)                    # outbids nobody, but x is dead
+        self.assertEqual(adm.candidates(s), sorted([y, c, d]))
+        adm.end_block(s, 3, p)
+        new = adm.schedule(s)[-1][1]
+        self.assertIn(y, new, "the incumbent stays")
+        self.assertLess(sum(w for k, w in new.items() if k != y) * 3, sum(new.values()))
+
+    def test_list_full_of_validators_is_impossible(self):
+        with self.assertRaises(ValueError):
+            AdmissionParams(max_validators=4, max_candidates=4).validate()
 
 
 class TestSyncAcrossOnChainTransition(unittest.TestCase):

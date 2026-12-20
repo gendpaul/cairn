@@ -299,6 +299,16 @@ accept a different block, so every validator of a network must upgrade together.
 default minimum bond is now 1,000 CRN; networks that set `min_bond` in their network file are
 unaffected by that.
 
+## Upgrading: full candidate lists
+
+When the candidate list is full, a bond no longer pushes a member of the validator set out
+of it. It takes the place of a candidate that is tombstoned for double-signing, or else of the
+smallest candidate outside the set, if the bond outbids it. Before, newcomers could push every
+member out of the list, and the next epoch then made them the whole set at once, past the
+entry cap. `max_candidates` must now be larger than `max_validators` (the defaults, 400 and
+100, are). This is a chain rule: older nodes would accept different bonds and compute a
+different set, so every validator of a network must upgrade together.
+
 ## Upgrading: transaction expiry
 
 Transactions may carry a "valid until" block height, and a block that includes one after that
