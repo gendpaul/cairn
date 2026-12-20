@@ -138,7 +138,7 @@ class TestChannel(unittest.TestCase):
         for i in range(50):
             p = os.urandom(1 + i * 37)
             f = a.seal(p); self.assertEqual(len(f), 4 + len(p) + PQ.TAG)
-            self.assertNotIn(p, f)
+            if len(p) >= 16: self.assertNotIn(p, f)   # a short plaintext can occur in random bytes by chance
             self.assertEqual(b.open(f[:4], f[4:]), p)
             g = b.seal(p[::-1]); self.assertEqual(a.open(g[:4], g[4:]), p[::-1])
         self.assertEqual(a.counters["sent"], 50); self.assertEqual(b.counters["received"], 50)
