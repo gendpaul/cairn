@@ -159,6 +159,8 @@ one block per second. A checkpoint would be out of date minutes after it was tak
 would stop every new node and every node restarted after a short outage. A network with such a
 short period gives new nodes little protection against this attack. A main network should use
 a long `unbond_delay` (days or weeks); it is set at genesis and is part of the chain ID.
+[Main network parameters](MAINNET_PARAMETERS.md) proposes 21 days, with which `auto` refuses,
+and says what a new node's operator must do.
 
 **What remains.**
 
@@ -168,7 +170,8 @@ a long `unbond_delay` (days or weeks); it is set at genesis and is part of the c
 - The tip is what peers report. A node connected only to attackers can be shown a low tip.
 - The chain accepts proof of double-signing only for `evidence_max_age` blocks (100 by
   default). A false history older than that goes unpunished even while its signers are still
-  bonded. A main network should raise `evidence_max_age` together with `unbond_delay`.
+  bonded. A main network should raise `evidence_max_age` together with `unbond_delay` (the
+  proposal sets it to 21 days less one epoch).
 
 **Not a chain rule.** Checkpoints and this check change only what your node accepts. They do
 not change the chain ID, blocks or messages, and nodes from before them ignore the network
@@ -439,6 +442,24 @@ has had no full independent audit.
 
 Signing is also faster: on the test machine an ML-DSA-44 signature took about 0.07 ms instead
 of 6.5 ms, and a check about 0.03 ms instead of 0.12 ms.
+
+## Upgrading: validator-set history storage
+
+The state used to keep the history of validator sets, and of consensus keys, in one value
+each, rewritten in full at every set change. With windows of days, that value grew past the
+state's 1 MiB limit after about 80 set changes (100 validators), and the chain would have
+stopped. Now each scheduled set and key map is stored once, in its own entry. The entries form
+a ring: a slot is reused only after its set is older than the evidence window. A set change
+writes the same amount however long the window is, and a lookup searches a few small entries.
+A node's own copy of the history, which it uses to check old certificates, is now one database
+row per change instead of one value holding everything.
+
+This is a chain rule. The state root covers the new entries, so older nodes compute a different
+root from the first block. The starting state changes too, so **the same network file now
+gives a different chain ID**: compute it again with `network-id` and publish the new one. Every
+network relaunches for chain ID v2 anyway: start every node from a fresh directory. The new
+software refuses to open a chain database whose state uses the old form, with a message that
+names this section. Wallets read both forms of a node's history.
 
 ## What a node does not do yet
 

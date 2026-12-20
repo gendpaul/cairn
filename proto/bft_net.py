@@ -709,7 +709,8 @@ class ConsensusValidator:
         """If the node has a scheduled validator-set transition (Node.set_validator_set), make the
         consensus engine use the set active AT height h. Previously the engine kept the genesis
         stakes forever, so a scheduled transition changed sync verification but not consensus."""
-        if not self.node._meta("vset_transitions", None):
+        has = getattr(self.node, "has_set_history", None)        # one row lookup, not the whole history
+        if not (has() if has is not None else self.node._meta("vset_transitions", None)):
             return
         active = self.node.validator_set_at(h)
         if active != self.stakes:

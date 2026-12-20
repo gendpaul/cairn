@@ -61,7 +61,8 @@ K_CANDS = b"sys:adm:cands"      # sorted list of addresses with stake > 0
 K_UNB_SLOT = b"sys:adm:unb@"     # + str(release_h % unbond_delay) -> [[release_h, addr, amount], ...]
 K_UNB_OF = b"sys:adm:unbof:"     # + addr -> [[release_h, amount], ...] ascending
 K_UNB_TOT = b"sys:adm:unbtot"    # total amount waiting in the queue
-K_VSET = b"sys:adm:vset"        # [[effective_h, {addr: weight}], ...] (evidence window .. pending)
+K_VSET = b"sys:adm:vset"        # LEGACY (before the history rings): the whole set history in one value
+H_VSET = b"sys:adm:vset"        # history ring of scheduled sets (see "validator-set history" below)
 K_PARAMS = b"sys:adm:params"    # the parameters, so the state root commits to them
 K_GSUP = b"sys:adm:gsup"        # genesis supply (the issuance schedule derives from it)
 K_CHAIN = b"sys:adm:chain"      # chain id (hash of genesis), bound into every vote
@@ -73,7 +74,8 @@ K_BURN = b"sys:adm:burned"      # total burned by slashing
 K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end]: genesis stake lock (written at genesis only)
 K_EXIT = b"sys:adm:exit"        # [epoch window, voting weight unbonded from the scheduled set in it] (V-085)
 K_CKEY = b"sys:adm:ckey:"       # + addr -> address of the consensus key it registered (V-094)
-K_VKEYS = b"sys:adm:vkeys"      # [[effective_h, {addr: consensus key address}], ...] beside K_VSET (V-094)
+K_VKEYS = b"sys:adm:vkeys"      # LEGACY: the whole key-map history in one value (V-094)
+H_VKEYS = b"sys:adm:vkeys"      # history ring of key maps {addr: consensus key address}, beside the sets
 
 KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL = "transfer", "bond", "unbond", "unjail"
 KIND_SETKEY = "setkey"
@@ -135,7 +137,109 @@ def _get(state, key, default):
 def candidates(state) -> list:  return _get(state, K_CANDS, [])
 def unbonding_of(state, addr) -> list: return _get(state, K_UNB_OF + addr.encode(), [])
 def unbonding_total(state) -> int:     return _get(state, K_UNB_TOT, 0)
-def schedule(state) -> list:    return _get(state, K_VSET, [])
+
+
+# ---- validator-set history (bounded per-change cost) ----
+# The sets (and, beside them, the consensus-key maps) that evidence and commit records can still refer
+# to, plus any set scheduled but not yet in force. Each scheduled entry gets a sequence number s and is
+# stored ONCE, in its own keys:
+#     <H>:head          [next sequence number, oldest live sequence number, ring size R]
+#     <H>@<s % R>       [s, effective height, {addr: value}]
+#     <H>#<s % R>       [s, effective height]            (small: searched without decoding the map)
+# Effective heights rise strictly with s. A new entry costs one map write plus two small values,
+# whatever the window length; a lookup is a binary search over the live sequence numbers.
+# Entries older than the evidence horizon stop mattering: the live range starts at the newest entry in
+# force at the horizon, and older slots are overwritten as the ring wraps (the trie cannot delete).
+# R = max(evidence_max_age, commit_lag) + delay + 1 suffices: entries are written at most one per block,
+# so the live ones (the one in force at the horizon, and those effective after it, up to height + delay)
+# number at most R, and a new entry only overwrites one that is already dead.
+def _ring_size(p) -> int: return max(p.evidence_max_age, p.commit_lag) + p.delay + 1
+
+def _hk(H, tag, s, R): return H + tag + str(s % R).encode()
+
+def _hist_head(state, H):
+    return _get(state, H + b":head", None)
+
+def _hist_eff(state, H, s, R) -> int:
+    e = _get(state, _hk(H, b"#", s, R), None)
+    if e is None or e[0] != s: raise AdmissionError("validator-set history ring is inconsistent")
+    return e[1]
+
+def _hist_entry(state, H, s, R):
+    e = _get(state, _hk(H, b"@", s, R), None)
+    if e is None or e[0] != s: raise AdmissionError("validator-set history ring is inconsistent")
+    return e[1], e[2]
+
+def _hist_search(state, H, head, height):
+    """Largest live sequence number whose effective height is <= height, or None."""
+    nxt, lo, R = head
+    hi = nxt - 1
+    if hi < lo or _hist_eff(state, H, lo, R) > height: return None
+    while lo < hi:                                   # invariant: eff(lo) <= height
+        mid = (lo + hi + 1) // 2
+        if _hist_eff(state, H, mid, R) <= height: lo = mid
+        else: hi = mid - 1
+    return lo
+
+def _hist_at(state, H, height):
+    """The map in force at `height`, or None if the live history has none that early."""
+    head = _hist_head(state, H)
+    if head is None: return None
+    s = _hist_search(state, H, head, height)
+    return None if s is None else _hist_entry(state, H, s, head[2])[1]
+
+def _hist_latest(state, H):
+    """(effective height, map) of the most recently scheduled entry, or None."""
+    head = _hist_head(state, H)
+    if head is None or head[0] <= head[1]: return None
+    return _hist_entry(state, H, head[0] - 1, head[2])
+
+def _hist_since(state, H, after: int) -> list:
+    """Live entries with effective height > `after`, oldest first: [[eff, map], ...]."""
+    head = _hist_head(state, H)
+    if head is None: return []
+    nxt, lo, R = head
+    s = _hist_search(state, H, head, after)
+    first = lo if s is None else s + 1
+    return [list(_hist_entry(state, H, i, R)) for i in range(first, nxt)]
+
+def _hist_append(state, H, eff: int, value: dict, horizon: int, p):
+    """Schedule `value` from `eff` (> every live effective height), dropping from the live range every
+    entry superseded at `horizon` (the newest one in force there stays)."""
+    head = _hist_head(state, H)
+    if head is None: head = [0, 0, _ring_size(p)]
+    nxt, lo, R = head
+    if nxt > lo:
+        last = _hist_eff(state, H, nxt - 1, R)
+        if eff <= last: raise AdmissionError(f"history entry {eff} is not after {last}")
+        keep = _hist_search(state, H, head, horizon)
+        if keep is not None: lo = keep
+    if nxt - lo + 1 > R:                             # cannot happen with one entry per block (above)
+        raise AdmissionError("validator-set history ring overflow")
+    state._w(_hk(H, b"@", nxt, R), codec.encode([nxt, eff, value]))
+    state._w(_hk(H, b"#", nxt, R), codec.encode([nxt, eff]))
+    state._w(H + b":head", codec.encode([nxt + 1, lo, R]))
+
+def _hist_all(state, H) -> list:
+    head = _hist_head(state, H)
+    if head is None: return []
+    nxt, lo, R = head
+    return [list(_hist_entry(state, H, i, R)) for i in range(lo, nxt)]
+
+def schedule(state) -> list:
+    """[[effective_h, {addr: weight}], ...]: every live scheduled set, oldest first. Reads every live
+    entry (up to one per epoch of the evidence window): for tests, tools and snapshots, not per block."""
+    return _hist_all(state, H_VSET)
+
+def latest_set(state) -> dict:
+    """The most recently scheduled set (it may not be in force yet), or {}."""
+    e = _hist_latest(state, H_VSET)
+    return e[1] if e else {}
+
+def legacy_history(state) -> bool:
+    """True for a state written before the history rings (one K_VSET value): this software cannot
+    run that chain (docs/NODE.md, "Upgrading: validator-set history storage")."""
+    return state.t.get(K_VSET) is not None or state.t.get(K_VKEYS) is not None
 
 def chain_id(state):            return _get(state, K_CHAIN, None)
 def genesis_info(state):
@@ -200,15 +304,18 @@ def registered_key(state, addr):
     """The consensus key address `addr` registered (the one the next set change uses), or None."""
     return _get(state, K_CKEY + addr.encode(), None)
 
-def key_schedule(state) -> list: return _get(state, K_VKEYS, [])
+def key_schedule(state) -> list:
+    """[[effective_h, {validator: consensus key address}], ...]: every live key map (see schedule)."""
+    return _hist_all(state, H_VKEYS)
 
 def keys_at(state, height) -> dict:
     """{validator: consensus key address} in force at `height`; a validator not in it signs with its
     account key. Covers the same history as set_at."""
-    hit = {}
-    for eff, k in key_schedule(state):
-        if eff <= height: hit = k
-    return hit
+    return _hist_at(state, H_VKEYS, height) or {}
+
+def latest_keys(state) -> dict:
+    e = _hist_latest(state, H_VKEYS)
+    return e[1] if e else {}
 
 def _set_keys(state, members) -> dict:
     out = {}
@@ -229,9 +336,7 @@ def set_genesis_key(state, addr: str, key: str):
 
 def set_at(state, height) -> dict:
     """The voting set in force at `height`, from the trie (covers the evidence window)."""
-    hit = None
-    for eff, s in schedule(state):
-        if eff <= height: hit = s
+    hit = _hist_at(state, H_VSET, height)
     if hit is None: raise AdmissionError(f"no validator set recorded for height {height}")
     return hit
 
@@ -244,7 +349,7 @@ def next_exit_window(height: int, p: "AdmissionParams") -> int: return (exit_win
 
 def exit_room(state, height: int, p: "AdmissionParams"):
     """(weight that may still leave the scheduled set in this window, the set, weight already gone)."""
-    sched = schedule(state); cur = sched[-1][1] if sched else {}
+    cur = latest_set(state)
     w, used = _get(state, K_EXIT, [-1, 0])
     if w != exit_window(height, p): used = 0
     return max(0, (sum(cur.values()) + 2) // 3 - 1 - used), cur, used     # used + x < total / 3
@@ -307,8 +412,8 @@ def _add_candidate(state, addr, p):
         if dead:
             low = max(dead, key=rank)
         else:
-            sched = schedule(state); cur = sched[-1][1] if sched else {}
-            free = [x for x in c if x not in cur]
+            cur = latest_set(state)
+            free =[x for x in c if x not in cur]
             if not free:                         # unreachable while max_candidates > max_validators
                 raise AdmissionError(f"candidate list full ({p.max_candidates}) of validators")
             low = max(free, key=rank)
@@ -518,22 +623,20 @@ def end_block(state, height: int, p: AdmissionParams, removed=()):
     _queue_release(state, height, p)
     if height % p.epoch != 0 and not removed:
         return
-    sched = schedule(state)
-    current = sched[-1][1] if sched else {}
+    current = latest_set(state)
     if height % p.epoch == 0:
         new = select(state, current, p)
     else:
         new = {a: w for a, w in current.items() if a not in removed}
     if not new: return
-    # keep every set (and key map) that evidence or a commit record can still refer to, plus anything pending
+    # keep every set (and key map) that evidence or a commit record can still refer to, plus anything
+    # pending; one new entry per change, whatever the window (see "validator-set history" above)
     horizon = height - max(p.evidence_max_age, p.commit_lag)
     if new != current:
-        first = max([i for i, e in enumerate(sched) if e[0] <= horizon], default=0)
-        state._w(K_VSET, codec.encode(sched[first:] + [[height + p.delay, new]]))
-    ks = key_schedule(state); keys = _set_keys(state, new)       # V-094: rotations apply here
-    if keys != (ks[-1][1] if ks else {}):
-        first = max([i for i, e in enumerate(ks) if e[0] <= horizon], default=0)
-        state._w(K_VKEYS, codec.encode(ks[first:] + [[height + p.delay, keys]]))
+        _hist_append(state, H_VSET, height + p.delay, new, horizon, p)
+    keys = _set_keys(state, new)                                 # V-094: rotations apply here
+    if keys != latest_keys(state):
+        _hist_append(state, H_VKEYS, height + p.delay, keys, horizon, p)
 
 
 CHAIN_ID_VERSION = "cairn-chain-v2"  # V-081: v1 hashed only an optional tag and the genesis root
@@ -573,9 +676,9 @@ def genesis_set(state, p: AdmissionParams, network: str, message: str) -> dict:
     _set_cands(state, holders)
     s = select(state, {}, p)
     if not s: raise ValueError("admission genesis: no account has stake >= min_bond")
-    state._w(K_VSET, codec.encode([[1, s]]))
+    _hist_append(state, H_VSET, 1, s, 0, p)
     keys = _set_keys(state, s)
-    if keys: state._w(K_VKEYS, codec.encode([[1, keys]]))       # V-094: genesis consensus keys
+    if keys: _hist_append(state, H_VKEYS, 1, keys, 0, p)        # V-094: genesis consensus keys
     state._w(K_PARAMS, codec.encode(p.to_dict()))
     state._w(K_GSUP, codec.encode(state.supply()))
     state._w(K_GINFO, codec.encode([CHAIN_ID_VERSION, network, message]))

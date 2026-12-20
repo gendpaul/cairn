@@ -20,6 +20,9 @@ from . import admission as adm
 DEV_NETWORK = "cairn-dev"
 DEV_GENESIS_MESSAGE = "Cairn development chain (library default, not a public network)"
 
+# meta key (as older software stored the whole history in one meta value) -> table holding it now
+HIST_TABLES = {"vset_transitions": "vsets", "vkey_transitions": "vkeys"}
+
 
 class Node:
     def __init__(self, path: str, validators: dict[str, int], reg: SuiteRegistry | None = None,
@@ -32,7 +35,12 @@ class Node:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS leaves(key BLOB PRIMARY KEY, value BLOB NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB NOT NULL)")
+        # the node's full validator-set and consensus-key history, one row per scheduled change
+        # (effective height -> map), written in the block's own transaction (see _mirror_history)
+        for t in HIST_TABLES.values():
+            self.db.execute(f"CREATE TABLE IF NOT EXISTS {t}(eff INTEGER PRIMARY KEY, v BLOB NOT NULL)")
         self.db.commit()
+        self._migrate_history()
         self.state = State()
         self._batch = 0                                    # > 0 inside batch(): see there
         self.checkpoints = {}                              # V-080: {height: block id}, node policy
@@ -42,6 +50,7 @@ class Node:
         self.policy = policy or self._policy_from_meta()
         a = self._meta("admission", None)                  # V-031: on-chain admission, fixed at genesis
         self.admission = adm.AdmissionParams.from_dict(a) if a else None
+        if self.admission is not None: self._refuse_legacy_state()
         self.chain_id = adm.chain_id(self.state) if self.admission else None   # bound into votes (V-058)
         if self.admission is not None:
             self.adopt_set_for(self.height() + 1)
@@ -59,33 +68,85 @@ class Node:
         self.state.drain_dirty()
 
     def _meta(self, k, default=None):
+        if k in HIST_TABLES:                               # the history lives in its own table now
+            return self._history(HIST_TABLES[k]) or default
         r = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
         return codec.decode(r[0]) if r else default
 
     def _set_meta(self, k, v):
+        if k in HIST_TABLES:
+            cur = self.db.cursor(); cur.execute("DELETE FROM " + HIST_TABLES[k])
+            self._insert_history(cur, HIST_TABLES[k], v or []); self.db.commit()
+            self._hist_cache = {}; return
         self.db.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                         (k, codec.encode(v))); self.db.commit()
+
+    # ---- validator-set and key history (node side) ----
+    # The state trie keeps only the sets of the evidence window (proto.admission, "validator-set
+    # history"). The node keeps every set since genesis, so it can check the certificate of any block it
+    # syncs or serves: one row per scheduled change, so a change costs one row whatever the history's
+    # length. Older software kept the whole list in one meta value, rewritten at every change.
+    def _history(self, table) -> list:
+        return [[e, codec.decode(v)] for e, v in self.db.execute(f"SELECT eff, v FROM {table} ORDER BY eff")]
+
+    def _history_at(self, table, height):
+        r = self.db.execute(f"SELECT eff, v FROM {table} WHERE eff <= ? ORDER BY eff DESC LIMIT 1",
+                            (height,)).fetchone()
+        if r is None: return None
+        if self._hist_cache.get(table, (None,))[0] != r[0]:
+            self._hist_cache[table] = (r[0], codec.decode(r[1]))
+        return self._hist_cache[table][1]
+
+    def _history_last(self, table) -> int:
+        r = self.db.execute(f"SELECT MAX(eff) FROM {table}").fetchone()
+        return r[0] if r and r[0] is not None else 0
+
+    def has_set_history(self) -> bool:
+        return self.db.execute("SELECT 1 FROM vsets LIMIT 1").fetchone() is not None
+
+    def set_history(self) -> list:
+        """[[effective height, {validator: weight}], ...] since genesis (or since the snapshot)."""
+        return self._history("vsets")
+
+    def key_history(self) -> list:
+        """[[effective height, {validator: consensus key address}], ...], like set_history."""
+        return self._history("vkeys")
+
+    @staticmethod
+    def _insert_history(cur, table, rows):
+        for eff, m in rows:
+            cur.execute(f"INSERT INTO {table}(eff, v) VALUES(?,?) ON CONFLICT(eff) DO UPDATE SET v=excluded.v",
+                        (int(eff), codec.encode(dict(m))))
+
+    def _migrate_history(self):
+        """A database written by older software holds the history as meta values: move it to the tables."""
+        self._hist_cache = {}
+        for k, table in HIST_TABLES.items():
+            r = self.db.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+            if r is None: continue
+            cur = self.db.cursor(); cur.execute("BEGIN")
+            self._insert_history(cur, table, codec.decode(r[0]) or [])
+            cur.execute("DELETE FROM meta WHERE k=?", (k,)); self.db.commit()
+
+    def _mirror_history(self):
+        """Entries the state scheduled since the node's history was last written: (sets, key maps),
+        each [[eff, map], ...] or None. Normally at most one each, found by a search from the newest."""
+        out = []
+        for H, table in ((adm.H_VSET, "vsets"), (adm.H_VKEYS, "vkeys")):
+            new = adm._hist_since(self.state, H, self._history_last(table))
+            out.append([[e, dict(m)] for e, m in new] or None)
+        return out[0], out[1]
 
     # ---- validator-set transitions (V-023) ----
     def validator_set_at(self, height) -> dict:
         """Historical validator-set verification: the stake map active AT `height`."""
-        trans = self._meta("vset_transitions", None)
-        if not trans:
-            return dict(self.validators)
-        active = dict(self.validators)
-        for h, s in sorted(trans, key=lambda x: x[0]):
-            if h <= height: active = dict(s)
-            else: break
-        return active
+        s = self._history_at("vsets", height)
+        return dict(self.validators) if s is None else dict(s)
 
     def consensus_keys_at(self, height) -> dict:
         """V-094: {validator: consensus key address} in force AT `height` (full history, mirrored from
         the state like the sets). A validator not in it signs with its account key."""
-        hit = {}
-        for h, k in self._meta("vkey_transitions", None) or []:
-            if h <= height: hit = k
-            else: break
-        return dict(hit)
+        return dict(self._history_at("vkeys", height) or {})
 
     def adopt_set_for(self, height: int):
         """Adopt the validator set active AT `height` as the node's live set (V-031). Used during
@@ -99,13 +160,18 @@ class Node:
 
     def set_validator_set(self, effective_height: int, stakes: dict):
         """Schedule a validator-set transition effective from `effective_height` (deterministic)."""
-        trans = [t for t in (self._meta("vset_transitions", []) or []) if t[0] != effective_height]
-        trans.append([effective_height, dict(stakes)])
-        trans.sort(key=lambda x: x[0])
-        self._set_meta("vset_transitions", trans)
+        cur = self.db.cursor(); self._insert_history(cur, "vsets", [[effective_height, stakes]])
+        self.db.commit(); self._hist_cache.pop("vsets", None)
         if effective_height <= self.height() + 1:          # already/next active -> adopt now
             self.validators = dict(stakes)
             self.finality = FinalityTracker(self.validators)
+
+    def _refuse_legacy_state(self):
+        if adm.legacy_history(self.state):
+            self.db.close()
+            raise ValueError("this chain database was written by older software that stored the validator-set "
+                             "history in one value; this software cannot run that chain. Relaunch the network "
+                             "(docs/NODE.md, \"Upgrading: validator-set history storage\")")
 
     def set_checkpoints(self, cps: dict):
         """V-080: trusted checkpoints {height: block id}. A block at a checkpoint height with another id
@@ -256,16 +322,9 @@ class Node:
         blk.new_root = new_root
         hist = khist = None
         if self.admission is not None:
-            # mirror newly scheduled sets into the height-indexed history IN THE SAME TRANSACTION
-            # as the block, so a crash can never persist the block without its schedule
-            cur = self._meta("vset_transitions", []) or []
-            last = cur[-1][0] if cur else 0
-            new = [e for e in adm.schedule(self.state) if e[0] > last]
-            if new: hist = cur + [[e[0], dict(e[1])] for e in new]
-            cur = self._meta("vkey_transitions", []) or []          # V-094: the key maps, likewise
-            last = cur[-1][0] if cur else 0
-            new = [e for e in adm.key_schedule(self.state) if e[0] > last]
-            if new: khist = cur + [[e[0], dict(e[1])] for e in new]
+            # mirror newly scheduled sets (and V-094 key maps) into the height-indexed history IN THE
+            # SAME TRANSACTION as the block, so a crash can never persist the block without its schedule
+            hist, khist = self._mirror_history()
         if hist is None and khist is None and not final:
             self._commit_block(blk.height, new_root)       # legacy call shape (no admission change)
         else:
@@ -288,7 +347,9 @@ class Node:
                 self.db.commit()
 
     def _commit_block(self, height, root, vset_hist=None, final=False, vkey_hist=None):
+        """`vset_hist`, `vkey_hist`: NEW history rows [[eff, map], ...] to add (not the whole history)."""
         dirty = self.state.drain_dirty()
+        if vset_hist or vkey_hist: self._hist_cache = {}
         cur = self.db.cursor()
         if self._batch:
             if not self.db.in_transaction:
@@ -309,23 +370,21 @@ class Node:
         except Exception:
             self.db.rollback(); raise
 
-    @staticmethod
-    def _write_keys(cur, vkey_hist):
-        if vkey_hist is not None:                          # V-094: in the block's own transaction
-            cur.execute("INSERT INTO meta(k,v) VALUES('vkey_transitions',?) "
-                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (codec.encode(vkey_hist),))
+    @classmethod
+    def _write_keys(cls, cur, vkey_hist):
+        if vkey_hist:                                      # V-094: in the block's own transaction
+            cls._insert_history(cur, "vkeys", vkey_hist)
 
-    @staticmethod
-    def _write_block(cur, dirty, height, root, vset_hist, final):
+    @classmethod
+    def _write_block(cls, cur, dirty, height, root, vset_hist, final):
         for k, v in dirty.items():
             cur.execute("INSERT INTO leaves(key,value) VALUES(?,?) "
                         "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (k, v))
         cur.execute("INSERT INTO meta(k,v) VALUES('height',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                     (codec.encode(height),))
         cur.execute("INSERT INTO meta(k,v) VALUES('root',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (root,))
-        if vset_hist is not None:
-            cur.execute("INSERT INTO meta(k,v) VALUES('vset_transitions',?) "
-                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (codec.encode(vset_hist),))
+        if vset_hist:
+            cls._insert_history(cur, "vsets", vset_hist)
         if final:
             cur.execute("INSERT INTO meta(k,v) VALUES('final_h',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                         (codec.encode(height),))
@@ -396,6 +455,7 @@ class Node:
         p = adm.stored_params(n.state)
         if p is not None:                                # admission chain: rules, chain id and sets
             n.admission = p; n.chain_id = adm.chain_id(n.state)          # all come from the state
+            n._refuse_legacy_state()
             n._set_meta("admission", p.to_dict())
             n._set_meta("vset_transitions", [[e[0], dict(e[1])] for e in adm.schedule(n.state)])
             n._set_meta("vkey_transitions", [[e[0], dict(e[1])] for e in adm.key_schedule(n.state)])

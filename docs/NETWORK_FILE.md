@@ -38,7 +38,7 @@ connect. Whoever launches a network publishes it; node operators pass it to
 | `chain_id` | the ID the file produces ([below](#the-chain-id)). Required: `init` refuses a file without it, or one whose contents produce a different ID |
 | `block_interval` | target seconds between blocks |
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
-| `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults)) |
+| `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults), which are test-network values; [Main network parameters](MAINNET_PARAMETERS.md) proposes a main network's) |
 | `consensus_keys` | optional: `{account: consensus key address}` for starting validators, so their nodes never hold account keys ([details](VALIDATOR.md#genesis-validators)). It changes the chain ID |
 | `seeds` | nodes new nodes connect to first; `id` is the node's identity (for a validator with a consensus key, that key's address), and a node refuses a seed that cannot prove it |
 | `checkpoints` | optional `[height, "block id"]` pairs that nodes treat as final: a node refuses a chain with another block at one of these heights ([Checkpoints](NODE.md#checkpoints-and-the-weak-subjectivity-period)). The block ID is 64 lowercase hex characters, as `latest_block` in a node's `status` shows it |

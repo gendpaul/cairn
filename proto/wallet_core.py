@@ -309,6 +309,12 @@ class ChainView:
     def finalized_height(self): return self._meta("final_h", 0)
 
     def validator_set_at(self, height) -> dict:
+        try:                                         # one row per set change (proto.node.Node._history)
+            r = self.db.execute("SELECT v FROM vsets WHERE eff <= ? ORDER BY eff DESC LIMIT 1",
+                                (height,)).fetchone()
+            return dict(codec.decode(r[0])) if r else {}
+        except sqlite3.OperationalError:             # a database not yet opened by this node software
+            pass
         active = {}
         for h, s in sorted(self._meta("vset_transitions", []) or [], key=lambda x: x[0]):
             if h <= height: active = dict(s)
