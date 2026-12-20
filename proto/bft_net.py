@@ -23,6 +23,7 @@ from .p2p import tx_from_dict, tx_to_dict, block_to_dict, block_from_dict
 from .mempool import Mempool
 from . import admission as adm
 from . import peerbook as PB
+from . import pqkex as PQ
 from .evidence import wire_vote_ok, wire_prop_ok
 from .checkpoints import CheckpointConflict
 from .evidence import (SUITE, vote_bytes, proposal_bytes, qc_digest, block_id, verify_sig, strict_vote,
@@ -317,6 +318,7 @@ class ConsensusValidator:
         self._holes = set()                              # V-051: committed heights with no stored certificate
         self._fill = None; self._fill_t = 0.0            # outstanding hole-fill request; last attempt
         self._hs_pending = 0; self._hs_out = 0; self._hs_ip = {}; self._banned = {}; self._my_fp = None
+        self.pq_limits = {}                              # V-027: frame / byte limits per key (tests lower them)
         self._banned_ip = {}                                      # V-076
         # V-014 discovery (open mode): address table, our signed record, discovered outbound dials
         self.book = None; self._my_rec = None; self._my_rec_t = 0.0
@@ -338,7 +340,7 @@ class ConsensusValidator:
     # a vote, and because replies are byte-capped (adaptive, <= MAX_SYNC_BYTES), a vote waits at
     # most for one in-progress reply frame. RawFrame payloads are written as-is (no re-encoding).
     async def _writer(self, w, q):
-        sq = getattr(q, "sq", None); wake = getattr(q, "wake", None)
+        sq = getattr(q, "sq", None); wake = getattr(q, "wake", None); chan = getattr(q, "chan", None)
         try:
             while self.running:
                 if not q.empty():
@@ -356,7 +358,8 @@ class ConsensusValidator:
                     d = obj.raw; t = obj.t
                 else:
                     d = json.dumps(obj).encode(); t = obj.get("t")
-                w.write(len(d).to_bytes(4, "big") + d)
+                # V-027: open-mode connections seal every frame (ChaCha20-Poly1305, keys from ML-KEM-768)
+                w.write(chan.seal(d) if chan is not None else len(d).to_bytes(4, "big") + d)
                 # V-077: a peer that stops reading is dropped. Without a limit it stayed connected for
                 # ever, holding its slot and up to 2,000 queued frames. 60 s for one frame of at most
                 # 8 MB: about 130 KB/s, far below any link a node can usefully run on.
@@ -368,7 +371,9 @@ class ConsensusValidator:
                     q.sync_inflight = max(0, getattr(q, "sync_inflight", 1) - 1)
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as e:
+            if isinstance(e, PQ.LimitReached):           # V-027: this key has sealed enough; a redial rekeys
+                self.stats["pq_limit_close"] = self.stats.get("pq_limit_close", 0) + 1
             # A failed write means the connection is unusable. Close it so the reader side fails
             # and the peer is deregistered and redialed (previously the dead peer stayed in
             # self.peers and silently absorbed every broadcast).
@@ -1121,37 +1126,61 @@ class ConsensusValidator:
             self._hs_out += 1
         net = self.tls["network"]
         try:
+            # V-027 (AUTH_VERSION 2), message by message, all inside TLS 1.3:
+            #   1. both sides: hello {v, net, pk, n, kex}; the dialer's also carries "ek", a fresh
+            #      ML-KEM-768 encapsulation key;
+            #   2. dialer -> listener: auth {sig over transcript "c" (no ciphertext yet)};
+            #   3. listener checks it, encapsulates to ek, and replies auth {sig over transcript "s",
+            #      which also covers the ciphertext, ct};
+            #   4. the dialer checks that and decapsulates. Both derive per-direction keys (proto.pqkex)
+            #      from the shared secret and the hash of the whole greeting; every later frame is sealed.
             nonce = os.urandom(16).hex()
-            hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "pk": self.pk.hex(), "n": nonce}
+            hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "pk": self.pk.hex(), "n": nonce, "kex": T.KEX}
+            dk = None
+            if not inbound:
+                ek, dk = PQ.kem_keygen(); hello["ek"] = ek.hex()
             if self.software: hello["sw"] = self.software
             if self.mempool.min_fee_per_byte:                     # so a wallet can refuse to send too little
                 hello["mf"] = self.mempool.min_fee_per_byte
             self._write_frame(writer, hello)
             await writer.drain()
             ph = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
+            if isinstance(ph, dict) and ph.get("t") == "hello" and ph.get("v") != T.AUTH_VERSION:
+                self.stats["hs_wrong_version"] = self.stats.get("hs_wrong_version", 0) + 1   # e.g. not upgraded
             if (ph.get("t") != "hello" or ph.get("v") != T.AUTH_VERSION or ph.get("net") != net
-                    or not isinstance(ph.get("n"), str) or len(ph["n"]) != 32):
+                    or ph.get("kex") != T.KEX or not isinstance(ph.get("n"), str) or len(ph["n"]) != 32):
                 raise ValueError("bad hello")
             ppk = bytes.fromhex(ph["pk"])
             if inbound:
-                fp = self._my_fp; nc, ns = ph["n"], nonce; mine, theirs = "s", "c"
+                ek = bytes.fromhex(ph["ek"]) if isinstance(ph.get("ek"), str) else b""
+                if not PQ.ek_valid(ek): raise ValueError("missing or malformed ML-KEM key")
+                fp = self._my_fp; nc, ns = ph["n"], nonce; pkc, pks = ppk, self.pk
             else:
                 fp = T.peer_fingerprint(writer.get_extra_info("ssl_object")); nc, ns = nonce, ph["n"]
-                mine, theirs = "c", "s"
+                pkc, pks = self.pk, ppk
             if not fp: raise ValueError("no server certificate")
-            def _their_auth_ok(pa):
-                return pa.get("t") == "auth" and isinstance(pa.get("sig"), str) and self.reg.verify(
-                    SUITE, "p2p", ppk, T.auth_transcript(net, fp, nc, ns, theirs), bytes.fromhex(pa["sig"]))
+            def tr(role, ct=b""):
+                return T.auth_transcript(net, fp, nc, ns, role, pk_client=pkc, pk_server=pks, kem_ek=ek, kem_ct=ct)
+            def _sig_ok(pa, role, ct=b""):
+                return (isinstance(pa, dict) and pa.get("t") == "auth" and isinstance(pa.get("sig"), str)
+                        and self.reg.verify(SUITE, "p2p", ppk, tr(role, ct), bytes.fromhex(pa["sig"])))
             if inbound:
                 # V-067: the dialer proves its key first (it sends its auth without waiting for ours), so
-                # an unauthenticated connection can no longer make us sign (~7 ms) for free.
+                # an unauthenticated connection can no longer make us sign (~7 ms) or encapsulate for free.
                 pa = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
-                if not _their_auth_ok(pa): raise ValueError("bad auth signature")
-            sig = self.reg.sign(SUITE, "p2p", self.sk, T.auth_transcript(net, fp, nc, ns, mine))
-            self._write_frame(writer, {"t": "auth", "sig": sig.hex()}); await writer.drain()
-            if not inbound:
+                if not _sig_ok(pa, "c"): raise ValueError("bad auth signature")
+                ct, ss = PQ.kem_encaps(ek)
+                sig = self.reg.sign(SUITE, "p2p", self.sk, tr("s", ct))
+                self._write_frame(writer, {"t": "auth", "sig": sig.hex(), "ct": ct.hex()}); await writer.drain()
+            else:
+                sig = self.reg.sign(SUITE, "p2p", self.sk, tr("c"))
+                self._write_frame(writer, {"t": "auth", "sig": sig.hex()}); await writer.drain()
                 pa = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
-                if not _their_auth_ok(pa): raise ValueError("bad auth signature")
+                ct = bytes.fromhex(pa["ct"]) if isinstance(pa, dict) and isinstance(pa.get("ct"), str) else b""
+                if len(ct) != PQ.CT_SIZE or not _sig_ok(pa, "s", ct): raise ValueError("bad auth signature")
+                ss = PQ.kem_decaps(dk, ct)
+            th = T.session_transcript_hash(net, fp, nc, ns, pk_client=pkc, pk_server=pks, kem_ek=ek, kem_ct=ct)
+            writer._cairn_pq = PQ.channel_for(ss, th, dialer=not inbound, **self.pq_limits)
             writer._cairn_sw = clean_sw(ph.get("sw"))           # informational; see SOFTWARE_VERSION
             return address(SUITE, ppk)
         except Exception:
@@ -1251,6 +1280,12 @@ class ConsensusValidator:
         # and the connection's address (targeted requests / busy back-off are per peer)
         q.sq = asyncio.Queue(maxsize=2); q.wake = asyncio.Event(); q.addr = addr; q.status_seen = False
         q.t0 = time.monotonic(); q.w = writer; q.sw = getattr(writer, "_cairn_sw", "")
+        q.chan = getattr(writer, "_cairn_pq", None)              # V-027: set by the open-mode handshake
+        if self._open_mode() and q.chan is None:                 # never run an open-mode link unsealed
+            try: writer.close()
+            except Exception: pass
+            return
+        tag = PQ.TAG if q.chan is not None else 0
         self.peers[addr] = (writer, q); self.stats["peers"] = max(self.stats["peers"], len(self.peers))
         self._set_keepalive(writer)
         wtask = asyncio.create_task(self._writer(writer, q))     # dedicated outbound writer
@@ -1263,9 +1298,18 @@ class ConsensusValidator:
                 # otherwise blocks here forever while still counting as a live peer.
                 hdr = await asyncio.wait_for(reader.readexactly(4), self.IDLE_TIMEOUT)
                 n = int.from_bytes(hdr, "big")
-                if n <= 0 or n > FRAME_MAX: break
+                if n <= tag or n > FRAME_MAX + tag: break
                 raw = await asyncio.wait_for(reader.readexactly(n), self.IDLE_TIMEOUT)
                 self.stats["bytes_in"] = self.stats.get("bytes_in", 0) + n + 4
+                if q.chan is not None:
+                    try: raw = q.chan.open(hdr, raw)
+                    except PQ.ChannelError as e:
+                        # V-027: a frame that fails its tag (altered, replayed, reordered, wrong key) or
+                        # goes past the key's limit ends the connection.
+                        k = "pq_limit_close" if isinstance(e, PQ.LimitReached) else "pq_frame_refused"
+                        self.stats[k] = self.stats.get(k, 0) + 1
+                        break
+                    n -= tag
                 if not self._msg_budget(q):
                     if getattr(q, "kick", False): break
                     continue

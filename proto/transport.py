@@ -8,14 +8,17 @@ node identities connect. ALPN carries the network id for network-domain separati
 
 HONEST CRYPTOGRAPHIC DISCLOSURE
   TLS 1.3's key exchange here is CLASSICAL (ECDHE, e.g. X25519/secp256r1) — it is NOT
-  post-quantum. This protects transport confidentiality/authentication against CLASSICAL
-  adversaries only. It is independent of, and must not be confused with, Cairn's
-  TRANSACTION and CONSENSUS signatures, which are post-quantum (ML-DSA/SLH-DSA).
-  Post-quantum / hybrid TLS groups (e.g. X25519MLKEM768) require a newer OpenSSL (3.5+);
-  this environment's OpenSSL does not enable them. Adopting a hybrid group is future work
-  and must use a standardized, reviewed implementation — never a custom primitive.
+  post-quantum. Post-quantum / hybrid TLS groups (e.g. X25519MLKEM768) need OpenSSL 3.5+ in
+  Python's `ssl`; this environment's OpenSSL 3.0 does not offer them.
+  OPEN mode (below; the mode every `cairn_node` uses) therefore adds its own layer inside TLS
+  (V-027): an ML-KEM-768 key exchange covered by both sides' ML-DSA signatures, and every later
+  frame sealed with ChaCha20-Poly1305 under keys derived from it (proto.pqkex). Confidentiality
+  is then hybrid: classical TLS plus ML-KEM-768. PINNED mode (fixed certificate lists; used by
+  test and soak harnesses only) has no such layer and remains classical-only.
 
-No custom cryptography is implemented here; all primitives come from OpenSSL / `cryptography`.
+No primitive is implemented here; all come from OpenSSL / `cryptography` (and, for ML-KEM if
+needed, `pqcrypto`). The open-mode greeting and frame layer are Cairn's own protocol code and have
+not been externally reviewed.
 """
 from __future__ import annotations
 import ssl, hashlib, datetime, ipaddress
@@ -117,10 +120,15 @@ def peer_fingerprint(ssl_object) -> str | None:
 #   * an identity is just a key — free to create — so it NEVER confers consensus weight. Validator
 #     eligibility comes only from stake in the validator set; peer identity only drives connection
 #     admission (reserved validator slots, per-IP limits, bans).
-# Disclosure: confidentiality still rests on TLS's classical key exchange; the identity binding is
-# post-quantum (ML-DSA). Pinned mode remains available for validator-to-validator links.
+# V-027 (AUTH_VERSION 2): the greeting also carries an ML-KEM-768 key exchange. The dialer's hello
+# holds an ephemeral encapsulation key; the listener's auth holds the ciphertext. Both are inside the
+# signed transcripts below, so neither can be swapped. Every later frame is sealed (proto.pqkex), so
+# confidentiality is hybrid: TLS's classical key exchange AND ML-KEM-768. The layer is mandatory: a
+# version-1 peer is refused, and the version and KEM name are signed, so it cannot be stripped.
+# Pinned mode (test harnesses) is unchanged and classical-only.
 
-AUTH_VERSION = 1
+AUTH_VERSION = 2
+KEX = "ML-KEM-768"
 
 
 def open_server_context(cert_pem: bytes, key_pem: bytes, network_id: str) -> ssl.SSLContext:
@@ -146,8 +154,34 @@ def cert_fingerprint(cert_pem: bytes) -> str:
     return hashlib.sha256(c.public_bytes(serialization.Encoding.DER)).hexdigest()
 
 
-def auth_transcript(network_id: str, server_fp: str, nonce_client: str, nonce_server: str, role: str) -> bytes:
-    """Bytes a peer signs. role = 'c' (the dialing side) or 's' (the accepting side)."""
+def _kex_fields(network_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek, kem_ct):
+    for x in (pk_client, pk_server, kem_ek, kem_ct):
+        if not isinstance(x, (bytes, bytearray)): raise TypeError("transcript keys must be bytes")
+    return {"v": AUTH_VERSION, "kex": KEX, "aead": "ChaCha20-Poly1305", "net": network_id, "fp": server_fp,
+            "nc": nonce_client, "ns": nonce_server, "pkc": bytes(pk_client), "pks": bytes(pk_server),
+            "ek": bytes(kem_ek), "ct": bytes(kem_ct)}
+
+
+def auth_transcript(network_id: str, server_fp: str, nonce_client: str, nonce_server: str, role: str, *,
+                    pk_client: bytes, pk_server: bytes, kem_ek: bytes, kem_ct: bytes = b"") -> bytes:
+    """Bytes a peer signs. role = 'c' (the dialing side) or 's' (the accepting side).
+    Binds the protocol version and KEM, the network, the server's TLS certificate, both nonces, both
+    identity keys and the dialer's ML-KEM encapsulation key. The dialer signs before the ciphertext
+    exists (kem_ct empty); the listener's signature also covers the ciphertext."""
     from . import codec
-    return codec.encode({"v": AUTH_VERSION, "net": network_id, "fp": server_fp,
-                         "nc": nonce_client, "ns": nonce_server, "role": role})
+    if role not in ("c", "s"): raise ValueError("role")
+    if (role == "c") != (len(kem_ct) == 0): raise ValueError("only the listener's transcript has the ciphertext")
+    f = _kex_fields(network_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek, kem_ct)
+    f["role"] = role
+    return codec.encode(f)
+
+
+def session_transcript_hash(network_id: str, server_fp: str, nonce_client: str, nonce_server: str, *,
+                            pk_client: bytes, pk_server: bytes, kem_ek: bytes, kem_ct: bytes) -> bytes:
+    """SHA-256 of everything both sides agreed on (the HKDF salt of proto.pqkex.session_keys)."""
+    import hashlib
+    from . import codec
+    if not kem_ct: raise ValueError("ciphertext required")
+    f = _kex_fields(network_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek, kem_ct)
+    f["role"] = "session"
+    return hashlib.sha256(codec.encode(f)).digest()

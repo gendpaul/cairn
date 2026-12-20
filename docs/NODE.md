@@ -69,7 +69,8 @@ On start it:
 2. checks the chain's ID against the network file, and **refuses to start** if they differ
    (wrong network file, or a folder from another network);
 3. connects to the network's seed nodes over TLS 1.3, proves its identity with its ML-DSA
-   key, finds more peers through them, and catches up. While catching up it accepts only
+   key, agrees on extra post-quantum encryption keys (ML-KEM-768; see "Upgrading:
+   post-quantum transport"), finds more peers through them, and catches up. While catching up it accepts only
    blocks carrying a valid finality certificate from the validators.
 
    It asks up to four peers at once for different ranges of blocks and applies them strictly
@@ -380,6 +381,42 @@ Every existing network gets a new chain ID and must relaunch from a new network 
 
 A network file without `genesis_message`, or with `tag`, is refused, with a message that names
 this section.
+
+## Upgrading: post-quantum transport
+
+Connections now carry a second layer of encryption inside TLS 1.3. In the greeting, the
+dialing side sends a fresh ML-KEM-768 public key (FIPS 203) and the other side answers with a
+ciphertext. Both are covered by the two sides' ML-DSA signatures, together with the network,
+both nonces, both identity keys and the server's TLS certificate. Keys for each direction are
+derived from the ML-KEM secret and the whole greeting (HKDF-SHA256). Every later message is
+sealed with ChaCha20-Poly1305 (the cipher of Bitcoin's BIP324 transport) and a message
+counter. A message that fails its check, arrives twice or out of order closes the
+connection. A connection that has sent 2^32 messages or 2^40 bytes one way is closed, and the
+node dials again with new keys.
+
+Why: TLS 1.3 here uses a classical key exchange. Someone who records traffic today could read
+it once a large quantum computer exists. With this layer they must also break ML-KEM-768.
+Bitcoin's BIP324 transport is classical; this goes beyond it.
+
+The greeting version is now 2. It is not optional: a node refuses a version-1 peer (its
+`hs_wrong_version` counter goes up), and a version-1 node refuses this one. Because the
+version and the key exchange are signed, nobody between two peers can remove the layer.
+Every node of a network must upgrade together. **Wallets and faucets too**: a wallet from
+before this change cannot send to an upgraded node, and an upgraded wallet says that an old
+node "runs older software without the post-quantum connection layer". Chain data, the
+network file, transactions and blocks are unchanged.
+
+Limits:
+
+- Pinned mode (fixed certificate lists, used only by test and soak tools; `cairn_node` never
+  uses it) does not have this layer.
+- ML-KEM-768 comes from OpenSSL through the `cryptography` package (`pqcrypto` if that build
+  lacks it). The greeting and message layer around it are Cairn's own code. They have tests,
+  but no external review yet.
+- Keys are not changed during a connection. Keys in memory are not wiped (Python cannot
+  guarantee it).
+- The cost is about 1 ms more per connection (ML-DSA signing still takes most of the
+  greeting) and about 1 ms per megabyte sent and received.
 
 ## What a node does not do yet
 
