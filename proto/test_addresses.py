@@ -126,7 +126,7 @@ class TestOlderFiles(unittest.TestCase):
             self.assertIn(new, r.stdout, r.stdout + r.stderr)
             self.assertEqual(WC.load_keystore(ks)["address"], new)
             # the node program: a keystore and a key file storing the old form
-            net = {"network": "addr-test", "admission": {"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100},
+            net = {"network": "addr-test", "genesis_message": "addr test", "admission": {"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100},
                    "alloc": [[new, 0, 1000]]}
             np_ = os.path.join(d, "net.json")
             with open(np_, "w") as f: json.dump(net, f)
@@ -150,7 +150,7 @@ class TestOlderFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for net, why in [({"alloc": [[typo, 0, 1000]]}, "alloc address"),
                              ({"alloc": [[a, 0, 1000]], "seeds": [{"host": "203.0.113.5", "port": 7200, "id": typo}]}, "seed id")]:
-                net.update(network="addr-test", admission={"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100})
+                net.update(network="addr-test", genesis_message="addr test", admission={"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100})
                 p = os.path.join(d, "n.json")
                 with open(p, "w") as f: json.dump(net, f)
                 with self.assertRaises(CN.NodeError) as e: CN.load_network(p)

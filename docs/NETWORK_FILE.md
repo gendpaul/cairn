@@ -9,8 +9,8 @@ connect. Whoever launches a network publishes it; node operators pass it to
 
 ```json
 {
-  "network": "cairn-testnet-1",
-  "tag": "1",
+  "network": "cairn-testnet-2",
+  "genesis_message": "2027-01-15 Example Times: replace with a real headline from launch day",
   "chain_id": "…",
   "block_interval": 1.0,
   "alloc": [
@@ -29,9 +29,9 @@ connect. Whoever launches a network publishes it; node operators pass it to
 
 | Field | Meaning |
 |---|---|
-| `network` | the network's name. Nodes on different names cannot connect (it is part of the TLS setup and of every connection greeting) |
-| `tag` | distinguishes relaunches of otherwise identical files; it changes the chain ID |
-| `chain_id` | the ID the starting state produces. Required: `init` refuses a file without it, or one whose contents produce a different ID |
+| `network` | the network's name: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` or `-`, starting with a letter or digit. Nodes on different names cannot connect (it is part of the TLS setup and of every connection greeting). It enters the chain ID |
+| `genesis_message` | required: one line of printable ASCII text, at most 256 characters, unique to this launch. It enters the chain ID and is recorded in the starting state, like the newspaper headline in Bitcoin's first block. Use the launch date and a headline from that day |
+| `chain_id` | the ID the file produces ([below](#the-chain-id)). Required: `init` refuses a file without it, or one whose contents produce a different ID |
 | `block_interval` | target seconds between blocks |
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
 | `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults)) |
@@ -53,6 +53,8 @@ lasts **at least** the stated time; if blocks run slower, it lasts longer.
 
 Rules checked when the file is loaded:
 
+- `genesis_message` must be present and not blank. A file with the old `tag` field is
+  refused (see [Upgrading: chain id v2](NODE.md#upgrading-chain-id-v2)).
 - Every address (in `alloc` and the seeds' `id`) must be a valid checksummed address; a typo
   is refused, with the reason.
 
@@ -62,9 +64,25 @@ Rules checked when the file is loaded:
   evidence_max_age`, so stake cannot leave before misbehaviour can still be punished.
 - The total of balances and stakes must not exceed the 100,000,000 CRN cap.
 
+## The chain ID
+
+The chain ID is the SHA-256 hash of four things: the version `cairn-chain-v2`, the network
+name, the genesis message, and the root of the starting state. The starting state commits
+to every balance, stake, lock, admission parameter and the first validator set. Votes,
+proposals and transactions are signed over the chain ID, so nothing signed for one network
+counts on another.
+
+This follows Bitcoin, where a network is identified by its first block. That block carries a
+unique message and differs between mainnet, testnet and signet, and nodes also check a
+network name (the "magic"). Cairn has no proof-of-work header to hash, so the ID hashes the
+name, the message and the starting state instead.
+
 ## Publishing a network
 
-1. Write the file without `chain_id`.
+1. Write the file without `chain_id`. Choose a new `network` name and a new
+   `genesis_message` for every launch, including a relaunch with the same balances: if
+   either differs, the chain ID differs, and transactions and votes from the earlier chain
+   are refused.
 2. Compute the ID and add it:
 
    ```sh

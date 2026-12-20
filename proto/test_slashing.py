@@ -38,9 +38,9 @@ GEN = [(k[0], 1000 * PEB, W) for k in K] + [(OUT[0], 1000 * PEB, 0)]
 SUP = sum(b + s for _, b, s in GEN)
 
 
-def _node(d, name="a.db", p=P, tag=""):
+def _node(d, name="a.db", p=P, message=None, network=None):
     n = Node(os.path.join(d, name), {}, reg, policy=ScheduleGPolicy(SUP))
-    n.genesis(GEN, admission=p, tag=tag); CUR["chain"] = n.chain_id; return n
+    n.genesis(GEN, admission=p, message=message, network=network); CUR["chain"] = n.chain_id; return n
 
 def _vote(k, h, r, s, b, chain):
     return {"t": "vote", "h": h, "r": r, "s": s, "b": b, "v": k[0], "pk": k[1].hex(),
@@ -163,7 +163,7 @@ class TestDoubleSign(unittest.TestCase):
 
     def test_chain_id_separates_relaunches(self):
         with tempfile.TemporaryDirectory() as d:
-            a, b, a2 = _node(d, "a"), _node(d, "b", tag="relaunch-2"), _node(d, "a2")
+            a, b, a2 = _node(d, "a"), _node(d, "b", message="relaunch-2"), _node(d, "a2")
             self.assertEqual(a.chain_id, a2.chain_id); self.assertNotEqual(a.chain_id, b.chain_id)
             p2 = AdmissionParams(**{**P.to_dict(), "double_sign_bps": 1})
             self.assertNotEqual(_node(d, "c", p2).chain_id, a.chain_id, "the parameters are committed to")
@@ -183,7 +183,7 @@ class TestV058TxChainBinding(unittest.TestCase):
 
     def test_replay_across_relaunch_refused(self):
         with tempfile.TemporaryDirectory() as d:
-            old = _node(d, "old", tag="launch-1"); new = _node(d, "new", tag="launch-2")
+            old = _node(d, "old", message="launch-1"); new = _node(d, "new", message="launch-2")
             self.assertNotEqual(old.chain_id, new.chain_id)
             co, cn = Chain(old), Chain(new)
             t = self._send(K[0], OUT[0], 1, old.chain_id)
@@ -200,7 +200,7 @@ class TestV058TxChainBinding(unittest.TestCase):
     def test_mempool_refuses_and_does_not_relay(self):
         async def go():
             with tempfile.TemporaryDirectory() as d:
-                other = _node(d, "other", tag="elsewhere"); n = _node(d, "here")
+                other = _node(d, "other", message="elsewhere"); n = _node(d, "here")
                 cv = ConsensusValidator(n, *K[0], n.validator_set_at(1), "127.0.0.1", 0, [], reg)
                 from .p2p import tx_to_dict
                 for chain in (other.chain_id, None, n.chain_id):
@@ -252,6 +252,66 @@ class TestV058TxChainBinding(unittest.TestCase):
             tx = tx_from_dict(got["m"]["d"])
             self.assertTrue(verify_tx(reg, tx, cid)); self.assertFalse(verify_tx(reg, tx, None))
 
+
+
+class TestV081ChainIdV2(unittest.TestCase):
+    """V-081: like a Bitcoin network's genesis block, the chain id commits to the network name and a
+    required genesis message, so a relaunch of the same allocations is a different chain."""
+    def _send(self, k, to, nonce, chain):
+        return sign_tx(reg, Tx(k[0], to, 5, nonce, 0, SUITE, k[1]), k[2], chain)
+
+    def test_network_name_changes_the_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = _node(d, "a", message="same message", network="cairn-net-a")
+            b = _node(d, "b", message="same message", network="cairn-net-b")
+            a2 = _node(d, "a2", message="same message", network="cairn-net-a")
+            self.assertEqual(a.chain_id, a2.chain_id, "deterministic")
+            self.assertNotEqual(a.chain_id, b.chain_id, "the network name enters the chain id")
+            self.assertEqual(a.state.root(), a2.state.root())
+
+    def test_message_changes_the_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = _node(d, "a", message="2027-01-01 launch one", network="cairn-x")
+            b = _node(d, "b", message="2027-01-01 launch two", network="cairn-x")
+            self.assertNotEqual(a.chain_id, b.chain_id, "the genesis message enters the chain id")
+            self.assertEqual(adm.genesis_info(a.state), ("cairn-chain-v2", "cairn-x", "2027-01-01 launch one"))
+            self.assertEqual(adm.genesis_info(b.state)[2], "2027-01-01 launch two")
+
+    def test_empty_or_bad_label_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            for i, (msg, net) in enumerate([("", "cairn-x"), ("   ", "cairn-x"), ("two\nlines", "cairn-x"),
+                                            ("caf\u00e9", "cairn-x"), ("zero\u200bwidth", "cairn-x"),
+                                            ("x" * 257, "cairn-x"), ("ok", ""), ("ok", "Cairn"),
+                                            ("ok", "has space"), ("ok", "-lead"), ("ok", "a" * 65)]):
+                with self.assertRaises(ValueError, msg=(msg[:20], net)):
+                    _node(d, f"bad{i}", message=msg, network=net)
+            self.assertIsNotNone(_node(d, "max", message="x" * 256, network="a" * 64).chain_id)
+
+    def test_library_default_is_not_empty(self):
+        """Tests and local tools that name no message get a fixed, non-empty development label."""
+        from .node import DEV_NETWORK, DEV_GENESIS_MESSAGE
+        with tempfile.TemporaryDirectory() as d:
+            n = _node(d, "dev")
+            self.assertEqual(adm.genesis_info(n.state), ("cairn-chain-v2", DEV_NETWORK, DEV_GENESIS_MESSAGE))
+            self.assertEqual(n.chain_id, _node(d, "dev2", message=DEV_GENESIS_MESSAGE, network=DEV_NETWORK).chain_id)
+
+    def test_relaunch_refuses_old_transactions(self):
+        """Identical allocations and parameters; only the message (or the name) differs."""
+        with tempfile.TemporaryDirectory() as d:
+            old = _node(d, "old", message="cairn-x genesis 1", network="cairn-x")
+            co = Chain(old)
+            t = self._send(K[0], OUT[0], 1, old.chain_id)
+            co.step([t]); self.assertEqual(old.state.balance(OUT[0]), 1000 * PEB + 5)
+            for name, net, msg in (("msg", "cairn-x", "cairn-x genesis 2"), ("name", "cairn-y", "cairn-x genesis 1")):
+                new = _node(d, name, message=msg, network=net)
+                self.assertNotEqual(new.chain_id, old.chain_id)
+                self.assertEqual(new.validator_set_at(1), old.validator_set_at(1), "same genesis set")
+                cn = Chain(new)
+                self.assertIn("signature", new.block_error(cn.block([t])), f"replayed on the relaunch ({name})")
+                u = _tx(K[3], "unbond", W, 1, chain=old.chain_id)
+                self.assertIn("signature", new.block_error(cn.block([u])))
+                cn.step([self._send(K[0], OUT[0], 1, new.chain_id)])      # the same transfer, signed anew
+                self.assertEqual(new.state.balance(OUT[0]), 1000 * PEB + 5)
 
 class TestDowntime(unittest.TestCase):
     def test_jail_unjail_rejoin(self):

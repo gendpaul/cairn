@@ -430,7 +430,7 @@ class TestSmallFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for alloc in ([[K[0][0].upper(), 1, 0]], [[K[0][0], -1, 0]], [[K[0][0], 1.5, 0]], [[K[0][0], True, 0]]):
                 p = os.path.join(d, "n.json")
-                with open(p, "w") as f: json.dump({"network": "x", "alloc": alloc, "admission": {}}, f)
+                with open(p, "w") as f: json.dump({"network": "x", "genesis_message": "x", "alloc": alloc, "admission": {}}, f)
                 with self.assertRaises(NodeError, msg=alloc): load_network(p)
 
     def test_key_and_signature_sizes(self):                        # V-084
