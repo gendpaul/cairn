@@ -1,7 +1,8 @@
 """
 proto.bench_m2 — PQ signature benchmark + timing-variability EVIDENCE (M2).
 Measures ML-DSA-44/65 + SLH-DSA-128s keygen/sign/verify (percentiles, sizes,
-throughput) and a crude data-dependent-timing probe. Backend: pqcrypto 1.0.0 (Rust, backbone-ml-dsa).
+throughput) and a crude data-dependent-timing probe. Backend: pqcrypto 1.0.0 (Rust, backbone-ml-dsa) --
+the library Cairn used before V-018; kept to measure it. Release code now uses liboqs (proto/bench.py).
 Run:  python -m proto.bench_m2
 """
 import sys, time, statistics, platform, os

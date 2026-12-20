@@ -39,6 +39,6 @@ new CRN is paid to the validator that proposes each block, within a hard cap of
 |---|---|
 | Desktop wallet | `test_wallet_core` (including a live network the wallet's own node joins), `test_wallet_gui` (the window, driven end to end on a live network) |
 | Wallet | `test_wallet`, `test_wallet_tls`, `test_addresses` (checksummed addresses, older files) |
-| Node | `test_cairn_node` (five node processes over TLS), `test_sync_parallel` (catching up from several peers, compressed history), `test_apply_speed` (same roots, one save per reply), `test_mempool` (waiting transactions: replays, limits), `test_attack_classes` (inputs from the review against past crypto exploits), `test_pq_transport` (the post-quantum connection layer) |
+| Node | `test_crypto_backend` (signature library: liboqs, cross-checks, NIST vectors), `test_cairn_node` (five node processes over TLS), `test_sync_parallel` (catching up from several peers, compressed history), `test_apply_speed` (same roots, one save per reply), `test_mempool` (waiting transactions: replays, limits), `test_attack_classes` (inputs from the review against past crypto exploits), `test_pq_transport` (the post-quantum connection layer) |
 | Validator | `test_wallet` (live bond and unbond), `test_admission`, `test_slashing`, `test_locks` (stake locks) |
 | Faucet | `test_faucet` (including a live four-validator network) |

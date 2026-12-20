@@ -24,7 +24,7 @@ def main():
     print("=" * 100)
     print("CAIRN M1 BENCHMARK — incremental SMT, phase-decomposed")
     print(f"machine: {platform.platform()}  py {platform.python_version()} ({platform.machine()})")
-    print("SMT: SHA-384, depth 384; crypto: pqcrypto ML-DSA-44 reference-C")
+    print("SMT: SHA-384, depth 384; crypto: ML-DSA-44 via proto.crypto_core (liboqs)")
     print("=" * 100)
 
     # ---- commitment-update latency vs state size (the core M1 claim: flat in n) ----
