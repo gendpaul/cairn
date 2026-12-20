@@ -37,7 +37,7 @@ STEP_RANK = {PREVOTE: 1, PRECOMMIT: 2}
 # and not signed, so nothing may ever be decided by it. It lets an operator see how far a rolling upgrade
 # has got. Older nodes send no "sw" field and ignore this one (the greeting is a dict; unknown keys are
 # not checked), so mixed versions interoperate.
-SOFTWARE_VERSION = "cairn-rc5"
+SOFTWARE_VERSION = "cairn-rc6"
 SW_MAX = 32
 
 
