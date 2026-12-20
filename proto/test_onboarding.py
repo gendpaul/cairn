@@ -144,12 +144,14 @@ class TestOpenHandshake(unittest.TestCase):
 
     def test_transcript_binds_server_certificate(self):
         k = _keys(1)[0]
-        t1 = T.auth_transcript(NET, "aa" * 32, "11" * 16, "22" * 16, "c")
-        t2 = T.auth_transcript(NET, "bb" * 32, "11" * 16, "22" * 16, "c")
+        kx = {"pk_client": k[1], "pk_server": b"S" * 1312, "kem_ek": b"E" * 1184}   # V-027 key-exchange fields
+        t1 = T.auth_transcript(NET, "aa" * 32, "11" * 16, "22" * 16, "c", **kx)
+        t2 = T.auth_transcript(NET, "bb" * 32, "11" * 16, "22" * 16, "c", **kx)
         sig = reg.sign(SUITE, "p2p", k[2], t1)
         self.assertTrue(reg.verify(SUITE, "p2p", k[1], t1, sig))
         self.assertFalse(reg.verify(SUITE, "p2p", k[1], t2, sig), "different server cert")
-        self.assertFalse(reg.verify(SUITE, "p2p", k[1], T.auth_transcript(NET, "aa" * 32, "11" * 16, "22" * 16, "s"), sig),
+        self.assertFalse(reg.verify(SUITE, "p2p", k[1], T.auth_transcript(NET, "aa" * 32, "11" * 16, "22" * 16, "s",
+                                                                       kem_ct=b"C" * 1088, **kx), sig),
                          "role-bound: a client signature is not a server signature")
         self.assertFalse(reg.verify(SUITE, "vote", k[1], t1, sig), "domain-separated from votes")
 

@@ -25,7 +25,8 @@ pip install -r proto/requirements.txt
 ```
 
 `proto/requirements.txt` pins the two libraries the release code needs:
-`cryptography` (TLS, keystore encryption) and `pqcrypto` (ML-DSA-44 signatures).
+`cryptography` (TLS, keystore encryption, ML-KEM-768 connection keys) and `pqcrypto`
+(ML-DSA-44 signatures).
 
 All later commands assume you are in the `cairn` folder with the virtual environment active
 (`. .venv/bin/activate` in each new terminal).

@@ -186,14 +186,24 @@ class SubmitError(Exception):
     pass
 
 
-def _frame(obj) -> bytes:
-    d = json.dumps(obj).encode(); return len(d).to_bytes(4, "big") + d
+def _frame(obj, chan=None) -> bytes:
+    """A length-prefixed JSON frame; sealed (V-027) once the greeting has set up `chan`."""
+    d = json.dumps(obj).encode()
+    return chan.seal(d) if chan is not None else len(d).to_bytes(4, "big") + d
 
 
-async def _read_frame(r, limit):
-    n = int.from_bytes(await r.readexactly(4), "big")
-    if n <= 0 or n > limit: raise SubmitError("the node sent a malformed frame")
-    return json.loads(await r.readexactly(n))
+async def _read_frame(r, limit, chan=None):
+    from . import pqkex as PQ
+    hdr = await r.readexactly(4); n = int.from_bytes(hdr, "big")
+    tag = PQ.TAG if chan is not None else 0
+    if n <= tag or n > limit + tag: raise SubmitError("the node sent a malformed frame")
+    body = await r.readexactly(n)
+    if chan is not None:
+        try:
+            body = chan.open(hdr, body)
+        except PQ.ChannelError:
+            raise SubmitError("a frame from the node failed its integrity check (possible tampering): nothing sent")
+    return json.loads(body)
 
 
 def _client_ctx(net):
@@ -209,10 +219,13 @@ def _client_ctx(net):
 
 async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> dict:
     """Deliver `tx` to an open-mode node: TLS 1.3, then the mutual ML-DSA greeting of proto.transport
-    (each side signs the network, both nonces and the node's certificate fingerprint, which defeats a
-    relaying man in the middle), then wait until the node has admitted the connection (its first
-    status message) before sending. Returns what the node proved and reported."""
+    (each side signs the network, both nonces, both keys and the node's certificate fingerprint, which
+    defeats a relaying man in the middle) with its ML-KEM-768 key exchange (V-027: the wallet sends an
+    encapsulation key, the node's signed reply carries the ciphertext; later frames are sealed with
+    keys from it), then wait until the node has admitted the connection (its first status message)
+    before sending. Returns what the node proved and reported."""
     from . import transport as T
+    from . import pqkex as PQ
     try:
         r, w = await asyncio.wait_for(asyncio.open_connection(host, int(port), ssl=_client_ctx(net)), timeout)
     except (OSError, asyncio.TimeoutError, ssl.SSLError) as e:
@@ -223,7 +236,12 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> d
             ph = await asyncio.wait_for(_read_frame(r, 16384), T.HANDSHAKE_TIMEOUT)
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ValueError):
             raise SubmitError("the node did not send a Cairn greeting (wrong port, or not an open-mode node)")
+        if isinstance(ph, dict) and ph.get("t") == "hello" and isinstance(ph.get("v"), int) and ph["v"] < T.AUTH_VERSION:
+            raise SubmitError("the node runs older software without the post-quantum connection layer "
+                              f"(greeting version {ph['v']}, this wallet needs {T.AUTH_VERSION}): nothing sent. "
+                              "The node must be upgraded")
         if (not isinstance(ph, dict) or ph.get("t") != "hello" or ph.get("v") != T.AUTH_VERSION
+                or ph.get("kex") != T.KEX
                 or not isinstance(ph.get("net"), str) or not isinstance(ph.get("n"), str) or len(ph["n"]) != 32
                 or not isinstance(ph.get("pk"), str)):
             raise SubmitError("the node's greeting is not one this wallet understands")
@@ -235,18 +253,22 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> d
         except ValueError:
             raise SubmitError("the node's greeting carries a malformed key")
         pk, sk = reg.get(SUITE).keygen()        # throwaway identity for this connection only
+        ek, dk = PQ.kem_keygen()                 # throwaway ML-KEM-768 key for this connection only
         nonce = os.urandom(16).hex()
         w.write(_frame({"t": "hello", "v": T.AUTH_VERSION, "net": net, "pk": pk.hex(), "n": nonce,
-                        "sw": WALLET_SW}))
+                        "kex": T.KEX, "ek": ek.hex(), "sw": WALLET_SW}))
         fp = T.peer_fingerprint(w.get_extra_info("ssl_object"))
         if not fp: raise SubmitError("the node presented no certificate")
-        sig = reg.sign(SUITE, "p2p", sk, T.auth_transcript(net, fp, nonce, ph["n"], "c"))
+        def tr(role, ct=b""):
+            return T.auth_transcript(net, fp, nonce, ph["n"], role, pk_client=pk, pk_server=ppk, kem_ek=ek, kem_ct=ct)
+        sig = reg.sign(SUITE, "p2p", sk, tr("c"))
         w.write(_frame({"t": "auth", "sig": sig.hex()})); await w.drain()
+        ct = b""
         try:
             pa = await asyncio.wait_for(_read_frame(r, 16384), T.HANDSHAKE_TIMEOUT)
-            ok = (isinstance(pa, dict) and pa.get("t") == "auth" and
-                  reg.verify(SUITE, "p2p", ppk, T.auth_transcript(net, fp, nonce, ph["n"], "s"),
-                             bytes.fromhex(pa["sig"])))
+            ct = bytes.fromhex(pa["ct"]) if isinstance(pa, dict) and isinstance(pa.get("ct"), str) else b""
+            ok = (isinstance(pa, dict) and pa.get("t") == "auth" and len(ct) == PQ.CT_SIZE and
+                  reg.verify(SUITE, "p2p", ppk, tr("s", ct), bytes.fromhex(pa["sig"])))
         except (asyncio.IncompleteReadError, asyncio.TimeoutError):
             # The node checks our proof before giving its own (V-067). Our proof names the certificate
             # we were shown, so a relay or interceptor between us makes the node refuse it here.
@@ -257,6 +279,8 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> d
         if not ok:
             raise SubmitError("the node failed to prove its identity for this connection "
                               "(possible interception): nothing sent")
+        th = T.session_transcript_hash(net, fp, nonce, ph["n"], pk_client=pk, pk_server=ppk, kem_ek=ek, kem_ct=ct)
+        chan = PQ.channel_for(PQ.kem_decaps(dk, ct), th, dialer=True)
         ident = address(SUITE, ppk)
         if node_id is not None and ident != node_id:
             raise SubmitError(f"the node proved identity {ident}, not the expected {node_id}: nothing sent")
@@ -273,7 +297,7 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> d
         try:
             async def first_status():
                 while True:
-                    m = await _read_frame(r, FRAME_MAX)
+                    m = await _read_frame(r, FRAME_MAX, chan)
                     if isinstance(m, dict) and m.get("t") == "status": return m
             status = await asyncio.wait_for(first_status(), timeout)
         except asyncio.IncompleteReadError:
@@ -282,7 +306,7 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0) -> d
         except asyncio.TimeoutError:
             raise SubmitError("the node accepted the greeting but sent nothing for %.0f s: nothing sent" % timeout)
         from .p2p import tx_to_dict
-        w.write(_frame({"t": "tx", "d": tx_to_dict(tx)})); await w.drain()
+        w.write(_frame({"t": "tx", "d": tx_to_dict(tx)}, chan)); await w.drain()
         await asyncio.sleep(0.3)                 # let the frame leave before the close notification
         h = status.get("h")
         return {"mode": "tls", "net": net, "node": ident,

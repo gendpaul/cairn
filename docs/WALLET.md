@@ -95,8 +95,11 @@ What happens:
    networks the node program runs), the signature names the chain, so the transaction is
    invalid on any other chain.
 3. It connects to your node over TLS 1.3, and the node proves its identity with an ML-DSA
-   signature that covers this connection. The wallet sends only after that proof, and only if
-   the node is on the network and has the identity recorded in your node folder.
+   signature that covers this connection. The same greeting sets up a second, post-quantum
+   layer of encryption (ML-KEM-768) inside TLS. The wallet sends only after that proof, and
+   only if the node is on the network and has the identity recorded in your node folder.
+   Wallet and node must both have this layer (see "Upgrading: post-quantum transport" in
+   [NODE.md](NODE.md)).
 4. Your node relays the transaction to the validators.
 
 The wallet then says `delivered`. That means your node accepted the connection, **not** that

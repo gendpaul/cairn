@@ -26,6 +26,7 @@ Each test sends the input the review found, or checks the rule that stops it:
 import asyncio, json, os, tempfile, unittest
 from unittest import mock
 from . import transport as T
+from . import pqkex as PQ
 from .bft import Engine, Vote, Proposal, PREVOTE, PRECOMMIT, PROPOSE
 from .bft_net import ConsensusValidator
 from .consensus_min import Tx, Block, sign_tx
@@ -168,13 +169,16 @@ class TestNetworkLimits(unittest.TestCase):
                 n = _node(d); cv, _p = _cv(n)
                 cv.tls = {"mode": "open", "network": "net"}; cv._my_fp = "fp"
                 C = K[2]; cn = "c" * 32
+                ek, _dk = PQ.kem_keygen()                                 # V-027: the dialer's ML-KEM key
                 def frames(bad):
                     def f(sent):
                         if not any(o.get("t") == "hello" for o in sent): raise AssertionError
                         if f.n == 0:
-                            f.n = 1; return {"t": "hello", "v": T.AUTH_VERSION, "net": "net", "pk": C[1].hex(), "n": cn}
+                            f.n = 1; return {"t": "hello", "v": T.AUTH_VERSION, "net": "net", "pk": C[1].hex(), "n": cn,
+                                             "kex": T.KEX, "ek": ek.hex()}
                         ns = next(o["n"] for o in sent if o.get("t") == "hello")
-                        sig = reg.sign(SUITE, "p2p", C[2], T.auth_transcript("net", "fp", cn, ns, "c"))
+                        sig = reg.sign(SUITE, "p2p", C[2], T.auth_transcript(
+                            "net", "fp", cn, ns, "c", pk_client=C[1], pk_server=cv.pk, kem_ek=ek))
                         return {"t": "auth", "sig": ("00" * 10) if bad else sig.hex()}
                     f.n = 0; return f
                 signs = []
@@ -186,6 +190,7 @@ class TestNetworkLimits(unittest.TestCase):
                 w, sent = self._fake_io(cv, frames(bad=False))
                 self.assertEqual(await cv._handshake(None, w, True), C[0])
                 self.assertEqual(len(signs), 1)
+                self.assertEqual(len(bytes.fromhex(sent[-1]["ct"])), PQ.CT_SIZE, "the reply carries the ML-KEM ciphertext")
         asyncio.run(go())
 
     def test_handshake_budgets(self):                              # V-067
