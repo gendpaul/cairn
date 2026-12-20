@@ -36,6 +36,10 @@ followed by 61 small letters and digits, 65 characters in all (for example `crn1
 - Addresses written before 2026-12-18 (`crn10001` followed by 64 characters `0-9 a-f`) have no
   checksum and are no longer accepted. Wallet files from then still open, and show the
   account's new address.
+- **One signature scheme.** Like Bitcoin, the chain accepts one signature scheme: ML-DSA-44.
+  Both wallets create only ML-DSA-44 keys. An address also records its scheme, and the wallet
+  refuses to send to an address of another scheme (the chain would refuse it too: nobody could
+  spend those coins). A wallet file holding a key of another scheme does not open.
 
 Show the address again, and check the file is consistent:
 

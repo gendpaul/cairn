@@ -34,6 +34,7 @@ and prints the node's identity (`crn1qqq…`). Options:
 | `--validator ADDR` | none | the bonded account this node votes for, with its own consensus key ([details](VALIDATOR.md)) |
 | `--key FILE` | new key | use this key file (from `keygen`) as the node key; or, not recommended, a wallet keystore |
 | `--local` | off | accept private and local addresses from other nodes, and count each local address as a separate peer group (single-machine and LAN tests only) |
+| `--checkpoint HEIGHT:BLOCKID` | none | a block the node treats as final; may be repeated ([Checkpoints](#checkpoints-and-the-weak-subjectivity-period)) |
 
 A node without `--key` gets a new key. It holds no funds. It names the node on the network and,
 with `--validator`, signs that account's votes once the account has registered it. `init`
@@ -86,7 +87,11 @@ It prints a line every minute:
 ```
 
 and stops cleanly on Ctrl+C or `SIGTERM`. Exit codes: `0` stopped normally, `1` could not
-start (the message says why), `4` stopped because disk space ran low.
+start (the message says why), `4` stopped because disk space ran low, `5` stopped because the
+chain contradicted a checkpoint ([below](#checkpoints-and-the-weak-subjectivity-period)).
+
+`run` also takes `--checkpoint HEIGHT:BLOCKID` (repeatable). It is saved in `config.json`, so
+later starts keep it.
 
 ## 4. Check on it
 
@@ -98,8 +103,75 @@ shows whether it is running, its height and finalized height, the best height se
 peers, whether it is catching up, its peers, and whether it is a validator. For a validator it
 also shows the account (`validator_account`), the key the chain has registered for it
 (`registered_key`), the key that signs at the next height (`key_in_force`), and whether the
-registered key is this node's (`key_matches`). The node updates `status.json` in its folder
-every 5 seconds.
+registered key is this node's (`key_matches`). It also shows `latest_block` (the newest
+finalized block it holds, as `HEIGHT:BLOCKID`), the checkpoints in force, the newest one the
+node has passed, and the weak-subjectivity check (below). The node updates `status.json` in its
+folder every 5 seconds.
+
+## Checkpoints and the weak-subjectivity period
+
+**The problem.** In proof of stake, keys that once held stake and have since withdrawn it
+(unbonded) can sign a different version of the chain's past at no cost to them, and their
+signatures on it are valid. A node that knows only the starting state cannot tell that version
+from the real one by its signatures. This is a *long-range attack*. Rewriting Bitcoin's past
+costs electricity; rewriting a proof-of-stake chain's past costs only old keys.
+
+**Checkpoints.** A checkpoint is a block height and block ID that your node treats as final,
+like the checkpoints Bitcoin releases carry. The node:
+
+- refuses any block at that height with another ID, and bans the peer that sent it;
+- stops (exit code 5) if the checkpoint's real block does not follow from the blocks it already
+  has: it was given a false history below the checkpoint. It then refuses to start on that
+  chain. Delete `chain.db`, `chain.db.certs` and `chain.db.votes` and start again;
+- refuses to start if its stored chain has a different block at a checkpoint height.
+
+Checkpoints come from three places, used together: the network file's `checkpoints`
+([Network files](NETWORK_FILE.md)), `config.json`'s `checkpoints`, and `--checkpoint` on `init`
+or `run`. If two of them name different blocks for one height, the node refuses to start:
+one is wrong, and you must remove it.
+
+**Getting a checkpoint.** Ask a node you trust: its `status` shows `latest_block` as
+`HEIGHT:BLOCKID`, ready for `--checkpoint`. Good sources are your own other node, a friend's
+node, or the network's website, ideally two that agree. A checkpoint is only as good as its
+source: a false one would make your node follow a false chain.
+
+**The weak-subjectivity period.** Keys that signed blocks recently are still bonded for the
+network's `unbond_delay` (in blocks), so signing a second history would be double-signing,
+which the chain punishes. After that, nothing holds them. So a node needs a point it trusts
+(its own stored chain, or a checkpoint) no more than `unbond_delay` blocks behind the
+network's tip. A new network is inside the period: everyone starts from the starting state.
+
+When it starts, the node compares the newest point it trusts (its own height, or its newest
+checkpoint) with the highest tip its peers report in the first 30 seconds. If the gap is
+larger than `unbond_delay`, then, by `config.json`'s `"weak_subjectivity"`:
+
+- `"refuse"`: it stops syncing where it is and waits. Restart it with a recent `--checkpoint`.
+  (During the first 30 seconds it may sync up to `unbond_delay` blocks past its trusted point,
+  so restarts inside the period are not delayed; the checkpoint confirms or refutes those
+  blocks when the node reaches it.)
+- `"warn"`: it syncs anyway, logs a warning every minute, and `status` shows it.
+- `"auto"` (the default): refuse when the period lasts at least a day at the network's
+  `block_interval`, otherwise warn.
+
+Why `auto` warns on short periods: the default `unbond_delay` is 300 blocks, about 5 minutes at
+one block per second. A checkpoint would be out of date minutes after it was taken, so refusing
+would stop every new node and every node restarted after a short outage. A network with such a
+short period gives new nodes little protection against this attack. A main network should use
+a long `unbond_delay` (days or weeks); it is set at genesis and is part of the chain ID.
+
+**What remains.**
+
+- A checkpoint moves the trust to its source; it does not remove it.
+- Below the checkpoint, the node checks every block's certificate but can recognise a false
+  history only when it reaches the checkpoint height. Until then its balances may be false.
+- The tip is what peers report. A node connected only to attackers can be shown a low tip.
+- The chain accepts proof of double-signing only for `evidence_max_age` blocks (100 by
+  default). A false history older than that goes unpunished even while its signers are still
+  bonded. A main network should raise `evidence_max_age` together with `unbond_delay`.
+
+**Not a chain rule.** Checkpoints and this check change only what your node accepts. They do
+not change the chain ID, blocks or messages, and nodes from before them ignore the network
+file's `checkpoints`. Each node can upgrade on its own; no network-wide upgrade is needed.
 
 ## Keeping it running
 
@@ -182,7 +254,9 @@ refuses, and does not pass on, a transaction:
 - that pays less than the node's minimum fee (below);
 - that has expired (its signed "valid until" block has passed);
 - that transfers 0 CRN to someone else's address: such transfers only serve address poisoning
-  (a transfer to the sender's own address is still accepted).
+  (a transfer to the sender's own address is still accepted);
+- that is signed with a signature scheme other than ML-DSA-44, or sends to an address of another
+  scheme (a chain rule, below).
 
 ### Minimum fee
 
@@ -243,6 +317,59 @@ starting consensus keys (`consensus_keys`), which changes its chain ID. These ar
 a node from before them refuses `setkey` transactions and the votes of validators that use a
 consensus key, so every validator of a network must upgrade together. Validators without a
 registered key sign exactly as before.
+
+## Upgrading: one signature scheme
+
+The chain now accepts exactly one signature scheme, ML-DSA-44, as Bitcoin accepted only ECDSA
+until a coordinated upgrade added Schnorr signatures (BIP 340/341). Before, a transaction could
+also be signed with ML-DSA-65 or SLH-DSA, although SLH-DSA has no NIST test-vector check yet.
+Now a block is invalid if a transaction in it:
+
+- is signed with another scheme (this covers bonds and every other kind), or
+- sends coins to an address of another scheme (nobody could spend them).
+
+Nodes also refuse such transactions on arrival, before any signature work, and do not pass them
+on. Votes, proposals, evidence and node identities were already ML-DSA-44 only. Network files
+with an allocation or seed of another scheme are refused, and so is a validator key of another
+scheme. The other two schemes stay in the code for research and tests; nothing signed with them
+is accepted.
+
+This is a chain rule: every validator of a network must upgrade together. An account whose
+address uses another scheme can no longer send or bond; its coins stay where they are. Neither
+wallet ever created such addresses, but check a test network before upgrading it. On a copy of
+a node folder (or the node folder of a stopped node), run:
+
+```sh
+python -m proto.scheme_check ~/cairn-node
+```
+
+It lists every account with a balance or stake under another scheme, and exits with status 1 if
+there is one. Move such coins out with the old software before the upgrade. A chain whose
+history already holds a transaction of another scheme cannot be replayed by the new software;
+start such a test network again from a new network file.
+
+Adding a scheme later is a coordinated upgrade of its own: conformance evidence for the scheme
+first, then a release that accepts it from an agreed block height (`CONSENSUS_SUITES` in
+`proto/crypto_core.py`).
+
+## Upgrading: chain id v2
+
+The chain ID now commits to the network name and a required genesis message, as well as the
+starting state (version `cairn-chain-v2`; see [Network files](NETWORK_FILE.md#the-chain-id)).
+Before, it hashed only the starting state and an optional `tag` that was empty by default, so
+relaunching with the same balances reused the old ID and old transactions could be replayed.
+
+Every existing network gets a new chain ID and must relaunch from a new network file:
+
+- Replace `tag` with `genesis_message`, choose a new `network` name and a new message, compute
+  the new ID with `network-id`, and publish the new file and ID.
+- Start every node from a fresh directory (`init`, then `run`). A node directory made by older
+  software holds a chain with the old ID; the new software refuses to start it with the new file.
+- Old transactions and votes do not carry over: they were signed for the old ID. Balances and
+  stakes carry over only if the new file lists them.
+
+A network file without `genesis_message`, or with `tag`, is refused, with a message that names
+this section.
 
 ## What a node does not do yet
 

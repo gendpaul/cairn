@@ -123,8 +123,9 @@ def check_address(text: str) -> str:
         suite, _h = parse_address(s)
     except AddressError as e:
         raise WalletError(str(e))
-    if suite != SUITE:
-        raise WalletError(f"This address uses a signature type this wallet does not know ({suite}).")
+    if suite != SUITE:                   # V-099: the chain accepts one signature scheme, ML-DSA-44
+        raise WalletError(f"This address uses a signature scheme the Cairn chain does not accept (type {suite}). "
+                          "Coins sent there could never be spent, so the wallet will not send to it.")
     return s.lower()
 
 
@@ -217,8 +218,10 @@ def load_keystore(path: str) -> dict:
         raise WalletError(f"No wallet file at {path}.")
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise WalletError(f"{path} is not a Cairn wallet file ({type(e).__name__}).")
+    if suite != SUITE:                   # V-099
+        raise WalletError(f"{path} holds a key of a signature scheme the Cairn chain does not accept "
+                          f"(type {suite!r}; only ML-DSA-44, type {SUITE}). It cannot send coins.")
     try:
-        if suite != SUITE: raise AddressError("unknown suite")
         d["address"] = address_of_record(suite, pk, addr)   # files from before 2026-12-18: old form, still fine
     except AddressError:
         raise WalletError(f"{path} is damaged: its address does not match its public key.")

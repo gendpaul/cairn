@@ -20,9 +20,9 @@ from __future__ import annotations
 import hashlib
 from collections import OrderedDict
 from . import codec
-from .crypto_core import address
+from .crypto_core import address, CONSENSUS_SUITE
 
-SUITE = 0x0001
+SUITE = CONSENSUS_SUITE      # V-099: votes, proposals and evidence are ML-DSA-44 only
 PREVOTE, PRECOMMIT = "prevote", "precommit"
 VOTE_KEYS = ("h", "r", "s", "b", "v", "pk", "sig")
 MAX_EVIDENCE_PER_BLOCK = 8

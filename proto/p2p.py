@@ -13,7 +13,7 @@ and height-based catch-up. App-layer signatures (txs, blocks' txs) provide authe
 from __future__ import annotations
 import asyncio, json, hashlib, time
 from collections import deque
-from .crypto_core import SuiteRegistry
+from .crypto_core import SuiteRegistry, is_consensus_suite, CONSENSUS_SUITE
 from .consensus_min import Tx, Block, proposer_for, verify_tx
 from .node import Node
 
@@ -69,9 +69,13 @@ def _fields(d, req, allowed, what):
 
 def tx_from_dict(d):
     _fields(d, _TX_REQ, _TX_KEYS, "tx")
+    suite = wire_uint(d["suite"], "tx suite", 0xFFFF)
+    if not is_consensus_suite(suite):
+        # V-099: one signature scheme (ML-DSA-44) on the chain; anything else is refused on arrival
+        raise ValueError(f"tx suite: {suite} is not accepted on this chain (only ML-DSA-44, {CONSENSUS_SUITE})")
     return Tx(wire_str(d["frm"], "tx frm"), wire_str(d["to"], "tx to"), wire_uint(d["amount"], "tx amount"),
               wire_uint(d["nonce"], "tx nonce"), wire_uint(d["fee"], "tx fee"),
-              wire_uint(d["suite"], "tx suite", 0xFFFF), wire_hex(d["pk"], "tx pk", 8192),
+              suite, wire_hex(d["pk"], "tx pk", 8192),
               wire_hex(d["sig"], "tx sig", 32768), wire_str(d.get("kind", "transfer"), "tx kind", 16),
               _tx_exp(d))
 def _tx_exp(d):

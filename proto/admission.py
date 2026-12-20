@@ -48,10 +48,10 @@ PROVISIONAL: every parameter is a testnet value, not a mainnet decision.
 """
 from __future__ import annotations
 from dataclasses import dataclass, asdict
-import hashlib
+import hashlib, re
 from . import codec
 from . import evidence as evd
-from .crypto_core import is_address, parse_address
+from .crypto_core import is_address, parse_address, is_consensus_suite
 
 K_CANDS = b"sys:adm:cands"      # sorted list of addresses with stake > 0
 K_UNB_SLOT = b"sys:adm:unb@"     # + str(release_h % unbond_delay) -> [[release_h, addr, amount], ...]
@@ -61,6 +61,7 @@ K_VSET = b"sys:adm:vset"        # [[effective_h, {addr: weight}], ...] (evidence
 K_PARAMS = b"sys:adm:params"    # the parameters, so the state root commits to them
 K_GSUP = b"sys:adm:gsup"        # genesis supply (the issuance schedule derives from it)
 K_CHAIN = b"sys:adm:chain"      # chain id (hash of genesis), bound into every vote
+K_GINFO = b"sys:adm:genesis"    # [chain id version, network name, genesis message] (V-081)
 K_BIDS = b"sys:adm:bids"        # [[height, block id], ...] for the last commit_lag blocks
 K_LIVE = b"sys:adm:live"        # {addr: [samples seen, samples missed]} for the current set
 K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1]
@@ -131,6 +132,10 @@ def unbonding_total(state) -> int:     return _get(state, K_UNB_TOT, 0)
 def schedule(state) -> list:    return _get(state, K_VSET, [])
 
 def chain_id(state):            return _get(state, K_CHAIN, None)
+def genesis_info(state):
+    """(version, network name, genesis message) recorded at genesis, or None (chains before V-081)."""
+    g = _get(state, K_GINFO, None)
+    return tuple(g) if g else None
 def stored_params(state):
     d = _get(state, K_PARAMS, None)
     return AdmissionParams.from_dict(d) if d else None
@@ -211,7 +216,8 @@ def set_genesis_key(state, addr: str, key: str):
     a server, from block 1). Enters the state, so the chain id commits to it."""
     for x in (addr, key):
         if not is_address(x): raise ValueError(f"consensus key entry {x!r}: not a valid address")
-    if parse_address(key)[0] != evd.SUITE: raise ValueError(f"consensus key {key}: not a consensus-suite key")
+    if not is_consensus_suite(parse_address(key)[0]):
+        raise ValueError(f"consensus key {key}: not a consensus-suite (ML-DSA-44) key")
     if registered_key(state, addr) is not None: raise ValueError(f"two consensus keys for {addr}")
     state._w(K_CKEY + addr.encode(), codec.encode(key))
 
@@ -371,8 +377,8 @@ def apply_setkey(state, frm, key, amount, nonce, fee, fee_to, p: AdmissionParams
     again". Any account may register one (before bonding is the recommended order)."""
     if amount != 0 or fee < 0: raise AdmissionError("setkey carries no amount")
     if not is_address(key): raise AdmissionError("setkey: the key must be written as a Cairn address")
-    if parse_address(key)[0] != evd.SUITE:
-        raise AdmissionError("setkey: the key is not of the consensus signature suite")
+    if not is_consensus_suite(parse_address(key)[0]):            # V-099: ML-DSA-44 only
+        raise AdmissionError("setkey: the key is not of the consensus signature suite (only ML-DSA-44)")
     a = _debit_fee_and_nonce(state, frm, nonce, 0, fee, fee_to)
     if (registered_key(state, frm) or frm) == key: raise AdmissionError("setkey: this key is already registered")
     a["bal"] -= fee; a["nonce"] = nonce; state._put_acct(frm, a)
@@ -511,11 +517,39 @@ def end_block(state, height: int, p: AdmissionParams, removed=()):
         state._w(K_VKEYS, codec.encode(ks[first:] + [[height + p.delay, keys]]))
 
 
-def genesis_set(state, p: AdmissionParams, tag: str = "") -> dict:
+CHAIN_ID_VERSION = "cairn-chain-v2"  # V-081: v1 hashed only an optional tag and the genesis root
+NETWORK_NAME_RE = r"[a-z0-9][a-z0-9._-]{0,63}"
+MAX_GENESIS_MESSAGE = 256           # characters (Bitcoin's coinbase field allows 100 bytes)
+
+
+def check_genesis_label(network, message):
+    """V-081: a network is identified by its name and its genesis message, as a Bitcoin network is by
+    its genesis block (whose coinbase carries a headline). Both are required and enter the chain id,
+    so a relaunch with the same allocations but a new name or message is a different chain."""
+    if not isinstance(network, str) or not re.fullmatch(NETWORK_NAME_RE, network):
+        raise ValueError("network name: 1-64 characters of a-z, 0-9, '.', '_' or '-', starting with a "
+                         f"letter or digit (got {network!r})")
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("genesis message is required: a short free text unique to this launch "
+                         "(for example the date and a news headline), like Bitcoin's genesis coinbase")
+    # printable ASCII, one line: the same on every platform and Python version, no look-alike or
+    # invisible characters, safe to print in a terminal
+    if not all(" " <= c <= "~" for c in message):
+        raise ValueError("genesis message must be one line of printable ASCII text (letters, digits, "
+                         "spaces and punctuation)")
+    if len(message) > MAX_GENESIS_MESSAGE:
+        raise ValueError(f"genesis message is longer than {MAX_GENESIS_MESSAGE} characters")
+
+
+def genesis_set(state, p: AdmissionParams, network: str, message: str) -> dict:
     """At genesis: every genesis stakeholder becomes a candidate; the initial set is the ranked
-    selection (no entry cap: there are no incumbents) effective from height 1. The chain id commits
-    to the allocations, the parameters, the first set and `tag`; use a new tag when relaunching an
-    otherwise identical genesis, so old votes cannot count on the new chain."""
+    selection (no entry cap: there are no incumbents) effective from height 1.
+
+    The chain id (V-081) is sha256(["cairn-chain-v2", network, message, genesis state root]). The root
+    commits to the allocations, locks, parameters and first set, and the network name and genesis
+    message are recorded in the state as well. A relaunch must use a new message (and, by convention,
+    a new network name), so votes, proposals and transactions signed for the old chain do not count."""
+    check_genesis_label(network, message)
     holders = sorted(_genesis_holders(state), key=lambda a: (-state._get_acct(a)["stake"], a))[:p.max_candidates]
     _set_cands(state, holders)
     s = select(state, {}, p)
@@ -525,8 +559,9 @@ def genesis_set(state, p: AdmissionParams, tag: str = "") -> dict:
     if keys: state._w(K_VKEYS, codec.encode([[1, keys]]))       # V-094: genesis consensus keys
     state._w(K_PARAMS, codec.encode(p.to_dict()))
     state._w(K_GSUP, codec.encode(state.supply()))
+    state._w(K_GINFO, codec.encode([CHAIN_ID_VERSION, network, message]))
     state._w(K_CHAIN, codec.encode(hashlib.sha256(
-        codec.encode(["cairn-chain-v1", tag, state.root()])).hexdigest()))
+        codec.encode([CHAIN_ID_VERSION, network, message, state.root()])).hexdigest()))
     return s
 
 def _genesis_holders(state):

@@ -372,7 +372,8 @@ class TestProcesses(unittest.TestCase):
             self.assertEqual(code, 1); self.assertIn("refusing to overwrite", out)
             if os.name == "posix":
                 self.assertEqual(os.stat(os.path.join(d, "c0.key")).st_mode & 0o777, 0o600)
-            net = {"network": "cairn-ck-test", "tag": "ck1", "block_interval": 0.3, "admission": ADM,
+            net = {"network": "cairn-ck-test", "genesis_message": "consensus key test 1", "block_interval": 0.3,
+                   "admission": ADM,
                    "alloc": [[a, 1000 * PEB, W] for a in accts],
                    "consensus_keys": dict(zip(accts, cks)),
                    "seeds": [{"host": "127.0.0.1", "port": p, "id": c} for c, p in zip(cks, ports)]}

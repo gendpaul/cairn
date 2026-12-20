@@ -9,7 +9,8 @@ it also votes and proposes blocks. It connects over TLS 1.3 with the ML-DSA gree
 Linux and macOS (on Windows, use WSL).
 
   python -m proto.cairn_node init <datadir> <network.json> [--validator ACCOUNT] [--port N] [--advertise HOST]
-  python -m proto.cairn_node run <datadir>
+                                 [--checkpoint HEIGHT:BLOCKID ...]
+  python -m proto.cairn_node run <datadir> [--checkpoint HEIGHT:BLOCKID ...]
   python -m proto.cairn_node status <datadir>
   python -m proto.cairn_node network-id <network.json>
   python -m proto.cairn_node keygen <key file>
@@ -27,6 +28,8 @@ init      creates <datadir> with the network file, a TLS certificate, a node key
 run       opens or creates the chain from the network file, checks it is the network's chain (chain
           id), and runs until Ctrl+C / SIGTERM. It writes <datadir>/status.json every few seconds.
 status    prints that status, and whether the node is running.
+--checkpoint  a block the node treats as final (repeatable; kept in config.json). Get a recent one
+          ("latest_block" in `status`) from a node or source you trust. See docs/NODE.md, Checkpoints.
 network-id  prints the chain id a network file produces (for whoever publishes the file).
 keygen    writes a new consensus key file (readable by its owner only) and prints its address, for the
           "consensus_keys" of a network file; then `init --key <key file> --validator ACCOUNT`.
@@ -36,21 +39,25 @@ The wallet accepts a node's datadir in place of node.db and then submits to that
   python -m proto.wallet send my.keystore.json ~/cairn-node <to> <amount> <fee>
 
 network.json (published by the network's operator; every node of a network uses the same file):
-  {"network": "cairn-testnet-1", "tag": "1", "chain_id": "<hex, from network-id>",
+  {"network": "cairn-testnet-2", "genesis_message": "<date and a headline, unique to this launch>",
+   "chain_id": "<hex, from network-id>",
    "alloc": [["crn1…", balance, stake], ["crn1…", balance, stake, {"amount": a, "cliff": h1, "end": h2}], ...],
    "admission": {AdmissionParams fields},
    "consensus_keys": {"crn1<account>": "crn1<its consensus key>", ...},     (optional, genesis validators)
-   "block_interval": 1.0, "seeds": [{"host": "203.0.113.5", "port": 7200, "id": "crn1…"}]}
+   "block_interval": 1.0, "seeds": [{"host": "203.0.113.5", "port": 7200, "id": "crn1…"}],
+   "checkpoints": [[height, "block id"], ...]}            (seeds and checkpoints: not in the chain id)
 """
 from __future__ import annotations
 import asyncio, getpass, json, os, re, shutil, signal, sys, tempfile, time
 
 from . import admission as adm
+from . import checkpoints as CP
 from . import diskguard as DG
 from . import transport as T
 from .admission import AdmissionParams
 from .bft_net import ConsensusValidator, SOFTWARE_VERSION
-from .crypto_core import SuiteRegistry, address, parse_address, address_of_record, AddressError, is_address
+from .crypto_core import (SuiteRegistry, address, parse_address, address_of_record, AddressError,
+                          is_consensus_suite, is_address)
 from .evidence import SUITE
 from .mempool import DEFAULT_MIN_FEE_PER_BYTE, suite_min_fee
 from .monetary import ScheduleGPolicy
@@ -99,6 +106,17 @@ def load_network(path) -> dict:
     for k in ("network", "alloc", "admission"):
         if k not in n: raise NodeError(f"network file lacks '{k}' (on-chain admission is required)")
     if not isinstance(n["network"], str) or not n["network"]: raise NodeError("network name must be a string")
+    # V-081: like a Bitcoin genesis block's headline, a required genesis message enters the chain id
+    if "tag" in n:                   # read by older software only; refuse it rather than ignore it
+        raise NodeError("network file: 'tag' was replaced by 'genesis_message' (chain id v2, see NODE.md "
+                        "'Upgrading: chain id v2'). Every network relaunches with a new file")
+    if "genesis_message" not in n:
+        raise NodeError("network file lacks 'genesis_message': a short text unique to this launch, for example "
+                        "the date and a news headline (see NETWORK_FILE.md)")
+    try:
+        adm.check_genesis_label(n["network"], n["genesis_message"])
+    except ValueError as e:
+        raise NodeError(f"network file: {e}")
     if "chain_id" in n and not (isinstance(n["chain_id"], str) and re.fullmatch(r"[0-9a-f]{16,128}", n["chain_id"])):
         raise NodeError("network file: chain_id must be the lowercase hex printed by `network-id`")
     try:
@@ -106,8 +124,11 @@ def load_network(path) -> dict:
         alloc, locks = [], []
         for e in n["alloc"]:
             if len(e) not in (3, 4): raise ValueError("alloc entries are [address, balance, stake(, lock)]")
-            try: parse_address(e[0])
+            try: s_id = parse_address(e[0])[0]
             except AddressError as ae: raise ValueError(f"alloc address {e[0]!r}: {ae}")
+            if not is_consensus_suite(s_id):         # V-099: no key of another scheme can spend or vote
+                raise ValueError(f"alloc address {e[0]!r}: signature scheme {s_id} is not accepted on the chain "
+                                 f"(only ML-DSA-44, {SUITE}); nobody could spend these coins")
             if e[0] != e[0].lower():                 # V-082: an upper-case entry is an account no key spends
                 raise ValueError(f"alloc address {e[0]!r}: write it in small letters")
             if not all(type(v) is int and v >= 0 for v in (e[1], e[2])):
@@ -121,18 +142,23 @@ def load_network(path) -> dict:
                     raise ValueError("lock amount, cliff and end must be integers")
                 locks.append((str(e[0]), lk["amount"], lk["cliff"], lk["end"]))
         for sd in n.get("seeds", []):
-            try: parse_address(sd["id"])
+            try: s_id = parse_address(sd["id"])[0]
             except AddressError as ae: raise ValueError(f"seed id {sd.get('id')!r}: {ae}")
+            if not is_consensus_suite(s_id):         # V-099: peers authenticate with ML-DSA-44 only
+                raise ValueError(f"seed id {sd.get('id')!r}: signature scheme {s_id} is not accepted (only ML-DSA-44)")
         ck = n.get("consensus_keys", {})                 # V-094: genesis consensus keys
         if not isinstance(ck, dict): raise ValueError("consensus_keys is {account: consensus key address}")
         for a, k in ck.items():
             for x in (a, k):
                 if not isinstance(x, str) or not is_address(x):
                     raise ValueError(f"consensus_keys: {x!r} is not an address in small letters")
+                if not is_consensus_suite(parse_address(x)[0]):     # V-099
+                    raise ValueError(f"consensus_keys: {x!r}: signature scheme not accepted (only ML-DSA-44)")
+        cps = CP.from_list(n.get("checkpoints", []), "checkpoints")   # V-080: node policy, not in the chain id
     except (TypeError, ValueError, KeyError) as e:
         raise NodeError(f"invalid network file: {e}")
-    n["alloc"] = alloc; n["locks"] = locks
-    n.setdefault("tag", ""); n.setdefault("block_interval", 1.0); n.setdefault("seeds", [])
+    n["alloc"] = alloc; n["locks"] = locks; n["checkpoints"] = cps
+    n.setdefault("block_interval", 1.0); n.setdefault("seeds", [])
     return n
 
 
@@ -141,8 +167,9 @@ def open_chain(path, net) -> Node:
     total = sum(b + s for _a, b, s in net["alloc"])
     n = Node(path, {}, reg, policy=ScheduleGPolicy(total))
     try:
-        n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), tag=net["tag"],
-                  locks=net.get("locks") or None, keys=net.get("consensus_keys") or None)
+        n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), network=net["network"],
+                  message=net["genesis_message"], locks=net.get("locks") or None,
+                  keys=net.get("consensus_keys") or None)
     except ValueError as e:
         n.close(); raise NodeError(f"invalid genesis in the network file: {e}")
     return n
@@ -183,6 +210,9 @@ def load_key(datadir):
     if not wallet.key_matches(bytes.fromhex(ks["pubkey"]), sk):          # V-093
         raise NodeError("node.keystore.json: the key does not belong to the stored public key (file altered)")
     pk = bytes.fromhex(ks["pubkey"])
+    if ks.get("suite") != SUITE:                     # V-099 (cmd_init refuses these; this is a hand-copied file)
+        raise NodeError(f"node.keystore.json: signature scheme {ks.get('suite')!r} is not accepted on the chain "
+                        f"(only ML-DSA-44, {SUITE})")
     try: return address_of_record(ks["suite"], pk, ks["address"]), pk, sk
     except AddressError: raise NodeError("node.keystore.json: the stored address does not belong to the stored key")
 
@@ -196,11 +226,12 @@ def write_pub(datadir, ident, pk):
 
 
 def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0.0.0.0", local=False,
-             validator=None):
+             checkpoints=None, validator=None):
     net = load_network(network_file)
+    own_cps = parse_checkpoints(checkpoints)
+    merged_checkpoints(net, {}, own_cps)                 # refuse a --checkpoint the network file contradicts
     if validator is not None and not is_address(validator):
         raise NodeError(f"--validator {validator!r}: not an address (copy it from `wallet address`)")
-
     if os.path.exists(os.path.join(datadir, "config.json")):
         raise NodeError(f"{datadir} is already a node directory; refusing to overwrite")
     # V-089: the network file is the trust root (balances, stakes, rules), so it must state the chain ID
@@ -213,15 +244,18 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     if net["chain_id"] != cid:
         raise NodeError(f"the network file states chain_id {net['chain_id'][:16]}…, but its contents produce "
                         f"{cid[:16]}…: the file was altered or damaged. Get it again from the network")
+    k = _jload(key) if key else None
+    if k is not None and "enc_sk" in k and k.get("suite") != SUITE:   # V-099: validators sign with ML-DSA-44 only
+        raise NodeError(f"--key: signature scheme {k.get('suite')!r} is not accepted on the chain "
+                        f"(only ML-DSA-44, {SUITE}); create the key with `wallet new`")
+    if validator and k is not None and "enc_sk" in k:
+        raise NodeError("--validator gives the node its own consensus key; it never takes a wallet "
+                        "keystore. Leave out --key, or give a key file from `keygen`")
     os.makedirs(datadir, exist_ok=True)
     try: os.chmod(datadir, 0o700)
     except OSError: pass
     if key:
-        k = _jload(key)
         if "enc_sk" in k:
-            if validator:
-                raise NodeError("--validator gives the node its own consensus key; it never takes a wallet "
-                                "keystore. Leave out --key, or give a key file from `keygen`")
             try: ident = address_of_record(k["suite"], bytes.fromhex(k["pubkey"]), k["address"])
             except AddressError: raise NodeError("keystore address mismatch")
             _secret(os.path.join(datadir, "node.keystore.json"), json.dumps(k, indent=2).encode())
@@ -244,11 +278,15 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
            "local_groups": bool(local),
            "disk_warn_gb": 10, "disk_critical_gb": 2, "min_fee_per_byte": DEFAULT_MIN_FEE_PER_BYTE}
     if validator: cfg["validator"] = validator
+    if own_cps: cfg["checkpoints"] = CP.to_list(own_cps)
     _jdump(os.path.join(datadir, "config.json"), cfg)
     print(f"node directory : {datadir}")
     print(f"network        : {net['network']}")
+    print(f"genesis message: {net['genesis_message']}")
     print(f"chain id       : {cid}")
     print("                 compare it with the chain ID the network publishes (its website, for example)")
+    for h, bid in sorted(merged_checkpoints(net, {}, own_cps).items()):
+        print(f"checkpoint     : {h}:{bid}")
     print(f"node identity  : {ident}")
     if validator or not key:
         print(f"consensus key  : {ident} (this node's key; it holds no funds)")
@@ -267,6 +305,79 @@ def cmd_keygen(path):
     except FileExistsError: raise NodeError(f"{path} exists; refusing to overwrite")
     print(ident)
     return ident
+
+
+# ---------------------------------------------------------------------------------- checkpoints (V-080)
+WS_REFUSE_MIN_S = 86_400     # "auto": refuse only when the window lasts at least a day (see ws_mode_setting)
+
+
+def parse_checkpoints(values) -> dict:
+    """--checkpoint HEIGHT:BLOCKID values -> {height: block id}."""
+    out = {}
+    for v in values or []:
+        try: h, bid = CP.parse_checkpoint(v)
+        except ValueError as e: raise NodeError(str(e))
+        if out.get(h, bid) != bid: raise NodeError(f"--checkpoint: height {h} given twice with different block ids")
+        out[h] = bid
+    return out
+
+
+def config_checkpoints(cfg) -> dict:
+    try: return CP.from_list(cfg.get("checkpoints", []), 'config.json "checkpoints"')
+    except ValueError as e: raise NodeError(str(e))
+
+
+def merged_checkpoints(net, cfg_cps, cli_cps) -> dict:
+    """All checkpoints in force: the network file's, config.json's and the command line's. Two that
+    name different blocks for one height: refused (one of them is wrong; the operator must decide)."""
+    try:
+        return CP.merge(("the network file", net.get("checkpoints") or {}), ("config.json", cfg_cps),
+                        ("--checkpoint", cli_cps))
+    except ValueError as e:
+        raise NodeError(str(e))
+
+
+def ws_mode_setting(cfg, net, window) -> str:
+    """The weak-subjectivity guard's mode (config.json "weak_subjectivity": "auto" (default), "refuse"
+    or "warn"). "auto" refuses only when the window (unbond_delay blocks) lasts at least a day at the
+    network's block interval. A shorter window cannot be met in practice: a checkpoint would be stale
+    minutes after it was taken, so refusing would stop every new node and every restart after a short
+    outage; the node warns instead (see docs/NODE.md)."""
+    v = cfg.get("weak_subjectivity", "auto")
+    if v not in ("auto", "refuse", "warn"):
+        raise NodeError('config.json: "weak_subjectivity" must be "auto", "refuse" or "warn"')
+    if v != "auto": return v
+    return "refuse" if window * float(net.get("block_interval") or 0) >= WS_REFUSE_MIN_S else "warn"
+
+
+def checkpoint_startup_check(nd: Node, cps: dict, certs_path) -> list:
+    """Refuse to start on a chain that conflicts with a checkpoint in force (NodeError). Returns the
+    checkpoint heights at or below our height that this node keeps no record of (cannot confirm)."""
+    mark = nd.checkpoint_conflict_mark()
+    if mark and cps.get(mark[0]) == mark[1]:
+        raise NodeError(f"this node's chain conflicts with checkpoint {mark[0]}:{mark[1][:16]}… (found while "
+                        "syncing: a peer served a false history). Delete chain.db, chain.db.certs and "
+                        "chain.db.votes from the node directory and start again to sync from scratch. If the "
+                        "checkpoint itself is wrong, remove it instead")
+    if mark:
+        print(f"NOTE: this chain was found to conflict with checkpoint {mark[0]}:{mark[1][:16]}…, which is "
+              "no longer configured. Starting because you removed it")
+    from .certstore import CertStore
+    cs = CertStore(certs_path)
+    try:
+        def stored(h):
+            r = cs.get(h)
+            return r["bid"] if r else None
+        conflicts, unconfirmed = CP.check_stored(nd.height(), cps, stored)
+    finally:
+        cs.close()
+    if conflicts:
+        h, want, have = conflicts[0]
+        raise NodeError(f"this node's block {h} is {have[:16]}…, but checkpoint {h} is {want[:16]}…: the "
+                        "stored chain is not the one the checkpoint names. Check the checkpoint with its "
+                        "source; if it is right, delete chain.db, chain.db.certs and chain.db.votes and "
+                        "start again to sync from scratch")
+    return unconfirmed
 
 
 def cmd_network_id(network_file):
@@ -306,13 +417,29 @@ def _status(cv, nd, me, net, t0) -> dict:
             "validator": me in cv.stakes, "validators": len(cv.stakes),
             "jailed_until": (adm.jail_info(nd.state, me)[0] or None),
             "halted": cv.halted, "uptime_s": int(time.monotonic() - t0),
-            "min_fee_per_byte": cv.mempool.min_fee_per_byte, **key_status(cv, nd)}
+            "min_fee_per_byte": cv.mempool.min_fee_per_byte, "latest_block": _latest_block(cv),
+            **cv.ws_status(), **key_status(cv, nd)}
 
 
-def cmd_run(datadir):
-    cfg = _jload(os.path.join(datadir, "config.json"))
+def _latest_block(cv):
+    """'HEIGHT:BLOCKID' of the newest finalized block this node stores: what an operator hands to a new
+    node as its --checkpoint."""
+    try:
+        h = cv.certstore.max_height() if cv.certstore is not None else 0
+        r = cv.certstore.get(h) if h else None
+        return f"{h}:{r['bid']}" if r else None
+    except Exception:
+        return None
+
+
+def cmd_run(datadir, checkpoints=None):
+    cfg_p = os.path.join(datadir, "config.json")
+    cfg = _jload(cfg_p)
     mf = min_fee_setting(cfg)
     net = load_network(os.path.join(datadir, "network.json"))
+    cli_cps = parse_checkpoints(checkpoints)
+    cfg_cps = config_checkpoints(cfg)
+    cps = merged_checkpoints(net, cfg_cps, cli_cps)
     ident, pk, sk = load_key(datadir)
     me = cfg.get("validator") or ident                   # V-094: the account this node validates for
     if os.path.exists(os.path.join(datadir, "node.key")):
@@ -337,6 +464,14 @@ def cmd_run(datadir):
         nd.close()
         raise NodeError(f"this chain's id {cid[:16]}… is not the network's {net['chain_id'][:16]}…: "
                         "the network file or the database does not belong to this network")
+    try:
+        unconfirmed = checkpoint_startup_check(nd, cps, db + ".certs")
+    except NodeError:
+        nd.close(); raise
+    if any(h not in cfg_cps for h in cli_cps):          # kept for later runs: a checkpoint stays true
+        cfg["checkpoints"] = CP.to_list({**cfg_cps, **cli_cps}); _jdump(cfg_p, cfg)
+    window = nd.admission.unbond_delay if nd.admission is not None else None
+    wsm = ws_mode_setting(cfg, net, window) if window else None
     host, port = cfg["listen"]
     tls = {"mode": "open", "cert": open(os.path.join(datadir, "tls.cert"), "rb").read(),
            "key": open(os.path.join(datadir, "tls.key"), "rb").read(), "network": net["network"],
@@ -349,7 +484,7 @@ def cmd_run(datadir):
     tls["expect"] = seed_pins(net, ident)
     cv = ConsensusValidator(nd, me, pk, sk, nd.validator_set_at(nd.height() + 1), host, int(port), boot, reg,
                             tls=tls, block_interval=float(net["block_interval"]), disk_guard=guard,
-                            min_fee_per_byte=mf)
+                            min_fee_per_byte=mf, checkpoints=cps, ws_window=window, ws_mode=wsm)
     status_p = os.path.join(datadir, "status.json"); t0 = time.monotonic()
     print("*** CAIRN NODE: pre-launch software; test-network CRN has NO value ***")
     print(f"network {net['network']}  chain {cid[:16]}…  node {ident}")
@@ -363,6 +498,11 @@ def cmd_run(datadir):
     print(f"listening on {host}:{port}; height {nd.height()}; {len(boot)} seed(s)")
     print(f"minimum fee {mf} peb/byte ({suite_min_fee(reg, SUITE, mf):,} peb for a standard transaction)"
           if mf else "minimum fee: none (this node relays zero-fee transactions)")
+    p = CP.passed(nd.height(), cps)
+    print(f"checkpoints {len(cps)}" + (f"; newest passed {p[0]}:{p[1][:16]}…" if p else "")
+          + (f"; weak-subjectivity window {window} blocks ({wsm})" if window else ""))
+    if unconfirmed:
+        print(f"NOTE: no record of this node's blocks at checkpoint height(s) {unconfirmed[:5]}: cannot confirm them")
 
     async def reporter():
         last_log = 0.0
@@ -394,8 +534,10 @@ def cmd_run(datadir):
         try: _jdump(status_p, st)
         except OSError: pass
         h = nd.height(); nd.close()
-        print(f"stopped at height {h}" + (f" (storage halt: {cv.halted})" if cv.halted else ""), flush=True)
-    return 4 if cv.halted else 0
+        ck = cv.halted == "checkpoint_conflict"
+        print(f"stopped at height {h}" + ((" (checkpoint conflict: see the message above)" if ck else
+                                          f" (storage halt: {cv.halted})") if cv.halted else ""), flush=True)
+    return (5 if ck else 4) if cv.halted else 0
 
 
 def cmd_status(datadir):
@@ -408,9 +550,18 @@ def cmd_status(datadir):
     running = not st.get("stopped") and age < 3 * STATUS_EVERY
     print(f"state          : {'RUNNING' if running else 'NOT RUNNING'} (status {int(age)} s old)")
     for k in ("network", "chain_id", "node", "software", "height", "finalized", "best_peer_height", "syncing",
-              "peers", "inbound", "validator", "validators", "jailed_until", "halted",
+              "peers", "inbound", "validator", "validators", "jailed_until", "halted", "latest_block",
+              "checkpoints", "checkpoint_passed", "checkpoint_next",
               "validator_account", "registered_key", "key_in_force", "key_matches"):
         print(f"{k:<15}: {st.get(k)}")
+    ws = st.get("weak_subjectivity")
+    if ws:
+        note = ""
+        if ws.get("state") == "stale":
+            note = (f" -- held at {ws['held_at']}: restart with a recent --checkpoint" if ws.get("held_at")
+                    else " -- WARNING: synced past the window without a recent checkpoint")
+        print(f"{'weak subj.':<15}: {ws.get('state')} (window {ws.get('window')} blocks, {ws.get('mode')}, "
+              f"anchor {ws.get('anchor')}, tip seen {ws.get('tip_seen')}){note}")
     return 0 if running else 1
 
 
@@ -421,7 +572,8 @@ def _opts(a, names):
         if k in names:
             v = v if eq else next(it, None)
             if v is None: raise NodeError(f"{k} needs a value")
-            o[k[2:]] = v
+            if k == "--checkpoint": o.setdefault("checkpoint", []).append(v)   # may be repeated
+            else: o[k[2:]] = v
         elif x == "--local":
             o["local"] = True
         elif x.startswith("--"):
@@ -433,13 +585,14 @@ def _opts(a, names):
 
 def main(a):
     try:
-        a, o = _opts(a, ("--key", "--port", "--advertise", "--host", "--validator"))
+        a, o = _opts(a, ("--key", "--port", "--advertise", "--host", "--checkpoint", "--validator"))
         if not a: print(__doc__); return 0
         c = a[0]
         if c == "init" and len(a) == 3:
             cmd_init(a[1], a[2], o.get("key"), int(o.get("port", 7200)), o.get("advertise"),
-                     o.get("host", "0.0.0.0"), o.get("local", False), o.get("validator")); return 0
-        if c == "run" and len(a) == 2: return cmd_run(a[1])
+                     o.get("host", "0.0.0.0"), o.get("local", False), o.get("checkpoint"),
+                     o.get("validator")); return 0
+        if c == "run" and len(a) == 2: return cmd_run(a[1], o.get("checkpoint"))
         if c == "status" and len(a) == 2: return cmd_status(a[1])
         if c == "network-id" and len(a) == 2: return cmd_network_id(a[1])
         if c == "keygen" and len(a) == 2: cmd_keygen(a[1]); return 0

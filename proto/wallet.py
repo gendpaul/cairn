@@ -53,11 +53,11 @@ chain's own rules, so a mistake is reported without spending a fee or a nonce.
 from __future__ import annotations
 import asyncio, getpass, hashlib, json, os, ssl, sys
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from .crypto_core import SuiteRegistry, address, address_of_record, AddressError, NETWORK_ID
+from .crypto_core import SuiteRegistry, address, address_of_record, AddressError, NETWORK_ID, CONSENSUS_SUITE
 from .consensus_min import Tx, sign_tx
 
 reg = SuiteRegistry()
-SUITE = 0x0001
+SUITE = CONSENSUS_SUITE      # V-099: the one signature scheme the chain accepts (ML-DSA-44)
 BANNER = "*** CAIRN TESTNET WALLET — tokens have NO monetary value; transactions are PUBLIC ***"
 
 # Key-derivation settings a keystore may name. Only these are accepted, so a crafted file cannot make the
@@ -134,6 +134,9 @@ def _load(ks):
     """The keystore, with its address in the current (checksummed) form. Keystores written before
     2026-12-18 store the pre-checksum form; they still open, and get the new address."""
     d = _raw(ks)
+    if d.get("suite") != SUITE:          # V-099: the chain accepts only ML-DSA-44; such a key can never spend
+        print(f"{ks}: this key uses signature scheme {d.get('suite')!r}, which the Cairn chain does not accept "
+              f"(only ML-DSA-44, {SUITE}). It cannot send coins."); sys.exit(1)
     try: d["address"] = address_of_record(d["suite"], bytes.fromhex(d["pubkey"]), d["address"])
     except AddressError: print(f"{ks}: the stored address does not belong to the stored key"); sys.exit(1)
     return d

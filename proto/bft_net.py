@@ -24,6 +24,7 @@ from .mempool import Mempool
 from . import admission as adm
 from . import peerbook as PB
 from .evidence import wire_vote_ok, wire_prop_ok
+from .checkpoints import CheckpointConflict
 from .evidence import (SUITE, vote_bytes, proposal_bytes, qc_digest, block_id, verify_sig, strict_vote,
                        make_evidence, MAX_EVIDENCE_PER_BLOCK, signer)
 
@@ -201,12 +202,23 @@ class ConsensusValidator:
                  serve_sync: bool = True, bind_src: bool = False, block_interval: float = 0.0,
                  disk_guard=None, cert_retain: int | None = None,
                  history_depth: int | None = None, sync_budget_bps: int | None = None,
-                 min_fee_per_byte: int = 0):
+                 min_fee_per_byte: int = 0, checkpoints: dict | None = None,
+                 ws_window: int | None = None, ws_mode: str | None = None):
         self.node = node; self.me = me; self.pk = pk; self.sk = sk
         # V-094: `me` is the validator ACCOUNT this node acts for; `ident` is the address of the key it
         # holds (its network identity). They differ when the account registered a separate consensus
         # key: the node then signs with that key only, and never holds the account (funds) key.
         self.ident = address(SUITE, pk)
+        # V-080 trusted checkpoints {height: block id} (node policy, enforced by Node.check_block and
+        # finality.incremental_sync) and the weak-subjectivity guard: `ws_window` blocks (the unbonding
+        # delay), `ws_mode` "refuse" (sync stops at the window's edge) or "warn" (sync on, flagged);
+        # None = no guard (every existing caller and test).
+        if checkpoints is not None: node.set_checkpoints(checkpoints)
+        if ws_mode not in (None, "refuse", "warn"): raise ValueError("ws_mode must be 'refuse' or 'warn'")
+        self.ws_window = ws_window if ws_mode else None; self.ws_mode = ws_mode if ws_window else None
+        self.ws = None                                   # None (not decided) / "ok" / "stale"
+        self._ws_anchor = max([node.height()] + [h for h in getattr(node, "checkpoints", {})])
+        self._ws_t0 = None; self._ws_tip = 0; self._ws_said = 0.0; self._ws_hold = None
         # V-044 storage protection: optional DiskGuard (proto.diskguard). On a CRITICAL level or any
         # storage write failure the validator stops signing and shuts down gracefully, leaving a
         # durable halt marker; diskguard.preflight decides when it may restart.
@@ -219,7 +231,7 @@ class ConsensusValidator:
         # earlier than `block_interval` after that height started, and extends the round-0 timeout
         # by the same amount so non-proposers wait for it. Later rounds are not paced.
         self.block_interval = float(block_interval)
-        self._t_height_start = 0.0; self._paced_for = None
+        self._t_height_start = 0.0; self._paced_for = None; self._grace_for = None
         self._commit_t = {}                              # height -> monotonic commit time (V-045)
         # bind outbound connections to `host` as source address, so every packet a validator
         # sends is attributable to its IP (used by the kernel-level fault harness). Off by default.
@@ -778,6 +790,8 @@ class ConsensusValidator:
             commit = self._commit_record(e.height)
             if commit is None:                           # cannot build a valid block: let the round pass
                 self.stats["prop_no_commit"] = self.stats.get("prop_no_commit", 0) + 1; return
+            if commit and e.round == 0 and self._commit_grace(e.height, commit):
+                return                                   # a late precommit is in flight: wait briefly
             evid = self._select_evidence(e.height)
         mk = lambda txs, ev: Block(e.height, self.node.stored_root(), self.me,
                                    reward=self.node.policy.permitted_reward(e.height), txs=txs,
@@ -789,6 +803,30 @@ class ConsensusValidator:
             blk = mk(self._select_txs(), []); bid = block_id(blk)
         self.blocks[bid] = blk
         e.propose(bid)
+
+    COMMIT_GRACE = 0.5      # seconds after the target height committed (capped at a quarter round)
+
+    def _commit_grace(self, h, commit) -> bool:
+        """Liveness fairness. A validator that is online but slower than the quorum signs its precommit
+        after the others have moved on; at full speed (no block_interval) the record for that height may
+        be built before the precommit arrives, and an honest validator is then counted absent and can be
+        jailed. If we hold a member's PREVOTE for the target height but not its precommit, the precommit
+        is very likely in flight: defer this round-0 proposal once, until COMMIT_GRACE after the target
+        height committed. A member we heard nothing from (offline) causes no wait. Returns True if the
+        proposal was deferred (a timer proposes it later)."""
+        if self._grace_for == h: return False
+        t = adm.commit_target(h, self.node.admission)
+        start = self._t_round_start.get(t + 1)           # when height t committed (t+1 started)
+        if start is None: return False
+        wait = min(self.COMMIT_GRACE, self.round_timeout / 4) - (time.perf_counter() - start)
+        if wait <= 0: return False
+        have = {m["v"] for m in commit}; vset = self.node.validator_set_at(t)
+        if not any(s == PREVOTE and v in vset and v not in have for (v, _r, s) in self._votes.get(t, {})):
+            return False
+        self._grace_for = h
+        self.stats["commit_grace_waits"] = self.stats.get("commit_grace_waits", 0) + 1
+        asyncio.get_running_loop().call_later(wait, self._paced_propose, h)
+        return True
 
     def _paced_propose(self, h):
         e = self.engine
@@ -956,6 +994,9 @@ class ConsensusValidator:
         if self.node.height() + 1 != self.engine.height: return
         blk = self.blocks.get(bid)
         if blk is None: return
+        want = getattr(self.node, "checkpoints", {}).get(blk.height)
+        if want is not None and want != bid:             # V-080: neither stored, served nor applied
+            self._checkpoint_conflict(CheckpointConflict(blk.height, want, bid), None); return
         # snapshot the block in its PRE-APPLY form (new_root empty) so it re-hashes to `bid`:
         # block_id covers new_root, and apply_block fills new_root in place. The syncing peer
         # recomputes new_root itself, so the served block must match the hashed proposal.
@@ -1000,6 +1041,10 @@ class ConsensusValidator:
             if blk.height % self.ckpt_every == 0:        # periodic bounded agreement checkpoint
                 self.checkpoints.append([blk.height, blk.new_root.hex(),
                                          self.stats["committed"], self.fin_txs, self.node.state.supply()])
+        except CheckpointConflict as e:
+            # V-080: the validator set finalized a block our trusted checkpoint contradicts. Never apply
+            # it. (Prevotes for it were already refused: Node.block_error fails on it.)
+            self._checkpoint_conflict(e, None); return
         except Exception as e:
             from .diskguard import is_storage_error
             if is_storage_error(e):
@@ -1497,7 +1542,7 @@ class ConsensusValidator:
                 # an unsolicited push (V-038 lag serve, or a legacy peer's broadcast reply) that does
                 # not start at our next height: nothing to do, and not a verification failure
                 self.stats["sync_unsolicited"] = self.stats.get("sync_unsolicited", 0) + 1; return
-            if await self._apply_items(items, None):
+            if await self._apply_items(items, None, q):
                 await self._drain_ahead()
             if self._max_peer_h - self.node.height() >= self.SYNC_LAG:
                 self._request_next()
@@ -1524,14 +1569,27 @@ class ConsensusValidator:
         finally:
             self._draining = False
 
-    async def _apply_items(self, items, req) -> bool:
+    async def _apply_items(self, items, req, q=None) -> bool:
         """Verify and apply a run of blocks that starts at our next height; persist what applied.
-        False when not all of it applied (the rest is fetched again, from another peer)."""
-        t0 = time.perf_counter()
+        False when not all of it applied (the rest is fetched again, from another peer).
+        `q`: the sender of an unsolicited run (req is None)."""
+        cap = self._ws_ceiling(); h0 = self.node.height()      # items start at h0 + 1 (callers check)
+        if cap is not None and h0 + len(items) > cap:
+            # V-080: the weak-subjectivity guard stops sync at the edge of the window (see _ws_tick)
+            items = items[:max(0, cap - h0)]
+            self.stats["ws_held"] = self.stats.get("ws_held", 0) + 1
+            if not items: return False
+            short = True
+        else:
+            short = False
+        t0 = time.perf_counter(); conflict = None
+        ids = []; certs = []
         try:
-            ids = []; certs = []
             applied = self._apply_sync_items(items, ids, certs)
             self.stats["sync_apply_s"] = self.stats.get("sync_apply_s", 0.0) + time.perf_counter() - t0
+        except CheckpointConflict as ex:
+            # V-080: what applied before the conflicting block stays applied (and is persisted below)
+            conflict = ex; applied = max(0, self.node.height() - h0)
         except Exception as ex:
             from .diskguard import is_storage_error
             if is_storage_error(ex):
@@ -1563,13 +1621,91 @@ class ConsensusValidator:
                     self._cert_write_failed(ex)
             self._start_height()                     # rebuild the engine at the new height
             await self._pump_engine()
+        if conflict is not None:
+            self._checkpoint_conflict(conflict, req["q"] if req is not None else q)
+            if conflict.own: return False
         if applied < len(items):
             self.stats["sync_rejects"] += 1          # an unverifiable certificate
             if req is not None:
                 if req["addr"]: self._peer_busy[req["addr"]] = time.monotonic() + 30.0   # not that peer again soon
                 self._requeue(int(items[applied]["height"]), int(items[-1]["height"]))
             return False
-        return True
+        return not short
+
+    # ---------- V-080 checkpoints and the weak-subjectivity window ----------
+    WS_SETTLE = 30.0             # s of peer tip reports collected before the window is judged
+
+    def _checkpoint_conflict(self, ex, q):
+        """A block contradicting a trusted checkpoint. From a syncing peer (q given, own=False): ban
+        that peer, keep syncing from others. The checkpoint's own block not following from our state
+        (own=True), or the live validator set finalizing a conflicting block (q None): stop the node;
+        it must not continue on a chain its operator's checkpoint rules out."""
+        self.stats["checkpoint_conflict"] = self.stats.get("checkpoint_conflict", 0) + 1
+        import sys
+        if q is not None and not ex.own:
+            self._penalize(q, self.BAN_SCORE, "checkpoint_conflict")
+            print(f"[{self.me[:8]}] CHECKPOINT: refused {ex}; peer {getattr(q, 'ident', '?')} banned",
+                  file=sys.stderr, flush=True)
+            return
+        if self.halted: return
+        self.halted = "checkpoint_conflict"
+        try:
+            if ex.own: self.node.mark_checkpoint_conflict(ex.height, ex.want)
+        except Exception:
+            pass
+        print(f"[{self.me[:8]}] CHECKPOINT CONFLICT, STOPPING: {ex}", file=sys.stderr, flush=True)
+        self._stop_evt.set()
+
+    def _ws_tick(self, now):
+        """Judge the weak-subjectivity window once per run (V-080). The anchor is this node's newest
+        trusted point: its own height at start or its newest checkpoint. The tip is the highest height
+        peers reported in the first WS_SETTLE seconds after the first report (later growth is the
+        network moving on while we sync, not age of the anchor). Tip - anchor > ws_window: the keys that
+        signed the history between them may have unbonded and could have signed another history at no
+        cost; signatures alone cannot tell the two apart. "refuse" then stops sync where it is (during
+        the settle period it may have gone up to anchor + window, so restarts inside the window are not
+        delayed) until the operator restarts with a recent checkpoint, which confirms or refutes what
+        was synced when the node reaches it; "warn" syncs on and flags it."""
+        if self.ws_window is None or self.ws is not None: return
+        if self._max_peer_h <= 0: return
+        if self._ws_t0 is None: self._ws_t0 = now
+        self._ws_tip = max(self._ws_tip, self._max_peer_h)
+        if now - self._ws_t0 < self.WS_SETTLE: return  # still collecting reports
+        if self._ws_tip - self._ws_anchor <= self.ws_window:
+            self.ws = "ok"; return
+        self.ws = "stale"; self.stats["ws_stale"] = 1
+        self._ws_hold = self.node.height()
+        self._ws_say(now, force=True)
+
+    def _ws_say(self, now, force=False):
+        if not force and now - self._ws_said < 60.0: return
+        self._ws_said = now
+        import sys
+        act = (f"sync is stopped at height {self._ws_hold}" if self.ws_mode == "refuse"
+               else "syncing anyway (weak_subjectivity: warn)")
+        print(f"[{self.me[:8]}] WEAK SUBJECTIVITY: the network tip {self._ws_tip} is more than "
+              f"{self.ws_window} blocks (the unbonding delay) past this node's newest trusted point "
+              f"{self._ws_anchor}. A history signed by keys that have since unbonded cannot be told from "
+              f"the real one. {act}. Restart with a recent --checkpoint HEIGHT:BLOCKID from a source you "
+              f"trust (see docs/NODE.md, Checkpoints)", file=sys.stderr, flush=True)
+
+    def _ws_ceiling(self):
+        """Highest height sync may apply now, or None (no limit). "refuse" mode only: anchor + window
+        until the window is judged; where sync stood when it was judged stale."""
+        if self.ws_window is None or self.ws_mode != "refuse" or self.ws == "ok": return None
+        return self._ws_hold if self.ws == "stale" else self._ws_anchor + self.ws_window
+
+    def ws_status(self) -> dict:
+        """For status reports: checkpoints in force, the newest one passed, and the window's state."""
+        from .checkpoints import passed
+        cps = getattr(self.node, "checkpoints", {}) or {}
+        p = passed(self.node.height(), cps)
+        return {"checkpoints": len(cps), "checkpoint_passed": f"{p[0]}:{p[1]}" if p else None,
+                "checkpoint_next": min((h for h in cps if h > self.node.height()), default=None),
+                "weak_subjectivity": (None if self.ws_window is None else
+                                      {"window": self.ws_window, "mode": self.ws_mode, "anchor": self._ws_anchor,
+                                       "state": self.ws or "judging", "tip_seen": self._ws_tip,
+                                       "held_at": self._ws_ceiling()})}
 
     def _apply_sync_items(self, items, ids=None, certs=None) -> int:
         """Verify every finality certificate and apply the contiguous verified prefix (overridable
@@ -1764,6 +1900,9 @@ class ConsensusValidator:
         Every block is still certificate-verified, in height order, when it is applied."""
         if self.halted: return
         h = self.node.height(); now = time.monotonic()
+        cap = self._ws_ceiling()                         # V-080: sync held at the window's edge
+        if cap is not None and h >= cap:
+            self.stats["ws_held"] = self.stats.get("ws_held", 0) + 1; return
         if self._next_frm <= h: self._next_frm = h + 1
         self._todo = [[max(a, h + 1), b] for a, b in self._todo if b > h]
         sent = 0
@@ -1789,6 +1928,9 @@ class ConsensusValidator:
             q = random.choice(full or pool)
             n = (self.SYNC_BATCH if self._blk_est <= 0
                  else max(1, min(self.SYNC_BATCH, int(self._sync_mb / self._blk_est))))
+            if cap is not None:
+                if a > cap: return
+                n = min(n, cap - a + 1)
             if self._todo:
                 a, b0 = self._todo[0]; b = min(b0, a + n - 1, q.status_h)
                 if b >= b0: self._todo.pop(0)
@@ -1817,6 +1959,9 @@ class ConsensusValidator:
                     last_status = now
                     await self._bcast(self._status_msg())
                 self._max_peer_h = self._best_peer_h()
+                if self.ws_window is not None:           # V-080
+                    self._ws_tick(now)
+                    if self.ws == "stale": self._ws_say(now)
                 gap = self._max_peer_h - self.node.height()
                 live = {id(q) for (_w, q) in list(self.peers.values())}
                 for rid, req in list(self._reqs.items()):
@@ -1908,6 +2053,8 @@ class ConsensusValidator:
             if h not in self._holes or h < lo or h > self.node.height():
                 continue
             bid = block_id(blk)
+            if getattr(self.node, "checkpoints", {}).get(h, bid) != bid:
+                bad = True; continue                     # V-080: never store a conflicting block
             canon = canonical_cert(h, bid, cert, self.node.validator_set_at(h), self.reg, self.node.chain_id,
                                    getattr(self.node, "consensus_keys_at", lambda _h: {})(h))
             if canon is None:
