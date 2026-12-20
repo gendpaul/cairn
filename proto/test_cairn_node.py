@@ -3,6 +3,7 @@ proto.test_cairn_node: the node program, run as separate processes the way an op
 Run: python -m proto.test_cairn_node
 
 - network-id is deterministic and changes with the genesis; a network file without admission is refused;
+- V-081: the network name and the required genesis message enter the chain id;
 - init creates a node directory (secret files 0600), refuses to overwrite, accepts a wallet keystore;
 - live: four validators and one full node, each its own `run` process over TLS, form a network; the
   wallet, pointed at the full node's directory, sends a transfer through it and it is finalized;
@@ -45,7 +46,8 @@ def py(*a, timeout=120):
 
 
 def network(d, vaddrs, funded, ports, tag="t1"):
-    net = {"network": "cairn-node-test", "tag": tag, "block_interval": 0.3, "admission": ADM,
+    net = {"network": "cairn-node-test", "genesis_message": f"cairn node test {tag}", "block_interval": 0.3,
+           "admission": ADM,
            "alloc": [[a, 1000 * PEB, W] for a in vaddrs] + [[funded, 1000 * PEB, 0]],
            "seeds": [{"host": "127.0.0.1", "port": p, "id": a} for a, p in zip(vaddrs, ports)]}
     p = os.path.join(d, f"network-{tag}.json")
@@ -63,7 +65,7 @@ class TestFiles(unittest.TestCase):
             p, net = network(d, [a for _p, a in vs], vs[0][1], [7001, 7002, 7003, 7004])
             self.assertEqual(CN.chain_id_of(CN.load_network(p)), net["chain_id"], "deterministic")
             p2, net2 = network(d, [a for _p, a in vs], vs[0][1], [7001, 7002, 7003, 7004], tag="t2")
-            self.assertNotEqual(net2["chain_id"], net["chain_id"], "the tag enters the chain id")
+            self.assertNotEqual(net2["chain_id"], net["chain_id"], "the genesis message enters the chain id")
             bad = dict(net, chain_id="00" * 32); bp = os.path.join(d, "bad.json")
             with open(bp, "w") as f: json.dump(bad, f)
             code, out = py("-m", "proto.cairn_node", "network-id", bp)
@@ -103,6 +105,33 @@ class TestFiles(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertTrue(os.path.exists(os.path.join(d, "val", "node.keystore.json")))
             with open(ks) as f: self.assertIn(json.load(f)["address"], out)
+            self.assertIn("genesis message: cairn node test t1", out)
+
+    def test_genesis_message_required(self):                       # V-081
+        with tempfile.TemporaryDirectory() as d:
+            vs = [keyfile(d, f"v{i}") for i in range(4)]
+            base = {"network": "cairn-v081", "genesis_message": "2027-01-01 first launch", "admission": ADM,
+                    "alloc": [[a, 1000 * PEB, W] for _p, a in vs]}
+            def load(**kw):
+                net = {k: v for k, v in dict(base, **kw).items() if v is not None}
+                p = os.path.join(d, "n.json")
+                with open(p, "w") as f: json.dump(net, f)
+                return CN.load_network(p)
+            cid = CN.chain_id_of(load())
+            self.assertEqual(CN.chain_id_of(load()), cid, "deterministic")
+            self.assertNotEqual(CN.chain_id_of(load(genesis_message="2027-01-01 second launch")), cid,
+                                "same allocations, new message: new chain id")
+            self.assertNotEqual(CN.chain_id_of(load(network="cairn-v081b")), cid, "new name: new chain id")
+            for kw, why in [({"genesis_message": None}, "lacks 'genesis_message'"),
+                            ({"genesis_message": None, "tag": "1"}, "'tag' was replaced by 'genesis_message'"),
+                            ({"tag": "1"}, "'tag' was replaced by 'genesis_message'"),
+                            ({"genesis_message": ""}, "genesis message is required"),
+                            ({"genesis_message": "  "}, "genesis message is required"),
+                            ({"genesis_message": 7}, "genesis message is required"),
+                            ({"genesis_message": "a\u202eb"}, "printable ASCII"),
+                            ({"network": "Cairn Main"}, "network name")]:
+                with self.assertRaises(CN.NodeError, msg=kw) as e: load(**kw)
+                self.assertIn(why, str(e.exception))
 
 
 class TestLive(unittest.TestCase):

@@ -27,7 +27,8 @@ The wallet accepts a node's datadir in place of node.db and then submits to that
   python -m proto.wallet send my.keystore.json ~/cairn-node <to> <amount> <fee>
 
 network.json (published by the network's operator; every node of a network uses the same file):
-  {"network": "cairn-testnet-1", "tag": "1", "chain_id": "<hex, from network-id>",
+  {"network": "cairn-testnet-2", "genesis_message": "<date and a headline, unique to this launch>",
+   "chain_id": "<hex, from network-id>",
    "alloc": [["crn1…", balance, stake], ["crn1…", balance, stake, {"amount": a, "cliff": h1, "end": h2}], ...],
    "admission": {AdmissionParams fields},
    "block_interval": 1.0, "seeds": [{"host": "203.0.113.5", "port": 7200, "id": "crn1…"}]}
@@ -90,6 +91,17 @@ def load_network(path) -> dict:
     for k in ("network", "alloc", "admission"):
         if k not in n: raise NodeError(f"network file lacks '{k}' (on-chain admission is required)")
     if not isinstance(n["network"], str) or not n["network"]: raise NodeError("network name must be a string")
+    # V-081: like a Bitcoin genesis block's headline, a required genesis message enters the chain id
+    if "tag" in n:                   # read by older software only; refuse it rather than ignore it
+        raise NodeError("network file: 'tag' was replaced by 'genesis_message' (chain id v2, see NODE.md "
+                        "'Upgrading: chain id v2'). Every network relaunches with a new file")
+    if "genesis_message" not in n:
+        raise NodeError("network file lacks 'genesis_message': a short text unique to this launch, for example "
+                        "the date and a news headline (see NETWORK_FILE.md)")
+    try:
+        adm.check_genesis_label(n["network"], n["genesis_message"])
+    except ValueError as e:
+        raise NodeError(f"network file: {e}")
     if "chain_id" in n and not (isinstance(n["chain_id"], str) and re.fullmatch(r"[0-9a-f]{16,128}", n["chain_id"])):
         raise NodeError("network file: chain_id must be the lowercase hex printed by `network-id`")
     try:
@@ -122,7 +134,7 @@ def load_network(path) -> dict:
     except (TypeError, ValueError, KeyError) as e:
         raise NodeError(f"invalid network file: {e}")
     n["alloc"] = alloc; n["locks"] = locks
-    n.setdefault("tag", ""); n.setdefault("block_interval", 1.0); n.setdefault("seeds", [])
+    n.setdefault("block_interval", 1.0); n.setdefault("seeds", [])
     return n
 
 
@@ -131,8 +143,8 @@ def open_chain(path, net) -> Node:
     total = sum(b + s for _a, b, s in net["alloc"])
     n = Node(path, {}, reg, policy=ScheduleGPolicy(total))
     try:
-        n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), tag=net["tag"],
-                  locks=net.get("locks") or None)
+        n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), network=net["network"],
+                  message=net["genesis_message"], locks=net.get("locks") or None)
     except ValueError as e:
         n.close(); raise NodeError(f"invalid genesis in the network file: {e}")
     return n
@@ -226,6 +238,7 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     _jdump(os.path.join(datadir, "config.json"), cfg)
     print(f"node directory : {datadir}")
     print(f"network        : {net['network']}")
+    print(f"genesis message: {net['genesis_message']}")
     print(f"chain id       : {cid}")
     print("                 compare it with the chain ID the network publishes (its website, for example)")
     print(f"node identity  : {ident}")

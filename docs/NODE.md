@@ -225,6 +225,7 @@ and stops following the chain at the first block that has one. Every validator o
 must upgrade **before** wallets that set expiry are used on it. Transactions without expiry are
 encoded exactly as before.
 
+<<<<<<< HEAD
 ## Upgrading: one signature scheme
 
 The chain now accepts exactly one signature scheme, ML-DSA-44, as Bitcoin accepted only ECDSA
@@ -258,6 +259,26 @@ start such a test network again from a new network file.
 Adding a scheme later is a coordinated upgrade of its own: conformance evidence for the scheme
 first, then a release that accepts it from an agreed block height (`CONSENSUS_SUITES` in
 `proto/crypto_core.py`).
+=======
+## Upgrading: chain id v2
+
+The chain ID now commits to the network name and a required genesis message, as well as the
+starting state (version `cairn-chain-v2`; see [Network files](NETWORK_FILE.md#the-chain-id)).
+Before, it hashed only the starting state and an optional `tag` that was empty by default, so
+relaunching with the same balances reused the old ID and old transactions could be replayed.
+
+Every existing network gets a new chain ID and must relaunch from a new network file:
+
+- Replace `tag` with `genesis_message`, choose a new `network` name and a new message, compute
+  the new ID with `network-id`, and publish the new file and ID.
+- Start every node from a fresh directory (`init`, then `run`). A node directory made by older
+  software holds a chain with the old ID; the new software refuses to start it with the new file.
+- Old transactions and votes do not carry over: they were signed for the old ID. Balances and
+  stakes carry over only if the new file lists them.
+
+A network file without `genesis_message`, or with `tag`, is refused, with a message that names
+this section.
+>>>>>>> wt/v081
 
 ## What a node does not do yet
 

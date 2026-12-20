@@ -40,9 +40,9 @@ GEN = [(F[0], 1_000 * PEB, 10_000)] + [(v[0], 1_000 * PEB, 10_000) for v in VALS
 GSUP = sum(b + s for _, b, s in GEN)
 
 
-def node(d, name="c.db", locks=(LOCK,), admission=P, tag=""):
+def node(d, name="c.db", locks=(LOCK,), admission=P, message=None):
     n = Node(os.path.join(d, name), {}, reg, policy=ScheduleGPolicy(GSUP))
-    n.genesis(GEN, admission=admission, tag=tag, locks=list(locks) if locks is not None else None)
+    n.genesis(GEN, admission=admission, message=message, locks=list(locks) if locks is not None else None)
     return n
 
 
@@ -246,7 +246,7 @@ class TestWalletAndNetworkFile(unittest.TestCase):
 
     def test_network_file(self):
         with tempfile.TemporaryDirectory() as d:
-            base = {"network": "lock-test", "admission": P.to_dict(),
+            base = {"network": "lock-test", "genesis_message": "lock test", "admission": P.to_dict(),
                     "alloc": [[a, b, s] for a, b, s in GEN]}
             def write(net, name):
                 p = os.path.join(d, name)
