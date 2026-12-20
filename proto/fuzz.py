@@ -50,6 +50,29 @@ def fuzz_wire(n, rng):
             try: fn(d)
             except CLEAN: pass
             except Exception as e: crashes += 1; print("  WIRE CRASH:", fn.__name__, type(e).__name__)
+    # mutated VALID transactions (kind, exp: V-031, V-091): a clean refusal, or a tx whose canonical
+    # re-encoding parses back to the same tx (block ids are computed from that encoding)
+    from .p2p import tx_to_dict
+    from .consensus_min import Tx
+    junk = lambda: rng.choice([rng.randrange(-5, 2**64 + 5), "x" * rng.randrange(0, 20), None, [], {}, True,
+                               "bond", "unbond", "unjail", "transfer", 0, 1, 2**63, "00" * rng.randrange(0, 4)])
+    for _ in range(n):
+        t = Tx("crn1" + "q" * 20, "crn1" + "p" * 20, rng.randrange(0, 10**9), rng.randrange(1, 99),
+               rng.randrange(0, 10**6), 1, bytes(rng.randrange(256) for _ in range(8)), b"\x01" * 4,
+               kind=rng.choice(["transfer", "bond", "unbond", "unjail"]), exp=rng.choice([0, 0, 1, 10**6]))
+        d = tx_to_dict(t)
+        for _k in range(rng.randrange(1, 3)):
+            d[rng.choice(["kind", "exp", "amount", "fee", "nonce", "suite", "pk", "sig", "junk"])] = junk()
+        try:
+            x = tx_from_dict(d)
+        except CLEAN:
+            continue
+        except Exception as e:
+            crashes += 1; print("  WIRE CRASH (mutated tx):", type(e).__name__, d); continue
+        try:
+            if tx_from_dict(tx_to_dict(x)) != x: crashes += 1; print("  WIRE RE-ENCODING CHANGED:", d)
+        except Exception as e:
+            crashes += 1; print("  WIRE RE-ENCODING CRASH:", type(e).__name__, d)
     return crashes
 
 def fuzz_state(n, rng):
