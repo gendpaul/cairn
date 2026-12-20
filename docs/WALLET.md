@@ -150,7 +150,7 @@ writes a Merkle proof of your account's entry against the state root at the late
 
 ## Staking
 
-`bond`, `unbond`, `unjail` and `stake` are covered in [Becoming a validator](VALIDATOR.md).
+`bond`, `unbond`, `unjail`, `setkey` and `stake` are covered in [Becoming a validator](VALIDATOR.md).
 
 ## Scripts
 

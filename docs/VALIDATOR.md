@@ -13,7 +13,7 @@ recomputes the validator set from bonded stake at fixed intervals.
 |---|---|
 | CRN of at least the network's **minimum bond**, plus a little for fees | the stake the chain selects by, and can penalize |
 | a [node](NODE.md) that stays online and reachable | validators that stop signing are removed |
-| that node running **with the key of the address that bonds** | your votes are signed with it |
+| a **consensus key** on that node, registered by the address that bonds | your votes are signed with it |
 
 ### The minimum bond
 
@@ -38,20 +38,68 @@ the faucet is for trying Cairn out, not for becoming a validator.
 
 Create a wallet ([Wallet](WALLET.md)) and get CRN into it.
 
-### 2. Run a node with that wallet's key
+### 2. Run a node with its own consensus key
+
+The node signs votes with a **consensus key** of its own. Your wallet's key (the **account
+key**) holds your balance and your stake, and it never goes on the server.
 
 ```sh
-python -m proto.cairn_node init ~/cairn-validator network.json --key my-wallet.json
+python -m proto.cairn_node init ~/cairn-validator network.json --validator <your address>
 python -m proto.cairn_node run ~/cairn-validator
 ```
 
-`run` asks for the wallet's password (or reads it from `CAIRN_NODE_PW`). Wait until
-`status` shows the node has caught up (`syncing: False`).
+`init` makes a new key for the node and prints its address (`consensus key : crn1qqq…`). The
+node does not need your wallet or its password. Wait until `status` shows the node has caught
+up (`syncing: False`).
 
-> **Your validator's key is also your account key.** While it runs, the node holds the
-> decrypted key in memory, so anyone who takes over that machine can move your balance and
-> your stake. Keep only the bond and a small amount for fees in the validator's address. A
-> separate key for voting does not exist yet; this is a known limitation.
+Then register the node's key from your wallet. The wallet can stay on another computer: give
+it any node folder (or `chain.db`) of the network to read and send through, and the node's
+key address:
+
+```sh
+python -m proto.wallet setkey my-wallet.json ~/cairn-node <consensus key address> <fee>
+```
+
+On the node's own machine, the node folder can stand in for the key address
+(`setkey my-wallet.json ~/cairn-validator ~/cairn-validator <fee>`): the wallet reads the
+public key from `node.pub.json`.
+
+The key takes effect at the **next validator-set change**: the next epoch boundary plus the
+activation delay (or earlier, if a validator is jailed before that). Until then, the key in
+force before keeps signing for your account. Registering before you bond is the simplest
+order: the key is then in force from the moment you join the set.
+
+`status` on the node shows `registered_key`, `key_in_force` and `key_matches`; `stake` in the
+wallet shows the registered key and, until it takes effect, the one in force now.
+
+What a compromised server can and cannot do:
+
+- It can sign votes for your account: it can double-sign (your stake is then burned and the
+  account tombstoned) or stop signing (your account is jailed).
+- It cannot move your balance, bond, unbond or unjail: those need the account key.
+- Rotate a key you no longer trust with another `setkey` (a new key from `python -m
+  proto.cairn_node keygen` or a new node folder). The old key stays valid until the next
+  set change, so take the old node offline first.
+
+Older setup, not recommended: `init --key my-wallet.json` runs the node with the account key
+(`run` asks for its password, or reads `CAIRN_NODE_PW`). Anyone who takes over that machine can
+then move your balance and your stake. If your account later registers a consensus key, such a
+node stops signing when that key takes effect.
+
+#### Genesis validators
+
+A network file can name the starting validators' consensus keys (`consensus_keys`, see
+[Network files](NETWORK_FILE.md)). Each operator makes a key with
+`python -m proto.cairn_node keygen <file>`, sends the printed address to whoever writes the
+file, and sets up the node with `init --key <file> --validator <address>`.
+
+#### Bitcoin comparison
+
+Bitcoin has no validators: miners sign nothing with the keys that hold coins, and a block's
+payout address can belong to a wallet that never touches the mining machine. Cairn's validators
+must sign every block, so the closest equivalent is this split: a server key that can only
+vote, and an account key kept offline that alone moves funds. As with Bitcoin addresses, the
+chain records the hash of the key (its address), and the key itself travels with each vote.
 
 ### 3. Bond
 
@@ -107,7 +155,9 @@ Nodes that see both votes share them as evidence, and a block records it: the tw
 votes are the proof. The node refuses to sign a
 conflicting vote, including after a crash and restart, using a record kept in its folder.
 That protection is per folder, so **never run two copies of a validator's folder or key** at
-the same time.
+the same time. Votes made with a registered consensus key also sign your account's address, so
+they can never count for another account, even one that registered the same key. Do not give
+two validators the same consensus key all the same: one leaked key then puts both at risk.
 
 ## Locked stake
 

@@ -26,7 +26,7 @@ from .evidence import block_id
 class Tx:
     frm: str; to: str; amount: int; nonce: int; fee: int
     suite_id: int; pubkey: bytes; sig: bytes = b""
-    kind: str = adm.KIND_TRANSFER        # transfer | bond | unbond | unjail (V-031/V-030)
+    kind: str = adm.KIND_TRANSFER        # transfer | bond | unbond | unjail (V-031/V-030) | setkey (V-094)
     exp: int = 0                         # V-091: last block height that may include it; 0 = no limit
     def signing_bytes(self, chain=None):
         d = {"frm": self.frm, "to": self.to, "amount": self.amount,
@@ -99,6 +99,9 @@ def apply_tx(reg, state: State, tx: Tx, height: int, fee_to: str, admission=None
         state.apply_transfer(tx.frm, tx.to, tx.amount, tx.nonce, tx.fee, fee_to)
     elif admission is None:
         raise ValueError(f"{tx.kind} transactions are not enabled on this chain")
+    elif tx.kind == adm.KIND_SETKEY:
+        # V-094: 'to' names the consensus key (its address), not a recipient; nothing moves
+        adm.apply_setkey(state, tx.frm, tx.to, tx.amount, tx.nonce, tx.fee, fee_to, admission)
     elif tx.to != tx.frm:
         raise ValueError(f"{tx.kind}: 'to' must equal the sender")
     elif tx.kind == adm.KIND_BOND:

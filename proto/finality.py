@@ -11,17 +11,17 @@ import contextlib
 from .crypto_core import address
 from .bft import PRECOMMIT
 from .bft_net import vote_bytes, SUITE, block_id
-from .evidence import strict_vote
+from .evidence import strict_vote, signer
 from .p2p import block_from_dict
 
 
 def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, reg,
-                         chain=None) -> bool:
-    return canonical_cert(height, bid, cert_votes, vset_stakes, reg, chain) is not None
+                         chain=None, keys=None) -> bool:
+    return canonical_cert(height, bid, cert_votes, vset_stakes, reg, chain, keys) is not None
 
 
 def canonical_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, reg,
-                   chain=None) -> list | None:
+                   chain=None, keys=None) -> list | None:
     """V-070: the verified quorum itself, in strict form and sorted by validator, or None. A node stores
     and serves THIS, never the list a peer sent: entries that do not count (junk, padding, duplicates,
     other rounds) were kept as received, could fill a syncing node's disk, and later broke the
@@ -33,7 +33,10 @@ def canonical_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, r
 
     V-055: the round requirement was missing. Precommits for B from different rounds do not show that
     B was decided: their signers may have unlocked since and finalized another block. Under an
-    adversarial network they can exist for a block that lost, with every validator honest."""
+    adversarial network they can exist for a block that lost, with every validator honest.
+
+    `keys`: the consensus keys in force at `height` (V-094, Node.consensus_keys_at); a validator
+    without one signs with its account key."""
     total = sum(vset_stakes.values())
     if total <= 0:
         return None
@@ -54,9 +57,9 @@ def canonical_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, r
     ok = 0; good = []
     for v, m in rounds[best].items():
         try:
-            pk = bytes.fromhex(m["pk"])
-            if address(SUITE, pk) == v and reg.verify(SUITE, "vote", pk,
-                    vote_bytes(height, best, PRECOMMIT, bid, chain), bytes.fromhex(m["sig"])):
+            pk = bytes.fromhex(m["pk"]); want, sv = signer(keys, v)
+            if address(SUITE, pk) == want and reg.verify(SUITE, "vote", pk,
+                    vote_bytes(height, best, PRECOMMIT, bid, chain, sv), bytes.fromhex(m["sig"])):
                 ok += vset_stakes[v]; good.append(strict_vote(m))
         except Exception:
             continue
@@ -81,7 +84,8 @@ def incremental_sync(node, items, vset_by_height, reg, ids=None, certs=None) -> 
                 break                                    # must be contiguous
             vset = vset_by_height(blk.height)
             bid = block_id(blk)
-            canon = canonical_cert(blk.height, bid, cert, vset, reg, getattr(node, "chain_id", None))
+            keys = node.consensus_keys_at(blk.height) if hasattr(node, "consensus_keys_at") else None
+            canon = canonical_cert(blk.height, bid, cert, vset, reg, getattr(node, "chain_id", None), keys)
             if canon is None:
                 break                                    # unverified certificate -> refuse
             if hasattr(node, "adopt_set_for"):

@@ -8,19 +8,28 @@ transactions, and serves history to nodes catching up. If its key holds stake in
 it also votes and proposes blocks. It connects over TLS 1.3 with the ML-DSA greeting (open mode).
 Linux and macOS (on Windows, use WSL).
 
-  python -m proto.cairn_node init <datadir> <network.json> [--key FILE] [--port N] [--advertise HOST]
+  python -m proto.cairn_node init <datadir> <network.json> [--validator ACCOUNT] [--port N] [--advertise HOST]
   python -m proto.cairn_node run <datadir>
   python -m proto.cairn_node status <datadir>
   python -m proto.cairn_node network-id <network.json>
+  python -m proto.cairn_node keygen <key file>
 
 init      creates <datadir> with the network file, a TLS certificate, a node key and config.json.
-          Without --key the node gets a new identity key (fine for a full node; it holds no funds).
-          To validate, pass --key with the wallet keystore whose address is bonded; `run` then asks
-          for its password (or reads CAIRN_NODE_PW). A plain key file ({"addr","pk","sk"}) also works.
+          The node key is new and holds no funds. It is the node's identity and, for a validator, its
+          CONSENSUS key (V-094): with --validator ACCOUNT the node votes for that bonded account once
+          the account has registered this key (`python -m proto.wallet setkey`, sent from the wallet,
+          which can stay on another machine). The node never needs the wallet keystore or password.
+          <datadir>/node.pub.json holds the key's public part; init prints its address.
+          Older setup (not recommended: the funds key then sits on the server): --key with the wallet
+          keystore of the bonded account; `run` then asks for its password (or reads CAIRN_NODE_PW).
+          A plain key file ({"addr","pk","sk"}) also works with --key, also as the consensus key of
+          --validator (that is how a genesis validator, whose key the network file names, sets up).
 run       opens or creates the chain from the network file, checks it is the network's chain (chain
           id), and runs until Ctrl+C / SIGTERM. It writes <datadir>/status.json every few seconds.
 status    prints that status, and whether the node is running.
 network-id  prints the chain id a network file produces (for whoever publishes the file).
+keygen    writes a new consensus key file (readable by its owner only) and prints its address, for the
+          "consensus_keys" of a network file; then `init --key <key file> --validator ACCOUNT`.
 
 The wallet accepts a node's datadir in place of node.db and then submits to that node:
   python -m proto.wallet balance my.keystore.json ~/cairn-node
@@ -30,6 +39,7 @@ network.json (published by the network's operator; every node of a network uses 
   {"network": "cairn-testnet-1", "tag": "1", "chain_id": "<hex, from network-id>",
    "alloc": [["crn1…", balance, stake], ["crn1…", balance, stake, {"amount": a, "cliff": h1, "end": h2}], ...],
    "admission": {AdmissionParams fields},
+   "consensus_keys": {"crn1<account>": "crn1<its consensus key>", ...},     (optional, genesis validators)
    "block_interval": 1.0, "seeds": [{"host": "203.0.113.5", "port": 7200, "id": "crn1…"}]}
 """
 from __future__ import annotations
@@ -40,7 +50,7 @@ from . import diskguard as DG
 from . import transport as T
 from .admission import AdmissionParams
 from .bft_net import ConsensusValidator, SOFTWARE_VERSION
-from .crypto_core import SuiteRegistry, address, parse_address, address_of_record, AddressError
+from .crypto_core import SuiteRegistry, address, parse_address, address_of_record, AddressError, is_address
 from .evidence import SUITE
 from .mempool import DEFAULT_MIN_FEE_PER_BYTE, suite_min_fee
 from .monetary import ScheduleGPolicy
@@ -113,6 +123,12 @@ def load_network(path) -> dict:
         for sd in n.get("seeds", []):
             try: parse_address(sd["id"])
             except AddressError as ae: raise ValueError(f"seed id {sd.get('id')!r}: {ae}")
+        ck = n.get("consensus_keys", {})                 # V-094: genesis consensus keys
+        if not isinstance(ck, dict): raise ValueError("consensus_keys is {account: consensus key address}")
+        for a, k in ck.items():
+            for x in (a, k):
+                if not isinstance(x, str) or not is_address(x):
+                    raise ValueError(f"consensus_keys: {x!r} is not an address in small letters")
     except (TypeError, ValueError, KeyError) as e:
         raise NodeError(f"invalid network file: {e}")
     n["alloc"] = alloc; n["locks"] = locks
@@ -126,7 +142,7 @@ def open_chain(path, net) -> Node:
     n = Node(path, {}, reg, policy=ScheduleGPolicy(total))
     try:
         n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), tag=net["tag"],
-                  locks=net.get("locks") or None)
+                  locks=net.get("locks") or None, keys=net.get("consensus_keys") or None)
     except ValueError as e:
         n.close(); raise NodeError(f"invalid genesis in the network file: {e}")
     return n
@@ -172,8 +188,19 @@ def load_key(datadir):
 
 
 # ---------------------------------------------------------------------------------- commands
-def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0.0.0.0", local=False):
+def write_pub(datadir, ident, pk):
+    """<datadir>/node.pub.json: the node key's public part, for `wallet setkey` (V-094). Public."""
+    p = os.path.join(datadir, "node.pub.json")
+    if not os.path.exists(p):
+        _jdump(p, {"address": ident, "suite": SUITE, "pubkey": pk.hex()})
+
+
+def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0.0.0.0", local=False,
+             validator=None):
     net = load_network(network_file)
+    if validator is not None and not is_address(validator):
+        raise NodeError(f"--validator {validator!r}: not an address (copy it from `wallet address`)")
+
     if os.path.exists(os.path.join(datadir, "config.json")):
         raise NodeError(f"{datadir} is already a node directory; refusing to overwrite")
     # V-089: the network file is the trust root (balances, stakes, rules), so it must state the chain ID
@@ -192,6 +219,9 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     if key:
         k = _jload(key)
         if "enc_sk" in k:
+            if validator:
+                raise NodeError("--validator gives the node its own consensus key; it never takes a wallet "
+                                "keystore. Leave out --key, or give a key file from `keygen`")
             try: ident = address_of_record(k["suite"], bytes.fromhex(k["pubkey"]), k["address"])
             except AddressError: raise NodeError("keystore address mismatch")
             _secret(os.path.join(datadir, "node.keystore.json"), json.dumps(k, indent=2).encode())
@@ -199,11 +229,13 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
             try: ident = address_of_record(SUITE, bytes.fromhex(k["pk"]), k["addr"])
             except AddressError: raise NodeError("key file address mismatch")
             _secret(os.path.join(datadir, "node.key"), json.dumps(dict(k, addr=ident)).encode())
+            write_pub(datadir, ident, bytes.fromhex(k["pk"]))
         else:
             raise NodeError("--key must be a wallet keystore or a {addr, pk, sk} key file")
     else:
         pk, sk = reg.get(SUITE).keygen(); ident = address(SUITE, pk)
         _secret(os.path.join(datadir, "node.key"), json.dumps({"addr": ident, "pk": pk.hex(), "sk": sk.hex()}).encode())
+        write_pub(datadir, ident, pk)
     cert, tkey, _fp = T.generate_self_signed("cairn-node")
     with open(os.path.join(datadir, "tls.cert"), "wb") as f: f.write(cert)
     _secret(os.path.join(datadir, "tls.key"), tkey)
@@ -211,14 +243,29 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     cfg = {"listen": [host, int(port)], "advertise": advertise, "allow_local_addrs": bool(local),
            "local_groups": bool(local),
            "disk_warn_gb": 10, "disk_critical_gb": 2, "min_fee_per_byte": DEFAULT_MIN_FEE_PER_BYTE}
+    if validator: cfg["validator"] = validator
     _jdump(os.path.join(datadir, "config.json"), cfg)
     print(f"node directory : {datadir}")
     print(f"network        : {net['network']}")
     print(f"chain id       : {cid}")
     print("                 compare it with the chain ID the network publishes (its website, for example)")
     print(f"node identity  : {ident}")
+    if validator or not key:
+        print(f"consensus key  : {ident} (this node's key; it holds no funds)")
+    if validator:
+        print(f"validates for  : {validator}, once that account registers this key. From the wallet:")
+        print(f"                 python -m proto.wallet setkey <keystore> <node dir or chain.db> {ident} min")
     print(f"listens on     : {host}:{port}" + (f" (advertised as {advertise}:{port})" if advertise else ""))
     print("start it with  : python -m proto.cairn_node run " + datadir)
+    return ident
+
+
+def cmd_keygen(path):
+    """A new consensus key file {"addr","pk","sk"}, mode 0600, never overwriting (V-094)."""
+    pk, sk = reg.get(SUITE).keygen(); ident = address(SUITE, pk)
+    try: _secret(path, json.dumps({"addr": ident, "pk": pk.hex(), "sk": sk.hex()}).encode())
+    except FileExistsError: raise NodeError(f"{path} exists; refusing to overwrite")
+    print(ident)
     return ident
 
 
@@ -240,24 +287,39 @@ def min_fee_setting(cfg) -> int:
     return v
 
 
+def key_status(cv, nd) -> dict:
+    """V-094: which key the chain expects for the node's account, and whether it is the node's key."""
+    me = cv.me; h = nd.height()
+    reg_key = adm.registered_key(nd.state, me) or me      # the key the next set change uses
+    return {"validator_account": me if me != cv.ident else None, "consensus_key": cv.ident,
+            "registered_key": reg_key, "key_in_force": cv._signer(me, h + 1)[0],
+            "key_matches": reg_key == cv.ident}
+
+
 def _status(cv, nd, me, net, t0) -> dict:
     h = nd.height()
     return {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "t": time.time(), "pid": os.getpid(),
-            "network": net["network"], "chain_id": _cid(nd), "node": me, "software": SOFTWARE_VERSION,
+            "network": net["network"], "chain_id": _cid(nd), "node": cv.ident, "software": SOFTWARE_VERSION,
             "height": h, "finalized": nd.finalized_height(), "best_peer_height": cv._max_peer_h,
             "syncing": bool(getattr(cv, "syncing", False)), "peers": len(cv.peers),
             "inbound": sum(1 for (_w, q) in list(cv.peers.values()) if getattr(q, "inbound", False)),
             "validator": me in cv.stakes, "validators": len(cv.stakes),
             "jailed_until": (adm.jail_info(nd.state, me)[0] or None),
             "halted": cv.halted, "uptime_s": int(time.monotonic() - t0),
-            "min_fee_per_byte": cv.mempool.min_fee_per_byte}
+            "min_fee_per_byte": cv.mempool.min_fee_per_byte, **key_status(cv, nd)}
 
 
 def cmd_run(datadir):
     cfg = _jload(os.path.join(datadir, "config.json"))
     mf = min_fee_setting(cfg)
     net = load_network(os.path.join(datadir, "network.json"))
-    me, pk, sk = load_key(datadir)
+    ident, pk, sk = load_key(datadir)
+    me = cfg.get("validator") or ident                   # V-094: the account this node validates for
+    if os.path.exists(os.path.join(datadir, "node.key")):
+        try: write_pub(datadir, ident, pk)               # node directories made before node.pub.json
+        except OSError: pass
+    if not is_address(me):
+        raise NodeError('config.json: "validator" must be the validator account\'s address')
     db = os.path.join(datadir, DB)
     guard = DG.DiskGuard({"data": datadir}, footprint=[db, db + ".certs", db + ".votes"],
                          warn_free=int(cfg.get("disk_warn_gb", 10) * GB),
@@ -283,14 +345,21 @@ def cmd_run(datadir):
            # (proto.peerbook.netgroup); nodes set up with --local before this setting existed get it too
            "local_groups": bool(cfg.get("local_groups", cfg.get("allow_local_addrs")))}
     if cfg.get("advertise"): tls["advertise"] = (cfg["advertise"], int(port))
-    boot = [(s["host"], int(s["port"])) for s in net["seeds"] if s.get("id") != me]
-    tls["expect"] = seed_pins(net, me)
+    boot = [(s["host"], int(s["port"])) for s in net["seeds"] if s.get("id") != ident]
+    tls["expect"] = seed_pins(net, ident)
     cv = ConsensusValidator(nd, me, pk, sk, nd.validator_set_at(nd.height() + 1), host, int(port), boot, reg,
                             tls=tls, block_interval=float(net["block_interval"]), disk_guard=guard,
                             min_fee_per_byte=mf)
     status_p = os.path.join(datadir, "status.json"); t0 = time.monotonic()
     print("*** CAIRN NODE: pre-launch software; test-network CRN has NO value ***")
-    print(f"network {net['network']}  chain {cid[:16]}…  node {me}")
+    print(f"network {net['network']}  chain {cid[:16]}…  node {ident}")
+    ks = key_status(cv, nd)
+    if me != ident:
+        print(f"validator account {me}: " + ("this node's key is registered" if ks["key_matches"] else
+              "WARNING: the chain has not registered this node's key for it; send `wallet setkey` from its wallet"))
+    elif not ks["key_matches"]:
+        print(f"WARNING: account {me} registered consensus key {ks['registered_key']}; this node holds its "
+              "account key, which stops counting when that key takes effect")
     print(f"listening on {host}:{port}; height {nd.height()}; {len(boot)} seed(s)")
     print(f"minimum fee {mf} peb/byte ({suite_min_fee(reg, SUITE, mf):,} peb for a standard transaction)"
           if mf else "minimum fee: none (this node relays zero-fee transactions)")
@@ -339,7 +408,8 @@ def cmd_status(datadir):
     running = not st.get("stopped") and age < 3 * STATUS_EVERY
     print(f"state          : {'RUNNING' if running else 'NOT RUNNING'} (status {int(age)} s old)")
     for k in ("network", "chain_id", "node", "software", "height", "finalized", "best_peer_height", "syncing",
-              "peers", "inbound", "validator", "validators", "jailed_until", "halted"):
+              "peers", "inbound", "validator", "validators", "jailed_until", "halted",
+              "validator_account", "registered_key", "key_in_force", "key_matches"):
         print(f"{k:<15}: {st.get(k)}")
     return 0 if running else 1
 
@@ -363,15 +433,16 @@ def _opts(a, names):
 
 def main(a):
     try:
-        a, o = _opts(a, ("--key", "--port", "--advertise", "--host"))
+        a, o = _opts(a, ("--key", "--port", "--advertise", "--host", "--validator"))
         if not a: print(__doc__); return 0
         c = a[0]
         if c == "init" and len(a) == 3:
             cmd_init(a[1], a[2], o.get("key"), int(o.get("port", 7200)), o.get("advertise"),
-                     o.get("host", "0.0.0.0"), o.get("local", False)); return 0
+                     o.get("host", "0.0.0.0"), o.get("local", False), o.get("validator")); return 0
         if c == "run" and len(a) == 2: return cmd_run(a[1])
         if c == "status" and len(a) == 2: return cmd_status(a[1])
         if c == "network-id" and len(a) == 2: return cmd_network_id(a[1])
+        if c == "keygen" and len(a) == 2: cmd_keygen(a[1]); return 0
         print(__doc__); return 2
     except NodeError as e:
         print(f"error: {e}"); return 1

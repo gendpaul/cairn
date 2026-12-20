@@ -20,7 +20,8 @@ This creates `~/cairn-node` (readable only by you) with:
 |---|---|
 | `network.json` | a copy of the network file |
 | `config.json` | listening address, port, disk thresholds, minimum fee |
-| `node.key` | the node's identity key (secret; mode 0600) |
+| `node.key` | the node's key: its identity and, for a validator, its consensus key (secret; mode 0600) |
+| `node.pub.json` | the public part of `node.key` (for the wallet's `setkey`) |
 | `tls.cert`, `tls.key` | the node's TLS certificate and key (`tls.key` is secret) |
 
 and prints the node's identity (`crn1qqq…`). Options:
@@ -30,11 +31,16 @@ and prints the node's identity (`crn1qqq…`). Options:
 | `--port N` | 7200 | TCP port to listen on |
 | `--host ADDR` | 0.0.0.0 | address to listen on (`127.0.0.1` = this computer only) |
 | `--advertise HOST` | none | public IP or DNS name other nodes should use to reach you |
-| `--key FILE` | new key | a wallet keystore, to run as a validator ([details](VALIDATOR.md)) |
+| `--validator ADDR` | none | the bonded account this node votes for, with its own consensus key ([details](VALIDATOR.md)) |
+| `--key FILE` | new key | use this key file (from `keygen`) as the node key; or, not recommended, a wallet keystore |
 | `--local` | off | accept private and local addresses from other nodes, and count each local address as a separate peer group (single-machine and LAN tests only) |
 
-A node without `--key` gets a new identity key. It holds no funds and only names the node on
-the network. `init` refuses to touch a folder that is already a node folder.
+A node without `--key` gets a new key. It holds no funds. It names the node on the network and,
+with `--validator`, signs that account's votes once the account has registered it. `init`
+refuses to touch a folder that is already a node folder.
+
+`python -m proto.cairn_node keygen <file>` writes a new key file (mode 0600) and prints its
+address, for a key that must be known before the node folder exists (a genesis validator's).
 
 `init` also checks the network file. The file must state its `chain_id`, and the file's
 contents must produce that ID; otherwise `init` refuses, because the file was altered or is
@@ -89,8 +95,11 @@ python -m proto.cairn_node status ~/cairn-node
 ```
 
 shows whether it is running, its height and finalized height, the best height seen among
-peers, whether it is catching up, its peers, and whether it is a validator. The node updates
-`status.json` in its folder every 5 seconds.
+peers, whether it is catching up, its peers, and whether it is a validator. For a validator it
+also shows the account (`validator_account`), the key the chain has registered for it
+(`registered_key`), the key that signs at the next height (`key_in_force`), and whether the
+registered key is this node's (`key_matches`). The node updates `status.json` in its folder
+every 5 seconds.
 
 ## Keeping it running
 
@@ -141,7 +150,8 @@ requirements if they changed, and start it again. The chain and keys stay in the
 
 ## Backups and moving
 
-- Back up `node.key` (or `node.keystore.json` for a validator). The chain itself can always be
+- Back up `node.key` (or `node.keystore.json` on a node set up with a wallet keystore). A lost
+  consensus key is replaced with a new one and `setkey`. The chain itself can always be
   downloaded again from the network.
 - **Never run two copies of the same node folder** at the same time. For a validator this
   signs two different votes for one block, which the chain punishes by burning stake and
@@ -222,6 +232,17 @@ height is invalid. This is a chain rule. A node from before it cannot read such 
 and stops following the chain at the first block that has one. Every validator of a network
 must upgrade **before** wallets that set expiry are used on it. Transactions without expiry are
 encoded exactly as before.
+
+## Upgrading: separate consensus keys
+
+A new transaction kind, `setkey`, registers a validator's consensus key. Validators with a
+registered key sign votes and proposals with it, and those signatures also cover the account's
+address. A key takes effect at the next validator-set change; votes, certificates and evidence
+of each height are checked against the key in force at that height. A network file may name
+starting consensus keys (`consensus_keys`), which changes its chain ID. These are chain rules:
+a node from before them refuses `setkey` transactions and the votes of validators that use a
+consensus key, so every validator of a network must upgrade together. Validators without a
+registered key sign exactly as before.
 
 ## What a node does not do yet
 

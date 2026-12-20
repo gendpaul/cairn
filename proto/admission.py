@@ -7,6 +7,8 @@ harness) chooses it:
   1. BOND tx      moves the sender's balance into stake (the sender becomes a candidate).
   2. UNBOND tx    moves stake into an unbonding queue; it returns to the balance only after
                   UNBOND_DELAY blocks, so it stays slashable while its old voting power can matter.
+  2b. SETKEY tx   registers the account's consensus key (V-094): the key its node signs votes with,
+                  so the funds key can stay offline. In force from the next set change (see below).
   3. At every epoch boundary h (h % epoch == 0), after the block's transactions, every node computes
                   select(candidates) and schedules it effective at h + delay.
   4. The schedule lives in the state trie (covered by the state root, so nodes that disagree on it
@@ -49,6 +51,7 @@ from dataclasses import dataclass, asdict
 import hashlib
 from . import codec
 from . import evidence as evd
+from .crypto_core import is_address, parse_address
 
 K_CANDS = b"sys:adm:cands"      # sorted list of addresses with stake > 0
 K_UNB_SLOT = b"sys:adm:unb@"     # + str(release_h % unbond_delay) -> [[release_h, addr, amount], ...]
@@ -64,9 +67,12 @@ K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1
 K_BURN = b"sys:adm:burned"      # total burned by slashing
 K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end]: genesis stake lock (written at genesis only)
 K_EXIT = b"sys:adm:exit"        # [epoch window, voting weight unbonded from the scheduled set in it] (V-085)
+K_CKEY = b"sys:adm:ckey:"       # + addr -> address of the consensus key it registered (V-094)
+K_VKEYS = b"sys:adm:vkeys"      # [[effective_h, {addr: consensus key address}], ...] beside K_VSET (V-094)
 
 KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL = "transfer", "bond", "unbond", "unjail"
-KINDS = (KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL)
+KIND_SETKEY = "setkey"
+KINDS = (KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL, KIND_SETKEY)
 
 
 class AdmissionError(Exception): pass
@@ -165,6 +171,49 @@ def set_genesis_lock(state, addr: str, amount: int, cliff: int, end: int):
     if amount > state._get_acct(addr)["stake"]:
         raise ValueError(f"lock of {amount} exceeds the genesis stake of {addr}")
     state._w(K_LOCK + addr.encode(), codec.encode([amount, cliff, end]))
+
+# ---- consensus keys (V-094) ----
+# A validator's account key holds its balance and stake. Signing votes with it put that key on an
+# always-online server. An account may instead register a separate CONSENSUS key (SETKEY tx, signed by
+# the account key) and run its node with only that key: a compromised server can then misbehave in
+# consensus (and be slashed for it) but cannot move funds or unbond.
+#   * Registered by address (hash of the public key), like an account; votes carry the public key.
+#   * A registration takes effect at the next validator-set change (epoch boundary + delay, or a
+#     jailing removal + delay). The key map for the set is written next to the set (K_VKEYS), with
+#     the same history, so votes, commit records and evidence of every height are checked against
+#     the key in force AT that height. The previous key stays valid for every height before.
+#   * No registration (or the account's own address): the account key signs, exactly as before.
+#   * Votes and proposals signed with a registered key also sign the validator's address, so a
+#     signature can never be relabelled as another validator's vote.
+def registered_key(state, addr):
+    """The consensus key address `addr` registered (the one the next set change uses), or None."""
+    return _get(state, K_CKEY + addr.encode(), None)
+
+def key_schedule(state) -> list: return _get(state, K_VKEYS, [])
+
+def keys_at(state, height) -> dict:
+    """{validator: consensus key address} in force at `height`; a validator not in it signs with its
+    account key. Covers the same history as set_at."""
+    hit = {}
+    for eff, k in key_schedule(state):
+        if eff <= height: hit = k
+    return hit
+
+def _set_keys(state, members) -> dict:
+    out = {}
+    for a in members:
+        k = registered_key(state, a)
+        if k and k != a: out[a] = k
+    return out
+
+def set_genesis_key(state, addr: str, key: str):
+    """Genesis only: a genesis account names its consensus key (so no validator needs its funds key on
+    a server, from block 1). Enters the state, so the chain id commits to it."""
+    for x in (addr, key):
+        if not is_address(x): raise ValueError(f"consensus key entry {x!r}: not a valid address")
+    if parse_address(key)[0] != evd.SUITE: raise ValueError(f"consensus key {key}: not a consensus-suite key")
+    if registered_key(state, addr) is not None: raise ValueError(f"two consensus keys for {addr}")
+    state._w(K_CKEY + addr.encode(), codec.encode(key))
 
 def set_at(state, height) -> dict:
     """The voting set in force at `height`, from the trie (covers the evidence window)."""
@@ -317,6 +366,21 @@ def apply_unjail(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
     _set_jail(state, frm, 0, 0)
 
 
+def apply_setkey(state, frm, key, amount, nonce, fee, fee_to, p: AdmissionParams):
+    """Register `key` (an address) as frm's consensus key; `frm` itself means "the account key
+    again". Any account may register one (before bonding is the recommended order)."""
+    if amount != 0 or fee < 0: raise AdmissionError("setkey carries no amount")
+    if not is_address(key): raise AdmissionError("setkey: the key must be written as a Cairn address")
+    if parse_address(key)[0] != evd.SUITE:
+        raise AdmissionError("setkey: the key is not of the consensus signature suite")
+    a = _debit_fee_and_nonce(state, frm, nonce, 0, fee, fee_to)
+    if (registered_key(state, frm) or frm) == key: raise AdmissionError("setkey: this key is already registered")
+    a["bal"] -= fee; a["nonce"] = nonce; state._put_acct(frm, a)
+    if fee:
+        f = state._get_acct(fee_to); f["bal"] += fee; state._put_acct(fee_to, f)
+    state._w(K_CKEY + frm.encode(), codec.encode(key))
+
+
 # ---- accountability (V-030) ----
 def burn_bonded(state, addr, amount: int, p: "AdmissionParams") -> int:
     """Burn up to `amount` of addr's bonded value: stake first, then its unbonding entries (latest
@@ -351,7 +415,7 @@ def _check_evidence(reg, state, ev, height, p):
     vset = set_at(state, h)
     if not isinstance(v, str) or v not in vset: raise AdmissionError("evidence against a non-validator")
     if jail_info(state, v)[1]: raise AdmissionError("already tombstoned")
-    evd.check_evidence(reg, ev, chain_id(state))
+    evd.check_evidence(reg, ev, chain_id(state), keys_at(state, h))
     return v, vset[v]
 
 def commit_target(height: int, p: AdmissionParams) -> int:
@@ -374,7 +438,7 @@ def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set
     else:
         want = next((b for x, b in _get(state, K_BIDS, []) if x == target), None)
         vset = set_at(state, target)
-        signed = evd.check_commit(reg, blk.commit, target, want, vset, chain_id(state))
+        signed = evd.check_commit(reg, blk.commit, target, want, vset, chain_id(state), keys_at(state, target))
         old = liveness(state); new = {}
         need = -(-p.live_window * p.min_signed_bps // 10_000)          # ceil
         for v in sorted(vset):
@@ -435,11 +499,16 @@ def end_block(state, height: int, p: AdmissionParams, removed=()):
         new = select(state, current, p)
     else:
         new = {a: w for a, w in current.items() if a not in removed}
-    if new and new != current:
-        # keep every set that evidence or a commit record can still refer to, plus anything pending
-        horizon = height - max(p.evidence_max_age, p.commit_lag)
+    if not new: return
+    # keep every set (and key map) that evidence or a commit record can still refer to, plus anything pending
+    horizon = height - max(p.evidence_max_age, p.commit_lag)
+    if new != current:
         first = max([i for i, e in enumerate(sched) if e[0] <= horizon], default=0)
         state._w(K_VSET, codec.encode(sched[first:] + [[height + p.delay, new]]))
+    ks = key_schedule(state); keys = _set_keys(state, new)       # V-094: rotations apply here
+    if keys != (ks[-1][1] if ks else {}):
+        first = max([i for i, e in enumerate(ks) if e[0] <= horizon], default=0)
+        state._w(K_VKEYS, codec.encode(ks[first:] + [[height + p.delay, keys]]))
 
 
 def genesis_set(state, p: AdmissionParams, tag: str = "") -> dict:
@@ -452,6 +521,8 @@ def genesis_set(state, p: AdmissionParams, tag: str = "") -> dict:
     s = select(state, {}, p)
     if not s: raise ValueError("admission genesis: no account has stake >= min_bond")
     state._w(K_VSET, codec.encode([[1, s]]))
+    keys = _set_keys(state, s)
+    if keys: state._w(K_VKEYS, codec.encode([[1, keys]]))       # V-094: genesis consensus keys
     state._w(K_PARAMS, codec.encode(p.to_dict()))
     state._w(K_GSUP, codec.encode(state.supply()))
     state._w(K_CHAIN, codec.encode(hashlib.sha256(

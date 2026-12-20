@@ -587,10 +587,11 @@ class WalletService:
 
     # ---- building, signing, sending ----
     def prepare(self, kind: str, to_text: str = "", amount_text: str = "0", fee_text: str = "") -> Prepared:
-        if kind not in ("transfer", "bond", "unbond", "unjail"):
+        if kind not in ("transfer", "bond", "unbond", "unjail", "setkey"):
             raise WalletError(f"unknown transaction type {kind}")
-        to = check_address(to_text) if kind == "transfer" else self.address
-        amount = 0 if kind == "unjail" else parse_crn(amount_text)
+        # setkey (V-094): `to` is the validator node's consensus key address; nothing moves
+        to = check_address(to_text) if kind in ("transfer", "setkey") else self.address
+        amount = 0 if kind in ("unjail", "setkey") else parse_crn(amount_text)
         least = self.min_fee()
         fee = parse_crn(fee_text, "fee", allow_zero=True) if (fee_text or "").strip() else least
         if fee < least:
@@ -676,7 +677,7 @@ class WalletService:
             if r != p.check_chars():
                 raise WalletError(f"The {p.check_label()} you typed do not match this address. "
                                   "Check that this is the address you were given.")
-        again = self.prepare(p.kind, p.to, plain_crn(p.amount) if p.kind != "unjail" else "0",
+        again = self.prepare(p.kind, p.to, plain_crn(p.amount) if p.kind not in ("unjail", "setkey") else "0",
                              plain_crn(p.fee))   # V-098: no thousands separators (parse_crn refuses commas)
         if (again.nonce, again.amount, again.fee, again.to) != (p.nonce, p.amount, p.fee, p.to):
             raise WalletError("Something changed since you reviewed this transaction. Review it again.")

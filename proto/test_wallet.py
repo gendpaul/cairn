@@ -145,6 +145,31 @@ class TestStakeCommands(unittest.TestCase):
             self.assertEqual(code, 1); self.assertIn("tombstoned", out)
         tx, _ = self.submit("unbond", 500, 0); self.assertEqual(tx.kind, "unbond")
 
+    def test_setkey(self):
+        """V-094: register the node's consensus key from the wallet; it takes effect at the next set change."""
+        from .cairn_node import write_pub
+        pk, _sk = reg.get(SUITE).keygen(); ck = address(SUITE, pk)
+        nd = os.path.join(self.d, "nodedir"); os.makedirs(nd); write_pub(nd, ck, pk)
+        tx, _ = self.submit("bond", 500, 0); step(self.n, [tx])
+        tx, out = self.submit("setkey", nd, 0)                            # the node's directory
+        self.assertEqual((tx.kind, tx.to, tx.amount, tx.nonce), ("setkey", ck, 0, 2))
+        self.assertIn("takes effect at the next validator-set change", out)
+        step(self.n, [tx])
+        code, out = self.run_cli("stake", self.ks, self.db)
+        self.assertIn(f"consensus key  : {ck} (registered; the key in force now is the account key", out)
+        while self.n.height() < 12: step(self.n)
+        code, out = self.run_cli("stake", self.ks, self.db)
+        self.assertIn(f"consensus key  : {ck}\n", out); self.assertIn("VALIDATING", out)
+        for arg, why in [(nd, "already registered"), ("crn1nope", "must be a node directory"),
+                         (pk.hex()[:-2], "must be a node directory")]:
+            with self.subTest(arg):
+                code, out = self.run_cli("setkey", self.ks, self.db, arg, 0, "127.0.0.1", self.c.port)
+                self.assertEqual(code, 1, out); self.assertIn(why, out); self.assertIn("not submitted", out)
+        tx, _ = self.submit("setkey", self.addr, 0)                       # back to the account key
+        self.assertEqual(tx.to, self.addr); step(self.n, [tx])
+        tx2, _ = self.submit("setkey", pk.hex(), 0)                      # a public key in hex works too
+        self.assertEqual(tx2.to, ck)
+
     def test_wrong_password_sends_nothing(self):
         env = dict(ENV, CAIRN_WALLET_PW="wrong")
         r = subprocess.run([sys.executable, "-m", "proto.wallet", "bond", self.ks, self.db, "500", "0",

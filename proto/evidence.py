@@ -32,17 +32,30 @@ class EvidenceError(Exception): pass
 
 
 # ---- preimages and ids ----
-def vote_bytes(height, rnd, step, block_hash, chain=None):
+def vote_bytes(height, rnd, step, block_hash, chain=None, v=None):
     d = {"h": height, "r": rnd, "s": step, "b": block_hash or ""}
     if chain: d["c"] = chain                 # absent on chains without admission (RC2 preimage)
+    if v: d["v"] = v                         # V-094: signed with a registered consensus key
     return codec.encode(d)
 
-def proposal_bytes(height, rnd, bid, valid_round, chain=None, qc=None):
+def proposal_bytes(height, rnd, bid, valid_round, chain=None, qc=None, v=None):
     # step "propose" can never be parsed as a vote; valid_round is shifted (the codec is unsigned)
     d = {"h": height, "r": rnd, "s": "propose", "b": bid, "vr": valid_round + 1}
     if chain: d["c"] = chain
     if qc: d["q"] = qc                       # V-079: the attached certificate (qc_digest), when there is one
+    if v: d["v"] = v                         # V-094: signed with a registered consensus key
     return codec.encode(d)
+
+def signer(keys, v):
+    """V-094: (address the signing key must hash to, validator named in the preimage or None) for
+    validator `v` under `keys`, the consensus keys in force at the message's height
+    (proto.admission.keys_at). A validator with a registered consensus key signs with it, and its
+    signature also covers its address: without that, an account that registered someone else's key
+    could relabel that validator's votes as its own (and two accounts sharing a key could be framed
+    for double-signing with each other's votes). Without a registered key the account key signs the
+    old preimage."""
+    k = keys.get(v) if keys else None
+    return (k, v) if k else (v, None)
 
 def qc_digest(qc, qc_sigs) -> str:
     """V-079: what a re-proposal's signature covers of the certificate attached to it (the QC and the
@@ -119,8 +132,9 @@ def wire_prop_ok(m) -> bool:
             return False
     return True
 
-def check_vote(reg, m, chain):
-    """Raise unless `m` is a strict-form vote with a valid signature."""
+def check_vote(reg, m, chain, keys=None):
+    """Raise unless `m` is a strict-form vote with a valid signature (by the consensus key in `keys`,
+    if the validator has one there; else by its account key)."""
     if not isinstance(m, dict) or tuple(sorted(m)) != tuple(sorted(VOTE_KEYS)):
         raise EvidenceError("vote: wrong fields")
     if not (_is_int(m["h"]) and _is_int(m["r"])) or m["s"] not in (PREVOTE, PRECOMMIT):
@@ -129,12 +143,13 @@ def check_vote(reg, m, chain):
         raise EvidenceError("vote: bad field type")
     if m["pk"] != m["pk"].lower() or m["sig"] != m["sig"].lower() or " " in m["pk"] + m["sig"]:
         raise EvidenceError("vote: non-canonical hex")
-    if not verify_sig(reg, m["v"], m["pk"], vote_bytes(m["h"], m["r"], m["s"], m["b"], chain), m["sig"]):
+    want, sv = signer(keys, m["v"])
+    if not verify_sig(reg, want, m["pk"], vote_bytes(m["h"], m["r"], m["s"], m["b"], chain, sv), m["sig"]):
         raise EvidenceError("vote: bad signature")
 
 
 # ---- commit record (who precommitted block `bid` at `height`) ----
-def check_commit(reg, votes, height, bid, vset: dict, chain) -> set:
+def check_commit(reg, votes, height, bid, vset: dict, chain, keys=None) -> set:
     """Raise unless `votes` is a >2/3 precommit certificate for (height, bid), ALL FROM ONE ROUND,
     with no duplicate, unknown, unsorted or invalid vote in it. Returns the set of signers."""
     if not isinstance(votes, list) or not votes or len(votes) > len(vset):
@@ -149,7 +164,7 @@ def check_commit(reg, votes, height, bid, vset: dict, chain) -> set:
             raise EvidenceError("commit: vote for another height, round, step or block")
     if sum(vset[m["v"]] for m in votes) * 3 <= sum(vset.values()) * 2:
         raise EvidenceError("commit: below quorum")
-    for m in votes: check_vote(reg, m, chain)
+    for m in votes: check_vote(reg, m, chain, keys)
     return {m["v"] for m in votes}
 
 
@@ -158,9 +173,10 @@ def make_evidence(m1: dict, m2: dict) -> dict:
     a, b = sorted((strict_vote(m1), strict_vote(m2)), key=lambda m: m["b"])
     return {"a": a, "b": b}
 
-def check_evidence(reg, ev, chain) -> tuple:
+def check_evidence(reg, ev, chain, keys=None) -> tuple:
     """Raise unless `ev` proves one key signed two different values at one (height, round, step).
-    Returns (validator, height). Set membership, age and repeat checks need state: see admission."""
+    Returns (validator, height). Set membership, age, repeat checks and `keys` (the consensus keys in
+    force at that height) need state: see admission."""
     if not isinstance(ev, dict) or sorted(ev) != ["a", "b"]:
         raise EvidenceError("evidence: wrong fields")
     a, b = ev["a"], ev["b"]
@@ -171,5 +187,5 @@ def check_evidence(reg, ev, chain) -> tuple:
         raise EvidenceError("evidence: votes are not for the same height, round, step and validator")
     if not (isinstance(a["b"], str) and isinstance(b["b"], str)) or not a["b"] < b["b"]:
         raise EvidenceError("evidence: votes do not conflict, or are not in canonical order")
-    check_vote(reg, a, chain); check_vote(reg, b, chain)
+    check_vote(reg, a, chain, keys); check_vote(reg, b, chain, keys)
     return a["v"], a["h"]

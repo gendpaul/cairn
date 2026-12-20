@@ -21,6 +21,7 @@ connect. Whoever launches a network publishes it; node operators pass it to
   "admission": {
     "epoch": 100, "delay": 2, "min_bond": 100000000000, "max_validators": 100, "unbond_delay": 300
   },
+  "consensus_keys": {"crn1qqq…": "crn1qqq…"},
   "seeds": [
     {"host": "203.0.113.5", "port": 7200, "id": "crn1qqq…"}
   ]
@@ -35,7 +36,8 @@ connect. Whoever launches a network publishes it; node operators pass it to
 | `block_interval` | target seconds between blocks |
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
 | `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults)) |
-| `seeds` | nodes new nodes connect to first; `id` is the node's identity, and a node refuses a seed that cannot prove it |
+| `consensus_keys` | optional: `{account: consensus key address}` for starting validators, so their nodes never hold account keys ([details](VALIDATOR.md#genesis-validators)). It changes the chain ID |
+| `seeds` | nodes new nodes connect to first; `id` is the node's identity (for a validator with a consensus key, that key's address), and a node refuses a seed that cannot prove it |
 
 ### Stake locks
 
@@ -71,7 +73,8 @@ Rules checked when the file is loaded:
    python -m proto.cairn_node network-id network.json
    ```
 
-3. Start the first validators from it (`init --key …`, then `run`), add their addresses,
+3. Start the first validators from it (`init --key <consensus key file> --validator <account>`,
+   then `run`), add their addresses,
    ports and identities as `seeds`, and publish the file. Adding seeds does not change the
    chain ID.
 

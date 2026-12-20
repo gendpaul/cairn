@@ -72,6 +72,15 @@ class Node:
             else: break
         return active
 
+    def consensus_keys_at(self, height) -> dict:
+        """V-094: {validator: consensus key address} in force AT `height` (full history, mirrored from
+        the state like the sets). A validator not in it signs with its account key."""
+        hit = {}
+        for h, k in self._meta("vkey_transitions", None) or []:
+            if h <= height: hit = k
+            else: break
+        return dict(hit)
+
     def adopt_set_for(self, height: int):
         """Adopt the validator set active AT `height` as the node's live set (V-031). Used during
         catch-up so execute_block's proposer-membership check uses the historically-correct set as
@@ -100,12 +109,13 @@ class Node:
 
     # ---- genesis ----
     def genesis(self, allocations: list[tuple], admission: "adm.AdmissionParams | None" = None,
-                tag: str = "", locks: list[tuple] | None = None):
+                tag: str = "", locks: list[tuple] | None = None, keys: dict | None = None):
         """`tag`: distinguishes relaunches of an identical genesis (enters the chain id).
         `admission`: enable on-chain validator admission (V-031). The parameters are fixed in the
         genesis record, and the initial set is computed from the genesis stakes, not supplied.
         `locks`: [(addr, amount, cliff, end), ...] genesis stake locks (proto.admission.locked_at);
-        they need admission, enter the state (so the chain id commits to them), and cannot change."""
+        they need admission, enter the state (so the chain id commits to them), and cannot change.
+        `keys`: {account: consensus key address} registered at genesis (V-094); needs admission."""
         if self.height() != 0: return
         # V-059: genesis is recorded by _commit_block(0) (the 'root' row). A node reopened before its
         # first block already has the genesis state, policy, admission and set loaded from the database;
@@ -114,6 +124,8 @@ class Node:
         if self.db.execute("SELECT 1 FROM meta WHERE k='root'").fetchone(): return
         if locks and admission is None:
             raise ValueError("stake locks need on-chain admission")
+        if keys and admission is None:
+            raise ValueError("consensus keys need on-chain admission")
         total = sum(bal + stake for _, bal, stake in allocations)
         monetary.validate_genesis_supply(total)          # V-010: genesis <= cap
         for addr, bal, stake in allocations:
@@ -128,11 +140,13 @@ class Node:
         self.db.commit()
         if self.policy is None:
             self.policy = self._explicit_policy or monetary.ScheduleGPolicy(total)
-        hist = None
+        hist = khist = None
         if admission is not None:
             admission.validate()
             for addr, amount, cliff, end in (locks or ()):
                 adm.set_genesis_lock(self.state, addr, amount, cliff, end)
+            for addr in sorted(keys or {}):
+                adm.set_genesis_key(self.state, addr, keys[addr])
             first = adm.genesis_set(self.state, admission, tag)
             self.admission = admission; self.chain_id = adm.chain_id(self.state)
             self.db.execute("INSERT INTO meta(k,v) VALUES('admission',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -140,7 +154,8 @@ class Node:
             self.db.commit()                               # genesis is idempotent (height 0 re-runs)
             hist = [[1, first]]
             self.validators = dict(first); self.finality = FinalityTracker(self.validators)
-        self._commit_block(0, self.state.root(), vset_hist=hist)
+            khist = [[e[0], dict(e[1])] for e in adm.key_schedule(self.state)] or None
+        self._commit_block(0, self.state.root(), vset_hist=hist, vkey_hist=khist if hist else None)
 
     def build_block(self, txs=None) -> Block:
         """Construct the next block with the CONSENSUS-correct reward (never a chosen value)."""
@@ -198,7 +213,7 @@ class Node:
             self.state.drain_dirty()                     # discard
             raise ValueError("state root mismatch (nondeterminism or invalid block)")
         blk.new_root = new_root
-        hist = None
+        hist = khist = None
         if self.admission is not None:
             # mirror newly scheduled sets into the height-indexed history IN THE SAME TRANSACTION
             # as the block, so a crash can never persist the block without its schedule
@@ -206,10 +221,14 @@ class Node:
             last = cur[-1][0] if cur else 0
             new = [e for e in adm.schedule(self.state) if e[0] > last]
             if new: hist = cur + [[e[0], dict(e[1])] for e in new]
-        if hist is None and not final:
+            cur = self._meta("vkey_transitions", []) or []          # V-094: the key maps, likewise
+            last = cur[-1][0] if cur else 0
+            new = [e for e in adm.key_schedule(self.state) if e[0] > last]
+            if new: khist = cur + [[e[0], dict(e[1])] for e in new]
+        if hist is None and khist is None and not final:
             self._commit_block(blk.height, new_root)       # legacy call shape (no admission change)
         else:
-            self._commit_block(blk.height, new_root, hist, final)
+            self._commit_block(blk.height, new_root, hist, final, khist)
         return new_root
 
     @contextmanager
@@ -227,7 +246,7 @@ class Node:
             if self._batch == 0 and self.db.in_transaction:
                 self.db.commit()
 
-    def _commit_block(self, height, root, vset_hist=None, final=False):
+    def _commit_block(self, height, root, vset_hist=None, final=False, vkey_hist=None):
         dirty = self.state.drain_dirty()
         cur = self.db.cursor()
         if self._batch:
@@ -236,6 +255,7 @@ class Node:
             cur.execute("SAVEPOINT blk")
             try:
                 self._write_block(cur, dirty, height, root, vset_hist, final)
+                self._write_keys(cur, vkey_hist)
                 cur.execute("RELEASE blk")
             except Exception:
                 cur.execute("ROLLBACK TO blk"); cur.execute("RELEASE blk"); raise
@@ -243,9 +263,16 @@ class Node:
         try:
             cur.execute("BEGIN")
             self._write_block(cur, dirty, height, root, vset_hist, final)
+            self._write_keys(cur, vkey_hist)
             self.db.commit()
         except Exception:
             self.db.rollback(); raise
+
+    @staticmethod
+    def _write_keys(cur, vkey_hist):
+        if vkey_hist is not None:                          # V-094: in the block's own transaction
+            cur.execute("INSERT INTO meta(k,v) VALUES('vkey_transitions',?) "
+                        "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (codec.encode(vkey_hist),))
 
     @staticmethod
     def _write_block(cur, dirty, height, root, vset_hist, final):
@@ -330,6 +357,7 @@ class Node:
             n.admission = p; n.chain_id = adm.chain_id(n.state)          # all come from the state
             n._set_meta("admission", p.to_dict())
             n._set_meta("vset_transitions", [[e[0], dict(e[1])] for e in adm.schedule(n.state)])
+            n._set_meta("vkey_transitions", [[e[0], dict(e[1])] for e in adm.key_schedule(n.state)])
             n.adopt_set_for(height + 1)
         # V-010: a snapshot's supply must satisfy cap + scheduled ceiling, AND the loaded
         # state must actually hash to the claimed root (checked by caller via recover_and_verify).

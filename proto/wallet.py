@@ -15,12 +15,13 @@ Commands:
   python -m proto.wallet bond    <keystore.json> <node.db> <amount> <fee> [host port]
   python -m proto.wallet unbond  <keystore.json> <node.db> <amount> <fee> [host port]
   python -m proto.wallet unjail  <keystore.json> <node.db> <fee> [host port]
+  python -m proto.wallet setkey  <keystore.json> <node.db> <consensus key> <fee> [host port]
   python -m proto.wallet receipt <keystore.json> <node.db> [out.json]
 
 <node.db> may also be a node directory (python -m proto.cairn_node): the wallet then reads that node's
 chain and, unless [host port] is given, submits to that node on this machine.
 
-Submitting (send/bond/unbond/unjail) goes to a node at [host port] (default 127.0.0.1 7200) over the
+Submitting (send/bond/unbond/unjail/setkey) goes to a node at [host port] (default 127.0.0.1 7200) over the
 node's encrypted, authenticated connection (TLS 1.3 + the ML-DSA greeting that open-mode nodes require):
   --net NAME       network name the node must be on (default: accept the node's and print it)
   --node-id crn1…  identity the node must prove (default: accept any and print it)
@@ -38,6 +39,11 @@ bond/unbond/unjail need a chain with
 on-chain validator admission. Bonding makes you a CANDIDATE; the chain decides at each epoch
 boundary whether you join the set, and your node must be running to validate. Bonded stake can be
 burned for double-signing; unbonded stake stays slashable until it is released.
+setkey registers the key your validator node signs votes with (V-094), so the node never holds this
+wallet's key. <consensus key> is the node's directory, its node.pub.json, or the key's address that
+`cairn_node init` printed. It takes effect at the next validator-set change (the next epoch boundary
+plus the activation delay); until then the key in force before keeps signing. Your own address as
+<consensus key> goes back to signing with the account key.
 
 Before anything is signed, the wallet runs the transaction against the node's current state with the
 chain's own rules, so a mistake is reported without spending a fee or a nonce.
@@ -397,6 +403,34 @@ def cmd_unjail(ks, node_db, fee, host="127.0.0.1", port=7200):
     print("you become a candidate again; the chain decides at the next epoch boundary.")
     print(_expiry_note(tx))
 
+def consensus_key_of(arg) -> str:
+    """The address of a consensus key given as a node directory, a node.pub.json file, an address or
+    a public key in hex (V-094)."""
+    from .crypto_core import is_address
+    if os.path.isdir(arg): arg = os.path.join(arg, "node.pub.json")
+    if os.path.isfile(arg):
+        try:
+            with open(arg) as f: d = json.load(f)
+            return address_of_record(d.get("suite", SUITE), bytes.fromhex(d["pubkey"]), d["address"])
+        except (OSError, ValueError, KeyError, TypeError, AddressError) as e:
+            print(f"not submitted: {arg} is not a node's public key file ({e})"); sys.exit(1)
+    if is_address(arg): return arg
+    try: pk = bytes.fromhex(arg)
+    except ValueError: pk = b""
+    if len(pk) != reg.get(SUITE).pk_len:
+        print("not submitted: the consensus key must be a node directory, its node.pub.json, an address "
+              "(crn1…, small letters) or a public key in hex"); sys.exit(1)
+    return address(SUITE, pk)
+
+def cmd_setkey(ks, node_db, key, fee, host="127.0.0.1", port=7200):
+    ck = consensus_key_of(key)
+    tx = _build(ks, node_db, "setkey", ck, 0, fee); info = _submit(tx, host, port)
+    print(BANNER); print(_delivered(info, host, port))
+    print(f"submitted setkey: consensus key {ck} for {tx.frm} (nonce {tx.nonce}, fee {tx.fee}) to {host}:{port}")
+    print("it takes effect at the next validator-set change; until then the previous key signs. "
+          "Check with `stake`.")
+    print(_expiry_note(tx))
+
 def stake_status(n, addr) -> dict:
     """Everything the chain records about `addr` as a (would-be) validator."""
     from . import admission as adm
@@ -410,7 +444,10 @@ def stake_status(n, addr) -> dict:
            "set_total_scheduled": sum(last.values()),
            "jailed_until": until, "tombstoned": bool(tomb),
            "unbonding": adm.unbonding_of(n.state, addr),
-           "liveness": adm.liveness(n.state).get(addr)}
+           "liveness": adm.liveness(n.state).get(addr),
+           # V-094: the key the next set change uses, and the one votes need now
+           "consensus_key": adm.registered_key(n.state, addr) or addr,
+           "consensus_key_now": adm.keys_at(n.state, h + 1).get(addr, addr)}
     lk = adm.lock_of(n.state, addr)
     if lk is not None:
         out["lock"] = {"amount": lk[0], "cliff": lk[1], "end": lk[2], "locked_now": adm.locked_at(lk, h + 1)}
@@ -477,6 +514,10 @@ def cmd_stake(ks, node_db):
               f"(stake you bonded above your weight of {ex['weight']:,} is not counted)")
     for rel, amt in st["unbonding"]:
         print(f"unbonding      : {amt:,} peb, released at height {rel}")
+    ck, now = st["consensus_key"], st["consensus_key_now"]
+    print(f"consensus key  : {'this account key' if ck == d['address'] else ck}"
+          + ("" if ck == now else f" (registered; the key in force now is "
+             f"{'the account key' if now == d['address'] else now} until the next set change)"))
 
 def cmd_receipt(ks, node_db, out=None):
     from .receipts import make_receipt, verify_receipt
@@ -530,7 +571,7 @@ def _take_options(a):
 
 
 # positional argument count of each submitting command without [host port]
-_SUBMIT_ARGS = {"send": 6, "bond": 5, "unbond": 5, "unjail": 4}
+_SUBMIT_ARGS = {"send": 6, "bond": 5, "unbond": 5, "unjail": 4, "setkey": 5}
 _READ_CMDS = {"balance", "stake", "receipt"}
 
 
@@ -569,7 +610,7 @@ def main(a):
      "send": lambda: cmd_send(*a[1:]),
      "stake": lambda: cmd_stake(a[1], a[2]),
      "bond": lambda: cmd_bond(*a[1:]), "unbond": lambda: cmd_unbond(*a[1:]),
-     "unjail": lambda: cmd_unjail(*a[1:]),
+     "unjail": lambda: cmd_unjail(*a[1:]), "setkey": lambda: cmd_setkey(*a[1:]),
      "receipt": lambda: cmd_receipt(a[1], a[2], a[3] if len(a) > 3 else None),
      "backup": lambda: cmd_backup(a[1], a[2]), "recover": lambda: cmd_recover(a[1])}[c]()
 

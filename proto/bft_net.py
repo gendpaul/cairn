@@ -25,7 +25,7 @@ from . import admission as adm
 from . import peerbook as PB
 from .evidence import wire_vote_ok, wire_prop_ok
 from .evidence import (SUITE, vote_bytes, proposal_bytes, qc_digest, block_id, verify_sig, strict_vote,
-                       make_evidence, MAX_EVIDENCE_PER_BLOCK)
+                       make_evidence, MAX_EVIDENCE_PER_BLOCK, signer)
 
 STEP_RANK = {PREVOTE: 1, PRECOMMIT: 2}
 
@@ -203,6 +203,10 @@ class ConsensusValidator:
                  history_depth: int | None = None, sync_budget_bps: int | None = None,
                  min_fee_per_byte: int = 0):
         self.node = node; self.me = me; self.pk = pk; self.sk = sk
+        # V-094: `me` is the validator ACCOUNT this node acts for; `ident` is the address of the key it
+        # holds (its network identity). They differ when the account registered a separate consensus
+        # key: the node then signs with that key only, and never holds the account (funds) key.
+        self.ident = address(SUITE, pk)
         # V-044 storage protection: optional DiskGuard (proto.diskguard). On a CRITICAL level or any
         # storage write failure the validator stops signing and shuts down gracefully, leaving a
         # durable halt marker; diskguard.preflight decides when it may restart.
@@ -244,7 +248,7 @@ class ConsensusValidator:
         # included), for commit records and double-sign detection. `_evpool`: offender -> evidence not
         # yet in a block (one per offender: the first one tombstones the key), persisted across restarts.
         self.chain = getattr(node, "chain_id", None)
-        self._votes = {}; self._vsets = {}
+        self._votes = {}; self._vsets = {}; self._vkeys = {}; self._vids = set()
         lag = node.admission.commit_lag if node.admission is not None else 0
         self.VOTE_KEEP = 8 + lag     # heights of votes retained for evidence and commit records
         self._lag_window = (0.0, 0)  # V-074: (start, lag serves) of the current one-second window
@@ -433,7 +437,7 @@ class ConsensusValidator:
             else: self._want_n.pop(k, None)
 
     def _is_val(self, q):
-        return getattr(q, "ident", None) in self.stakes
+        return self._val_ident(getattr(q, "ident", None))
 
     async def _on_inv(self, m, q):
         ids = [i for i in (m.get("ids") or [])[:self.INV_MAX_IDS] if isinstance(i, str) and len(i) == 16]
@@ -539,11 +543,43 @@ class ConsensusValidator:
 
     def _sign_vote(self, rnd, step, bh, height=None):
         h = self.node.height() + 1 if height is None else height
-        return self.reg.sign(SUITE, "vote", self.sk, vote_bytes(h, rnd, step, bh, self.chain))
+        return self.reg.sign(SUITE, "vote", self.sk, vote_bytes(h, rnd, step, bh, self.chain,
+                                                                 self._signer(self.me, h)[1]))
     def _verify_vote(self, m) -> bool:
         if m["b"] == "" or m["s"] not in STEP_RANK: return False     # NIL is null on the wire, only
-        return verify_sig(self.reg, m["v"], m["pk"],
-                          vote_bytes(m["h"], m["r"], m["s"], m["b"], self.chain), m["sig"])
+        want, sv = self._signer(m["v"], m["h"])
+        return verify_sig(self.reg, want, m["pk"],
+                          vote_bytes(m["h"], m["r"], m["s"], m["b"], self.chain, sv), m["sig"])
+
+    # ---------- consensus keys (V-094) ----------
+    def _keys_at(self, h) -> dict:
+        """The consensus keys in force at height h (cached per height; reset with _vsets)."""
+        if self.node.admission is None or not isinstance(h, int): return {}
+        if h not in self._vkeys:
+            f = getattr(self.node, "consensus_keys_at", None)
+            keys = f(h) if f is not None else {}
+            if not self._key_known(h): return keys       # a later block may still change it: no cache
+            self._vkeys[h] = keys
+        return self._vkeys[h]
+
+    def _signer(self, v, h):
+        """(address v's signing key must have at height h, validator named in the preimage or None)."""
+        return signer(self._keys_at(h), v)
+
+    def _can_sign(self, h) -> bool:
+        """Our key is the one the chain expects for our account at height h. False before a newly
+        registered consensus key takes effect (and after the account moved to another key): the node
+        then stays silent instead of sending votes every peer must refuse."""
+        return self._signer(self.me, h)[0] == self.ident
+
+    def _key_known(self, h) -> bool:
+        """The keys in force at h follow from our committed state (h <= next height). A signature
+        for a later height that fails may only mean we have not seen its key change yet."""
+        return not isinstance(h, int) or h <= self.node.height() + 1
+
+    def _val_ident(self, ident) -> bool:
+        """Is `ident` (a peer's network identity) a validator's key: its account or its consensus key?"""
+        return ident in self.stakes or ident in self._vids
 
     def _known_validator(self, v, h) -> bool:
         """Is v a validator now, or in the set in force at the (recent) height h? Votes and proposals
@@ -641,7 +677,7 @@ class ConsensusValidator:
         e = self.engine
         if self.node.admission is None or self.halted or e is None: return
         t = adm.commit_target(e.height, self.node.admission)
-        if not t or self.me not in self.node.validator_set_at(t): return
+        if not t or self.me not in self.node.validator_set_at(t) or not self._can_sign(t): return
         for (h, r, s), b in list(self.guard.signed.items()):
             if h == t and s == PRECOMMIT and b and (h, r, s) not in self.guard.pending:
                 vm = self._vote_msg(h, r, s, b); vm["again"] = e.round      # distinct bytes: not deduplicated
@@ -669,7 +705,8 @@ class ConsensusValidator:
         self._adopt_scheduled_set(h)
         self._t_height_start = time.monotonic()
         self.engine = Engine(self.me, h, self.stakes, weighted=self.node.admission is not None)
-        self._vsets = {}
+        self._vsets = {}; self._vkeys = {}
+        self._vids = set(self._keys_at(h).values())      # V-094: validators' consensus keys (peer slots)
         if self.node.admission is not None:
             for k in [k for k in self._votes if k <= h - self.VOTE_KEEP]: del self._votes[k]
             if self._evpool: self._prune_evidence()
@@ -727,6 +764,8 @@ class ConsensusValidator:
         e = self.engine
         if self.halted or e is None or e.step != PROPOSE or e.proposer(e.round) != self.me:
             return
+        if not self._can_sign(e.height):                 # V-094: not (yet) our account's key
+            self.stats["prop_key_inactive"] = self.stats.get("prop_key_inactive", 0) + 1; return
         if self.block_interval > 0 and e.round == 0:
             wait = self._t_height_start + self.block_interval - time.monotonic()
             if wait > 0:
@@ -783,7 +822,7 @@ class ConsensusValidator:
         for m in msgs:
             if isinstance(m, Proposal):
                 blk = self.blocks.get(m.block_hash)
-                if blk is not None:
+                if blk is not None and self._can_sign(blk.height):
                     self.stats["proposals"] += 1
                     msg = {"t": "prop", "r": m.round, "bid": m.block_hash,
                            "blk": block_to_dict(blk), "v": self.me, "vr": m.valid_round,
@@ -798,7 +837,8 @@ class ConsensusValidator:
                         msg["qc_sigs"] = sigs
                         q = qc_digest(msg["qc"], sigs)    # V-079: and sign what is attached
                     msg["sig"] = self.reg.sign(SUITE, "vote", self.sk, proposal_bytes(
-                        blk.height, m.round, m.block_hash, m.valid_round, self.chain, q)).hex()
+                        blk.height, m.round, m.block_hash, m.valid_round, self.chain, q,
+                        self._signer(self.me, blk.height)[1])).hex()
                     await self._bcast(msg)
             else:  # Vote
                 await self._emit_vote(m)
@@ -809,6 +849,9 @@ class ConsensusValidator:
             return                                         # V-044: a halted (or stopped) validator never signs
         if self.me not in self.stakes:
             return                                         # V-046: non-validators never sign or gossip votes
+        if not self._can_sign(v.height):
+            self.stats["vote_key_inactive"] = self.stats.get("vote_key_inactive", 0) + 1
+            return                                         # V-094: our key is not our account's key there
         h = v.height                                       # V-050: never "the current height" after a wait
         if not self.guard.can_sign(h, v.round, v.step, bh or ""):
             return                                         # refuse to equivocate (restart-safe)
@@ -1083,7 +1126,7 @@ class ConsensusValidator:
         they never carry consensus weight — only stake does."""
         def deny(k):
             self.stats[k] = self.stats.get(k, 0) + 1; return False
-        if ident == self.me: return deny("admit_self")
+        if ident == self.ident: return deny("admit_self")
         if expected is not None and ident != expected: return deny("admit_wrong_identity")
         if self._banned.get(ident, 0) > time.monotonic(): return deny("admit_banned")
         peers = [q for (_w, q) in list(self.peers.values())]
@@ -1091,11 +1134,11 @@ class ConsensusValidator:
         # keep both links, exactly as in pinned mode; avoids simultaneous-open races)
         if any(getattr(q, "ident", None) == ident and getattr(q, "inbound", None) == inbound
                for q in peers): return deny("admit_duplicate")
-        if ident in self.stakes: return True                     # reserved validator slot
+        if self._val_ident(ident): return True                   # reserved validator slot
         if inbound and self._banned_ip.get(ip, 0) > time.monotonic(): return deny("admit_banned_ip")
         if inbound:
             others = [q for q in peers if getattr(q, "inbound", False) and not getattr(q, "evicted", False)
-                      and getattr(q, "ident", None) not in self.stakes]
+                      and not self._val_ident(getattr(q, "ident", None))]
             if sum(1 for q in others if getattr(q, "ip", None) == ip) >= self.tls.get("max_per_ip", self.MAX_PER_IP):
                 return deny("admit_ip_limit")
             groups = {}
@@ -1141,7 +1184,7 @@ class ConsensusValidator:
             # V-076: identities are free, so a ban on one alone was evaded by making a new one. The
             # address is banned too, for inbound non-validators (validators are admitted by stake).
             ip = getattr(q, "ip", None)
-            if getattr(q, "inbound", False) and ip and not _loopback(ip) and q.ident not in self.stakes:
+            if getattr(q, "inbound", False) and ip and not _loopback(ip) and not self._val_ident(q.ident):
                 self._banned_ip[ip] = time.monotonic() + self.BAN_SECONDS
             self.stats["bans"] = self.stats.get("bans", 0) + 1
             q.kick = True
@@ -1301,10 +1344,12 @@ class ConsensusValidator:
                 qd = qc_digest(m["qc"], m.get("qc_sigs")) if "qc" in m else None
             except (TypeError, ValueError):
                 qd = "unencodable"
-            if not verify_sig(self.reg, m["v"], m.get("pk"), proposal_bytes(
-                    blk.height, m["r"], m["bid"], m.get("vr", -1), self.chain, qd), m.get("sig")):
+            want, sv = self._signer(m["v"], blk.height)
+            if not verify_sig(self.reg, want, m.get("pk"), proposal_bytes(
+                    blk.height, m["r"], m["bid"], m.get("vr", -1), self.chain, qd, sv), m.get("sig")):
                 self.stats["prop_bad_sig"] = self.stats.get("prop_bad_sig", 0) + 1
-                self._penalize(q, 25, "prop_bad_sig"); return
+                if self._key_known(blk.height): self._penalize(q, 25, "prop_bad_sig")
+                return
             if m.get("vr", -1) < 0 and blk.proposer != m["v"]:
                 # V-083: a new block names whoever signed its proposal as its proposer (who receives
                 # the block reward and fees). A re-proposal (vr >= 0) keeps the original proposer: its
@@ -1345,7 +1390,8 @@ class ConsensusValidator:
                 self.stats["vote_out_of_window"] = self.stats.get("vote_out_of_window", 0) + 1; return
             if not self._verify_vote(m):
                 self.stats["bad_sig"] += 1
-                self._penalize(q, 25, "bad_sig"); return   # authenticated votes only
+                if self._key_known(m["h"]): self._penalize(q, 25, "bad_sig")
+                return                                     # authenticated votes only
             self.seen.add(_content_key("vote", m))         # V-071: verified content only
             ev = self._note_vote(m)                        # V-030: late (past-height) votes count too
             if ev is not None and self._pool_evidence(ev):
@@ -1862,7 +1908,8 @@ class ConsensusValidator:
             if h not in self._holes or h < lo or h > self.node.height():
                 continue
             bid = block_id(blk)
-            canon = canonical_cert(h, bid, cert, self.node.validator_set_at(h), self.reg, self.node.chain_id)
+            canon = canonical_cert(h, bid, cert, self.node.validator_set_at(h), self.reg, self.node.chain_id,
+                                   getattr(self.node, "consensus_keys_at", lambda _h: {})(h))
             if canon is None:
                 bad = True; continue
             try:
@@ -2210,7 +2257,7 @@ class ConsensusValidator:
         except OSError: self._bump("book_save_fail")
 
     def _start_discovery(self):
-        self.book = PB.AddrBook.load(self.node.path + ".peers", self.reg, SUITE, self.tls["network"], self.me,
+        self.book = PB.AddrBook.load(self.node.path + ".peers", self.reg, SUITE, self.tls["network"], self.ident,
                                      self.tls.get("allow_local_addrs", False),
                                      split_local=bool(self.tls.get("local_groups", False)))
         self._sign_record()
@@ -2218,7 +2265,7 @@ class ConsensusValidator:
         for a in PB.take_anchors(self.node.path + ".anchors")[:self.ANCHORS]:
             try: addr, ident = "%s:%d" % (a["host"], int(a["port"])), a["ident"]
             except Exception: continue
-            if addr not in boot and addr not in self._outd and isinstance(ident, str) and ident != self.me:
+            if addr not in boot and addr not in self._outd and isinstance(ident, str) and ident != self.ident:
                 self._dial_disc(addr, ident); self._bump("anchor_dials")
 
     def _stop_discovery(self):
