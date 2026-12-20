@@ -475,7 +475,7 @@ class TestCandidateListUnit(unittest.TestCase):
         from .txmodel import State
         s = State()
         for a, st in stakes: s.credit_genesis(a, 10_000, st)
-        adm.genesis_set(s, p)
+        adm.genesis_set(s, p, "cairn-test", "candidate list unit test")
         return s
 
     def _run_to(self, s, p, h0, h1):

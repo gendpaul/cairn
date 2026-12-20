@@ -150,7 +150,7 @@ class AdmissionMachine(RuleBasedStateMachine):
         if max(stakes) < _MB: stakes[0] = _MB
         for a, s in zip(_ADDRS, stakes):
             self.state.credit_genesis(a, bal=data.draw(st.sampled_from([0, 50, 500, 5000, 5000]), "bal"), stake=s)
-        first = adm.genesis_set(self.state, self.p)
+        first = adm.genesis_set(self.state, self.p, "cairn-fuzz", "admission fuzz model")
         assert first and adm.schedule(self.state) == [[1, first]]
         self.h = 1                     # the block being built
         self.removed = set()
