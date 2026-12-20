@@ -31,7 +31,7 @@ from pathlib import Path
 
 from . import admission as adm
 from . import cairn_node as CN
-from . import codec, wallet
+from . import blocktime, codec, wallet
 from .admission import AdmissionParams
 from .consensus_min import Tx, sign_tx, apply_tx, overlay
 from .crypto_core import address, address_of_record, parse_address, AddressError, ADDR_LEN
@@ -307,6 +307,10 @@ class ChainView:
 
     def height(self): return self._meta("height", 0)
     def finalized_height(self): return self._meta("final_h", 0)
+    def median_time_past(self): return blocktime.median_time_past(self.state)     # as proto.node.Node
+    def block_time(self):
+        r = blocktime.recent_times(self.state)
+        return r[-1] if r else None
 
     def validator_set_at(self, height) -> dict:
         try:                                         # one row per set change (proto.node.Node._history)

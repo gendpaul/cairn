@@ -476,8 +476,13 @@ def stake_status(n, addr) -> dict:
            "consensus_key": adm.registered_key(n.state, addr) or addr,
            "consensus_key_now": adm.keys_at(n.state, h + 1).get(addr, addr)}
     lk = adm.lock_of(n.state, addr)
+    mtp = n.median_time_past()                           # proto.blocktime: what the next block judges locks by
+    out["block_time"] = n.block_time(); out["median_time_past"] = mtp
     if lk is not None:
-        out["lock"] = {"amount": lk[0], "cliff": lk[1], "end": lk[2], "locked_now": adm.locked_at(lk, h + 1)}
+        from .blocktime import iso
+        out["lock"] = {"amount": lk[0], "cliff": lk[1], "end": lk[2],
+                       "cliff_utc": iso(lk[1]), "end_utc": iso(lk[2]),
+                       "locked_now": adm.locked_at(lk, mtp) if mtp is not None else lk[0]}
     if p is not None:
         out["next_boundary"] = (h // p.epoch + 1) * p.epoch
         room, cur, _used = adm.exit_room(n.state, h + 1, p)
@@ -486,6 +491,10 @@ def stake_status(n, addr) -> dict:
         out["params"] = {k: getattr(p, k) for k in ("min_bond", "epoch", "delay", "unbond_delay",
                          "jail_blocks", "live_window", "min_signed_bps")}
     return out
+
+def _utc(t):
+    from .blocktime import iso
+    return iso(t) if t is not None else "unknown"
 
 def cmd_stake(ks, node_db):
     d = _load(ks); n = _open_state(node_db)
@@ -499,6 +508,7 @@ def cmd_stake(ks, node_db):
     print(BANNER)
     print(f"address        : {d['address']}")
     print(f"chain height   : {st['height']}   next epoch boundary: {st['next_boundary']}")
+    print(f"chain time     : block {_utc(st['block_time'])}, median time past {_utc(st['median_time_past'])}")
     print(f"bonded stake   : {st['stake']:,} peb   (minimum {pb['min_bond']:,})   balance: {st['balance']:,} peb")
     if st["tombstoned"]:
         status = "TOMBSTONED for double-signing: can never validate again; remaining stake can be unbonded"
@@ -532,7 +542,8 @@ def cmd_stake(ks, node_db):
         lk = st["lock"]
         free = max(0, st["stake"] - lk["locked_now"])
         print(f"locked stake   : {lk['locked_now']:,} peb of a genesis lock of {lk['amount']:,} "
-              f"(nothing released until after height {lk['cliff']:,}, all released at height {lk['end']:,}); "
+              f"(nothing released until after {lk['cliff_utc']}, all released at {lk['end_utc']}; "
+              f"judged by the chain's median time past, now {_utc(st['median_time_past'])}); "
               f"can unbond now: {free:,} peb")
     if "exit" in st:
         ex = st["exit"]

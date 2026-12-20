@@ -19,6 +19,7 @@ from . import codec
 from .crypto_core import SuiteRegistry, address, is_address, is_consensus_suite, parse_address
 from .txmodel import State
 from . import admission as adm
+from . import blocktime as bt
 from .evidence import block_id
 
 
@@ -127,6 +128,8 @@ class Block:
     new_root: bytes = b""
     commit: list = field(default_factory=list)      # precommits of an earlier block (V-030 liveness)
     evidence: list = field(default_factory=list)    # double-sign evidence (V-030)
+    time: int = 0                                    # Unix seconds, set by the proposer (proto.blocktime);
+                                                     # 0 on chains without admission (no time rule there)
 
 
 def proposer_for(height: int, validators: list[str]) -> str:
@@ -143,6 +146,10 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
     """
     if blk.proposer not in validators:
         raise ValueError("proposer not a validator")
+    if admission is not None:
+        # 0) the block time must be after the median time past of the last 11 blocks (Bitcoin's rule,
+        #    proto.blocktime). The two-hour future limit is node policy: Node.check_block.
+        bt.check_mtp(state, blk.height, blk.time)
     # 1) issuance: compute permitted reward from consensus rules; reject mismatch
     if policy is not None:
         expected = policy.permitted_reward(blk.height)
@@ -180,6 +187,9 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
                                          admission)
     # 4) end of block: unbonding releases and the next validator set
     adm.end_block(state, blk.height, admission, removed)
+    # 5) the block's time joins the median window. Last: the block's txs evaluated locks at the
+    #    parent's MTP (BIP113), which no proposer can push forward on its own
+    bt.record_time(state, blk.time)
 
 
 class FinalityTracker:

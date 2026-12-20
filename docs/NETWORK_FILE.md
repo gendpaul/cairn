@@ -11,12 +11,13 @@ connect. Whoever launches a network publishes it; node operators pass it to
 {
   "network": "cairn-testnet-2",
   "genesis_message": "2027-01-15 Example Times: replace with a real headline from launch day",
+  "genesis_time": "2027-01-15T12:00:00Z",
   "chain_id": "…",
   "block_interval": 1.0,
   "alloc": [
     ["crn1qqq…", 100000000000, 1000000],
     ["crn1qqq…", 0, 1000000],
-    ["crn1qqq…", 0, 100000000000000, {"amount": 100000000000000, "cliff": 31557600, "end": 126230400}]
+    ["crn1qqq…", 0, 100000000000000, {"amount": 100000000000000, "cliff": "2028-01-15T12:00:00Z", "end": "2031-01-15T12:00:00Z"}]
   ],
   "admission": {
     "epoch": 100, "delay": 2, "min_bond": 100000000000, "max_validators": 100, "unbond_delay": 300
@@ -35,8 +36,9 @@ connect. Whoever launches a network publishes it; node operators pass it to
 |---|---|
 | `network` | the network's name: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` or `-`, starting with a letter or digit. Nodes on different names cannot connect (it is part of the TLS setup and of every connection greeting). It enters the chain ID |
 | `genesis_message` | required: one line of printable ASCII text, at most 256 characters, unique to this launch. It enters the chain ID and is recorded in the starting state, like the newspaper headline in Bitcoin's first block. Use the launch date and a headline from that day |
+| `genesis_time` | required: when the chain starts, as Unix seconds or a UTC date written `YYYY-MM-DDTHH:MM:SSZ`. Block 1's time must be after it, and stake locks cannot start before it. It enters the chain ID, like the timestamp in Bitcoin's first block. Set it to the planned launch moment; blocks follow the validators' clocks from then on ([Block times](NODE.md#block-times)) |
 | `chain_id` | the ID the file produces ([below](#the-chain-id)). Required: `init` refuses a file without it, or one whose contents produce a different ID |
-| `block_interval` | target seconds between blocks |
+| `block_interval` | target seconds between blocks (a pace honest validators keep, not a chain rule) |
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
 | `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults), which are test-network values; [Main network parameters](MAINNET_PARAMETERS.md) proposes a main network's) |
 | `consensus_keys` | optional: `{account: consensus key address}` for starting validators, so their nodes never hold account keys ([details](VALIDATOR.md#genesis-validators)). It changes the chain ID |
@@ -46,23 +48,28 @@ connect. Whoever launches a network publishes it; node operators pass it to
 ### Stake locks
 
 The optional fourth element of an `alloc` entry locks that account's starting stake:
-`{"amount": pebbles, "cliff": height, "end": height}`. Nothing is released through the `cliff`
-height; from there to `end` the lock releases evenly per block; from `end` on, nothing is
-locked. See [Becoming a validator](VALIDATOR.md#locked-stake) for what a lock does and does
-not restrict. The amount cannot exceed the account's starting stake.
+`{"amount": pebbles, "cliff": date, "end": date}`. Each date is Unix seconds or a UTC date
+written `YYYY-MM-DDTHH:MM:SSZ`. Nothing is released until the `cliff` date; from there to `end`
+the lock releases evenly per second; from `end` on, nothing is locked. See
+[Becoming a validator](VALIDATOR.md#locked-stake) for what a lock does and does not restrict.
+The amount cannot exceed the account's starting stake. `cliff` cannot be before `genesis_time`,
+and `end` cannot be before `cliff`.
 
-Heights, not dates, define a lock. To turn years into heights, divide by the network's
-`block_interval`: one year (365.25 days) is 31,557,600 seconds, so at one block per second a
-1-year cliff is height 31,557,600 and a 4-year end is height 126,230,400 (1 year locked, then
-released over 3 years). The real time depends on how fast blocks come. `block_interval` is the
-pace honest validators keep, not a chain rule: blocks carry no timestamp. If blocks run slower,
-a lock lasts longer; validators holding most of the stake could produce blocks faster and
-shorten it.
+The chain judges a lock by its **median time past**: the median of the times of the last 11
+blocks ([Block times](NODE.md#block-times)), taken at the block before the one holding the
+unbond. This is how Bitcoin judges time locks (BIP113). Producing blocks faster does not move
+this time faster than the clock, so validators holding most of the stake cannot shorten a lock
+that way. A proposer can set a block's time up to two hours ahead of the other nodes' clocks,
+and not further, so a lock can end at most about two hours early. In the example, a 1-year
+cliff and a 4-year end: 1 year locked, then released over 3 years.
 
 Rules checked when the file is loaded:
 
 - `genesis_message` must be present and not blank. A file with the old `tag` field is
   refused (see [Upgrading: chain id v2](NODE.md#upgrading-chain-id-v2)).
+- `genesis_time` must be present: Unix seconds or a valid `YYYY-MM-DDTHH:MM:SSZ` date (see
+  [Upgrading: block timestamps](NODE.md#upgrading-block-timestamps)). Lock dates use the same
+  forms.
 - Every address (in `alloc` and the seeds' `id`) must be a valid checksummed address; a typo
   is refused, with the reason.
 - Every address must be an ML-DSA-44 address, the one signature scheme the chain accepts (see
@@ -81,8 +88,8 @@ Rules checked when the file is loaded:
 
 The chain ID is the SHA-256 hash of four things: the version `cairn-chain-v2`, the network
 name, the genesis message, and the root of the starting state. The starting state commits
-to every balance, stake, lock, admission parameter, genesis consensus key and the first
-validator set. Votes,
+to every balance, stake, lock, admission parameter, genesis consensus key, the genesis time
+and the first validator set. Votes,
 proposals and transactions are signed over the chain ID, so nothing signed for one network
 counts on another.
 

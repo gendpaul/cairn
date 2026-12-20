@@ -51,6 +51,7 @@ from __future__ import annotations
 import asyncio, getpass, json, os, re, shutil, signal, sys, tempfile, time
 
 from . import admission as adm
+from . import blocktime as BT
 from . import checkpoints as CP
 from . import diskguard as DG
 from . import transport as T
@@ -119,6 +120,15 @@ def load_network(path) -> dict:
         raise NodeError(f"network file: {e}")
     if "chain_id" in n and not (isinstance(n["chain_id"], str) and re.fullmatch(r"[0-9a-f]{16,128}", n["chain_id"])):
         raise NodeError("network file: chain_id must be the lowercase hex printed by `network-id`")
+    # block timestamps (proto.blocktime): block 1's time must be after the genesis time, and stake locks
+    # are dates from it on. Like Bitcoin's genesis block, every network states when it starts.
+    if "genesis_time" not in n:
+        raise NodeError("network file lacks 'genesis_time': when the chain starts, as Unix seconds or a UTC date "
+                        "written YYYY-MM-DDTHH:MM:SSZ (see NETWORK_FILE.md). It enters the chain id")
+    try:
+        gtime = BT.parse_time(n["genesis_time"], "genesis_time")
+    except ValueError as e:
+        raise NodeError(f"network file: {e}")
     try:
         AdmissionParams(**n["admission"]).validate()
         alloc, locks = [], []
@@ -137,10 +147,17 @@ def load_network(path) -> dict:
             if len(e) == 4:
                 lk = e[3]
                 if not isinstance(lk, dict) or set(lk) != {"amount", "cliff", "end"}:
-                    raise ValueError("a lock is {\"amount\": pebbles, \"cliff\": height, \"end\": height}")
-                if not all(isinstance(lk[k], int) and not isinstance(lk[k], bool) for k in lk):
-                    raise ValueError("lock amount, cliff and end must be integers")
-                locks.append((str(e[0]), lk["amount"], lk["cliff"], lk["end"]))
+                    raise ValueError("a lock is {\"amount\": pebbles, \"cliff\": date, \"end\": date} (dates as "
+                                     "Unix seconds or YYYY-MM-DDTHH:MM:SSZ)")
+                if type(lk["amount"]) is not int or lk["amount"] <= 0:
+                    raise ValueError(f"lock of {e[0]!r}: amount must be a whole number of pebbles above 0")
+                cliff = BT.parse_time(lk["cliff"], f"lock of {e[0]!r}: cliff")
+                end = BT.parse_time(lk["end"], f"lock of {e[0]!r}: end")
+                if cliff < gtime:
+                    raise ValueError(f"lock of {e[0]!r}: cliff {BT.iso(cliff)} is before genesis_time {BT.iso(gtime)}")
+                if end < cliff:
+                    raise ValueError(f"lock of {e[0]!r}: end {BT.iso(end)} is before its cliff {BT.iso(cliff)}")
+                locks.append((str(e[0]), lk["amount"], cliff, end))
         for sd in n.get("seeds", []):
             try: s_id = parse_address(sd["id"])[0]
             except AddressError as ae: raise ValueError(f"seed id {sd.get('id')!r}: {ae}")
@@ -157,7 +174,7 @@ def load_network(path) -> dict:
         cps = CP.from_list(n.get("checkpoints", []), "checkpoints")   # V-080: node policy, not in the chain id
     except (TypeError, ValueError, KeyError) as e:
         raise NodeError(f"invalid network file: {e}")
-    n["alloc"] = alloc; n["locks"] = locks; n["checkpoints"] = cps
+    n["alloc"] = alloc; n["locks"] = locks; n["checkpoints"] = cps; n["genesis_time"] = gtime
     n.setdefault("block_interval", 1.0); n.setdefault("seeds", [])
     return n
 
@@ -169,7 +186,7 @@ def open_chain(path, net) -> Node:
     try:
         n.genesis(net["alloc"], admission=AdmissionParams(**net["admission"]), network=net["network"],
                   message=net["genesis_message"], locks=net.get("locks") or None,
-                  keys=net.get("consensus_keys") or None)
+                  keys=net.get("consensus_keys") or None, genesis_time=net["genesis_time"])
     except ValueError as e:
         n.close(); raise NodeError(f"invalid genesis in the network file: {e}")
     return n
@@ -283,6 +300,7 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     print(f"node directory : {datadir}")
     print(f"network        : {net['network']}")
     print(f"genesis message: {net['genesis_message']}")
+    print(f"genesis time   : {BT.iso(net['genesis_time'])}")
     print(f"chain id       : {cid}")
     print("                 compare it with the chain ID the network publishes (its website, for example)")
     for h, bid in sorted(merged_checkpoints(net, {}, own_cps).items()):
@@ -439,10 +457,14 @@ def key_status(cv, nd) -> dict:
 
 
 def _status(cv, nd, me, net, t0) -> dict:
-    h = nd.height()
+    h = nd.height(); bt, mtp = nd.block_time(), nd.median_time_past()
     return {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "t": time.time(), "pid": os.getpid(),
             "network": net["network"], "chain_id": _cid(nd), "node": cv.ident, "software": SOFTWARE_VERSION,
             "height": h, "finalized": nd.finalized_height(), "best_peer_height": cv._max_peer_h,
+            # proto.blocktime: the newest block's time and the median time past (what locks are judged by)
+            "block_time": bt, "block_time_utc": BT.iso(bt) if bt is not None else None,
+            "median_time_past": mtp, "median_time_past_utc": BT.iso(mtp) if mtp is not None else None,
+            "future_deferred": cv.stats.get("future_deferred", 0),
             "syncing": bool(getattr(cv, "syncing", False)), "peers": len(cv.peers),
             "inbound": sum(1 for (_w, q) in list(cv.peers.values()) if getattr(q, "inbound", False)),
             "validator": me in cv.stakes, "validators": len(cv.stakes),
@@ -587,7 +609,8 @@ def cmd_status(datadir):
     age = time.time() - st.get("t", 0)
     running = not st.get("stopped") and age < 3 * STATUS_EVERY
     print(f"state          : {'RUNNING' if running else 'NOT RUNNING'} (status {int(age)} s old)")
-    for k in ("network", "chain_id", "node", "software", "height", "finalized", "best_peer_height", "syncing",
+    for k in ("network", "chain_id", "node", "software", "height", "block_time_utc", "median_time_past_utc",
+              "finalized", "best_peer_height", "syncing",
               "peers", "inbound", "validator", "validators", "jailed_until", "halted", "latest_block", "history",
               "checkpoints", "checkpoint_passed", "checkpoint_next",
               "validator_account", "registered_key", "key_in_force", "key_matches"):

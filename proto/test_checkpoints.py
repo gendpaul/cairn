@@ -310,7 +310,7 @@ class TestParsing(unittest.TestCase):
 
     def _net(self, d, **extra):
         a = [k[0] for k in K]
-        net = {"network": "ckpt-test", "genesis_message": "checkpoint test 1", "block_interval": 1.0,
+        net = {"network": "ckpt-test", "genesis_message": "checkpoint test 1", "genesis_time": 1_767_225_600, "block_interval": 1.0,
                "admission": {"epoch": 20, "delay": 2, "min_bond": 100, "unbond_delay": 60, "evidence_max_age": 30},
                "alloc": [[x, 1000 * PEB, 1_000_000] for x in a]}
         net.update(extra)

@@ -69,7 +69,7 @@ class AdversaryValidator(ConsensusValidator):
     def _bad_block(self, h):
         # illegal reward (permitted + 1): honest execute_block must reject this block
         return Block(h, self.node.stored_root(), self.me,
-                     reward=self.node.policy.permitted_reward(h) + 1, txs=[])
+                     reward=self.node.policy.permitted_reward(h) + 1, txs=[], time=self.node.next_block_time())
 
     def _start_height(self):
         if self.mode != "badreward":

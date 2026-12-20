@@ -55,6 +55,7 @@ from dataclasses import dataclass, asdict
 import hashlib, re
 from . import codec
 from . import evidence as evd
+from . import blocktime as bt
 from .crypto_core import is_address, parse_address, is_consensus_suite
 
 K_CANDS = b"sys:adm:cands"      # sorted list of addresses with stake > 0
@@ -71,7 +72,7 @@ K_BIDS = b"sys:adm:bids"        # [[height, block id], ...] for the last commit_
 K_LIVE = b"sys:adm:live"        # {addr: [samples seen, samples missed]} for the current set
 K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1]
 K_BURN = b"sys:adm:burned"      # total burned by slashing
-K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end]: genesis stake lock (written at genesis only)
+K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end] (Unix seconds): genesis stake lock (written at genesis only)
 K_EXIT = b"sys:adm:exit"        # [epoch window, voting weight unbonded from the scheduled set in it] (V-085)
 K_CKEY = b"sys:adm:ckey:"       # + addr -> address of the consensus key it registered (V-094)
 K_VKEYS = b"sys:adm:vkeys"      # LEGACY: the whole key-map history in one value (V-094)
@@ -259,29 +260,38 @@ def _set_jail(state, addr, until, tomb): state._w(K_JAIL + addr.encode(), codec.
 
 # ---- genesis stake locks ----
 # A lock is part of the genesis and nothing else can create, change or remove one. It limits only
-# UNBOND: the account's stake may not fall below locked_at(height) through an unbond. It does not
+# UNBOND: the account's stake may not fall below locked_at(lock, now) through an unbond. It does not
 # limit validating, rewards (paid to the balance, unlocked), bonding more, or slashing (a burn may take
 # stake below the locked amount; the lock then simply leaves nothing to unbond until enough is released).
+# Cliff and end are TIMES (Unix seconds), and "now" is the median time past of the parent block
+# (proto.blocktime), as for Bitcoin's time-based lock times since BIP113. Block heights would let the
+# validators holding most of the stake release a lock early by producing blocks fast; the MTP cannot
+# run ahead of the honest validators' clocks by more than about two hours.
 def lock_of(state, addr):
-    """[amount, cliff, end] of addr's genesis lock, or None."""
+    """[amount, cliff, end] of addr's genesis lock (cliff and end in Unix seconds), or None."""
     return _get(state, K_LOCK + addr.encode(), None)
 
-def locked_at(lock, height: int) -> int:
-    """Stake still locked at `height`: all of it before `cliff` (and at `cliff`), none from `end` on,
-    and in between released evenly per block, rounded so the locked part is never understated."""
+def locked_at(lock, now: int) -> int:
+    """Stake still locked at time `now` (an MTP): all of it before `cliff` (and at `cliff`), none from
+    `end` on, and in between released evenly per second, rounded so the locked part is never understated."""
     if not lock: return 0
     amount, cliff, end = lock
-    if height <= cliff: return amount
-    if height >= end: return 0
+    if now <= cliff: return amount
+    if now >= end: return 0
     span = end - cliff
-    return (amount * (end - height) + span - 1) // span
+    return (amount * (end - now) + span - 1) // span
 
 def set_genesis_lock(state, addr: str, amount: int, cliff: int, end: int):
-    """Genesis only (proto.node.Node.genesis). Validated so a bad network file fails loudly."""
-    if not isinstance(amount, int) or not isinstance(cliff, int) or not isinstance(end, int):
-        raise ValueError("lock amount, cliff and end must be integers")
+    """Genesis only (proto.node.Node.genesis), after the genesis time is set. Validated so a bad
+    network file fails loudly."""
+    if not all(type(x) is int for x in (amount, cliff, end)):
+        raise ValueError("lock amount, cliff and end must be integers (cliff and end in Unix seconds)")
     if amount <= 0: raise ValueError("lock amount must be positive")
-    if not 1 <= cliff <= end: raise ValueError("lock needs 1 <= cliff <= end (block heights)")
+    g = bt.genesis_time(state)
+    if g is None: raise ValueError("stake locks need the genesis time")
+    if not g <= cliff <= end:
+        raise ValueError(f"lock needs genesis_time <= cliff <= end (dates); genesis is {bt.iso(g)}, "
+                         f"cliff {bt.iso(cliff)}, end {bt.iso(end)}")
     if lock_of(state, addr) is not None: raise ValueError(f"two locks for {addr}")
     if amount > state._get_acct(addr)["stake"]:
         raise ValueError(f"lock of {amount} exceeds the genesis stake of {addr}")
@@ -449,13 +459,16 @@ def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
     left = a["stake"] - amount
     lk = lock_of(state, frm)
     if lk is not None:
-        need = locked_at(lk, height)
+        now = bt.median_time_past(state)                 # the parent's MTP (BIP113): this block's
+        if now is None:                                  # txs run before its time joins the window
+            raise AdmissionError("stake is locked: this chain records no block times")
+        need = locked_at(lk, now)
         if left < need:
             free = max(0, a["stake"] - need)
-            when = (f"release starts after height {lk[1]}" if height <= lk[1]
-                    else f"fully released at height {lk[2]}")
-            raise AdmissionError(f"stake is locked: {need} must stay bonded at height {height} "
-                                 f"(at most {free} can be unbonded now; {when})")
+            when = (f"release starts after {bt.iso(lk[1])}" if now <= lk[1]
+                    else f"fully released at {bt.iso(lk[2])}")
+            raise AdmissionError(f"stake is locked: {need} must stay bonded at chain time {bt.iso(now)} "
+                                 f"(median time past; at most {free} can be unbonded now; {when})")
     if 0 < left < p.min_bond: raise AdmissionError("remaining stake below min_bond (unbond all or less)")
     if left and amount < p.min_bond:
         raise AdmissionError(f"unbond below min_bond ({p.min_bond}); unbond at least that, or everything")
@@ -668,7 +681,7 @@ def genesis_set(state, p: AdmissionParams, network: str, message: str) -> dict:
     selection (no entry cap: there are no incumbents) effective from height 1.
 
     The chain id (V-081) is sha256(["cairn-chain-v2", network, message, genesis state root]). The root
-    commits to the allocations, locks, parameters and first set, and the network name and genesis
+    commits to the allocations, locks, genesis time (proto.blocktime), parameters and first set, and the network name and genesis
     message are recorded in the state as well. A relaunch must use a new message (and, by convention,
     a new network name), so votes, proposals and transactions signed for the old chain do not count."""
     check_genesis_label(network, message)

@@ -38,7 +38,7 @@ BACKREF_MIN = 16                        # hex values of at least this many bytes
 # dict keys by number. APPEND ONLY: the position is the stored code.
 STATIC_KEYS = ("h", "r", "s", "b", "v", "pk", "sig", "t", "height", "parent", "proposer", "reward",
                "txs", "new_root", "commit", "evidence", "frm", "to", "amount", "nonce", "fee", "suite",
-               "kind", "exp", "a", "bid", "blk", "cert", "again")
+               "kind", "exp", "a", "bid", "blk", "cert", "again", "time")
 _KEYNUM = {k: i for i, k in enumerate(STATIC_KEYS)}
 _NK = len(STATIC_KEYS)
 

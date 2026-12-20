@@ -4,8 +4,9 @@ This is a proposal for the main network's network file. It is not yet a decision
 defaults (`proto/admission.py`) stay test-network values; a network sets its own values in its
 [network file](NETWORK_FILE.md), and the chain ID commits to them.
 
-**The owner decides** the starting allocations and stake locks, the genesis message, the
-network name, the seeds and the launch date. Nothing here proposes any of those. The minimum
+**The owner decides** the starting allocations and stake locks (whose cliff and end are dates),
+the genesis message, the network name, the seeds and the launch date (`genesis_time`). Nothing
+here proposes any of those. The minimum
 bond of 1,000 CRN is already the owner's decision.
 
 ## The values
@@ -54,6 +55,20 @@ refuses (below) with them.
 | `min_signed_bps` | 5,000 | 50 % | A validator missing more than half the window (about 5 hours down) is jailed. That frees its weight before dead validators approach the third that would stop the chain. |
 | `downtime_bps` | 0 | | Downtime burns nothing; the validator only leaves the set. A Bitcoin miner that goes offline loses nothing but the blocks it does not find. |
 | `jail_blocks` | 720 | 1 hour | Earliest `unjail` after a downtime jailing. |
+
+### Block time rules
+
+These are fixed in the code (`proto/blocktime.py`), not in the network file, and equal Bitcoin's:
+
+| Rule | Value | Why |
+|---|---|---|
+| Median time past | median of the last 11 block times | A block's time must be later than it (chain rule). Stake locks are judged by it. Bitcoin uses 11 blocks. |
+| Future limit | 7,200 s (2 hours) | A node waits for a block more than this far ahead of its clock (node rule, not a chain rule). Bitcoin uses 2 hours. |
+
+At 5 s blocks the median time past trails the clock by about 30 seconds. A proposer can push it
+at most 2 hours ahead of the honest validators' clocks, which bounds how early a dated lock can
+end. The windows above stay in blocks: they protect consensus, which runs per block, as Bitcoin
+counts coinbase maturity in blocks (100).
 
 ### Comparison
 

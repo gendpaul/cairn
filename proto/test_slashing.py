@@ -67,7 +67,8 @@ class Chain:
         h = self.n.height() + 1
         prop = next(a for a in sorted(self.n.validator_set_at(h)) if a in self.up)
         return Block(h, self.n.stored_root(), prop, self.n.policy.permitted_reward(h), list(txs),
-                     commit=self.commit(h) if commit is None else commit, evidence=list(ev))
+                     commit=self.commit(h) if commit is None else commit, evidence=list(ev),
+                     time=self.n.next_block_time())
     def step(self, txs=(), ev=(), k=1):
         for i in range(k):
             b = self.block(txs if not i else (), ev if not i else ())
@@ -399,7 +400,7 @@ class TestMessages(unittest.TestCase):
 
     def _prop(self, cv, k, r=0, body=None, sign=None, **over):
         h = cv.node.height() + 1
-        b = body or Block(h, cv.node.stored_root(), k[0], cv.node.policy.permitted_reward(h))
+        b = body or Block(h, cv.node.stored_root(), k[0], cv.node.policy.permitted_reward(h), time=cv.node.next_block_time())
         bid = block_id(b)
         m = {"t": "prop", "r": r, "bid": bid, "blk": block_to_dict(b), "v": k[0], "vr": -1, "pk": k[1].hex(),
              "sig": reg.sign(SUITE, "vote", (sign or k)[2], proposal_bytes(h, r, bid, -1, cv.chain)).hex()}

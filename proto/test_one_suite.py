@@ -61,7 +61,8 @@ def _tx(n, k, to, amount=5, kind="transfer", fee=0):
 
 def _block(n, txs):
     h = n.height() + 1
-    return Block(h, n.stored_root(), sorted(n.validator_set_at(h))[0], n.policy.permitted_reward(h), txs)
+    return Block(h, n.stored_root(), sorted(n.validator_set_at(h))[0], n.policy.permitted_reward(h), txs,
+                 time=n.next_block_time())
 
 
 class _State:
@@ -170,7 +171,7 @@ class TestSchemeCheck(unittest.TestCase):
 
 class TestFiles(unittest.TestCase):
     def _net(self, d, net):
-        net.update(network="suite-test", genesis_message="one suite test 1", admission={"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100})
+        net.update(network="suite-test", genesis_message="one suite test 1", genesis_time=1_767_225_600, admission={"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100})
         p = os.path.join(d, "n.json")
         with open(p, "w") as f: json.dump(net, f)
         return p

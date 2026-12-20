@@ -68,7 +68,7 @@ def make_chain(d, addr, admission=P):
 def step(n, txs=(), up=None):
     h = n.height() + 1
     prop = sorted(a for a in n.validator_set_at(h) if up is None or a in up)[0]
-    n.apply_block(Block(h, n.stored_root(), prop, n.policy.permitted_reward(h), list(txs)))
+    n.apply_block(Block(h, n.stored_root(), prop, n.policy.permitted_reward(h), list(txs), time=n.next_block_time()))
 
 
 class TestStakeCommands(unittest.TestCase):

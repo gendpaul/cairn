@@ -80,7 +80,11 @@ def incremental_sync(node, items, vset_by_height, reg, ids=None, certs=None) -> 
     V-080: a block at one of the node's trusted checkpoints (node.checkpoints) with another id raises
     CheckpointConflict; so does the checkpoint's own block when it does not follow from the node's
     state (raised by Node.check_block). Blocks applied before it stay applied (and are listed in
-    `ids` and `certs`)."""
+    `ids` and `certs`).
+
+    proto.blocktime: a certified block more than two hours ahead of the node's clock raises
+    BlockFromFuture the same way (blocks before it stay applied). It is not invalid: the caller retries
+    it later, without blaming the sender, and it applies once the clock reaches its time - 7200 s."""
     cps = getattr(node, "checkpoints", None) or {}
     applied = 0
     # one durable commit for the whole run instead of one per block; each block still applies

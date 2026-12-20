@@ -177,7 +177,8 @@ def _tx(n, k, kind, amount, nonce, to=None):
 
 def _block(n, txs=()):
     h = n.height() + 1
-    return Block(h, n.stored_root(), sorted(n.validator_set_at(h))[0], n.policy.permitted_reward(h), list(txs))
+    return Block(h, n.stored_root(), sorted(n.validator_set_at(h))[0], n.policy.permitted_reward(h), list(txs),
+                 time=n.next_block_time())
 
 
 class TestNodeHistory(unittest.TestCase):
@@ -240,7 +241,7 @@ class TestNodeHistory(unittest.TestCase):
             for i in range(12):
                 b = _block(n, [_tx(n, u, "bond", 150, n.state.nonce(u[0]) + 1)] if i == 0 else ())
                 n.apply_block(b)
-                m.apply_block(Block(b.height, b.parent_root, b.proposer, b.reward, b.txs))
+                m.apply_block(Block(b.height, b.parent_root, b.proposer, b.reward, b.txs, time=b.time))
                 self.assertEqual(m.stored_root(), n.stored_root())
             self.assertGreater(len(n.set_history()), len(hist), "a set change after the snapshot")
             self.assertEqual(m.set_history(), [e for e in n.set_history() if e[0] >= m.set_history()[0][0]])

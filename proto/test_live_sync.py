@@ -66,7 +66,7 @@ def _build_chain(d, vals, n_blocks, policy, cert_signers=None, transition=None):
         blk = Block(h, src.stored_root(), prop, policy.permitted_reward(h), [])
         bid = block_id(blk)                         # computed PRE-apply (new_root empty)
         blk_dict = {"height": blk.height, "parent": blk.parent_root.hex(), "proposer": blk.proposer,
-                    "reward": blk.reward, "txs": [], "new_root": ""}
+                    "reward": blk.reward, "txs": [], "new_root": "", "time": blk.time}
         # choose the signer set active at this height
         if transition is not None and h >= transition[0]:
             hs = transition[1]
@@ -201,7 +201,7 @@ class TestValidatorSetTransitionSync(unittest.TestCase):
             blk = Block(h, src.stored_root(), prop, policy.permitted_reward(h), [])
             bid = block_id(blk)
             blk_dict = {"height": h, "parent": blk.parent_root.hex(), "proposer": prop,
-                        "reward": blk.reward, "txs": [], "new_root": ""}
+                        "reward": blk.reward, "txs": [], "new_root": "", "time": blk.time}
             signers = setA if h < K else setA        # WRONG: old set signs post-transition too
             src.apply_block(blk)
             cs.put(h, bid, blk_dict, _precommit_cert(h, bid, signers))

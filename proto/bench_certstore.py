@@ -54,7 +54,7 @@ def run(n_val, n_blocks, d):
                 for a, pk, sk in vals]
         t_sign += time.perf_counter() - t0
         blk = {"height": h, "parent": os.urandom(32).hex(), "proposer": vals[h % n_val][0],
-               "reward": 0, "txs": [], "new_root": ""}
+               "reward": 0, "txs": [], "new_root": "", "time": 1_767_225_600 + h}
         if h % COMMIT_EVERY == 0 and h - 2 in certs:
             blk["commit"] = certs[h - 2]
         certs[h] = cert; certs.pop(h - 3, None)

@@ -100,14 +100,49 @@ later starts keep it.
 python -m proto.cairn_node status ~/cairn-node
 ```
 
-shows whether it is running, its height and finalized height, the best height seen among
-peers, whether it is catching up, its peers, and whether it is a validator. For a validator it
+shows whether it is running, its height and finalized height, the time of its newest block and
+the chain's median time past (`block_time_utc`, `median_time_past_utc`; [below](#block-times)),
+the best height seen among peers, whether it is catching up, its peers, and whether it is a
+validator. For a validator it
 also shows the account (`validator_account`), the key the chain has registered for it
 (`registered_key`), the key that signs at the next height (`key_in_force`), and whether the
 registered key is this node's (`key_matches`). It also shows `latest_block` (the newest
 finalized block it holds, as `HEIGHT:BLOCKID`), the checkpoints in force, the newest one the
 node has passed, and the weak-subjectivity check (below). The node updates `status.json` in its
 folder every 5 seconds.
+
+## Block times
+
+Every block carries a time: whole seconds since 1970 (Unix time, UTC), set by its proposer
+from its clock. Two rules apply, the same as Bitcoin's:
+
+- **Chain rule:** a block's time must be later than the **median time past**, the median of the
+  times of the 11 blocks before it (fewer near the start, counting the network file's
+  `genesis_time`). Every node checks this the same way. Times need not increase from one block
+  to the next, but the median only moves forward.
+- **Node rule:** a node does not accept a block whose time is more than 2 hours (7,200 seconds)
+  ahead of its own clock. Such a block is not invalid, only early: a validator votes against it
+  as a proposal, and a node that receives it already finalized waits and tries again (at least
+  every 30 seconds) until its clock is within 2 hours of it. It does not blame the peer that
+  sent it. `status.json` counts these waits in `future_deferred`, and the log says `WAITING`.
+
+Stake locks are judged by the median time past ([Network files](NETWORK_FILE.md#stake-locks)).
+Fast blocks do not move it faster than the clock: with times that only creep forward, the
+median gains about one second per six blocks, and a proposer cannot go more than 2 hours past
+the other validators' clocks. Validators holding more than two thirds of the stake could
+finalize blocks with later times anyway; honest nodes then stop at the first such block and
+wait for their clocks to reach it, so those blocks do not take effect early for anyone who runs
+an honest node.
+
+**Keep your clock right.** Run NTP (on Linux, `systemd-timesyncd` or `chrony`; check with
+`timedatectl`). A clock that runs behind by more than 2 hours makes your node wait at the first
+block it sees as early, and a validator whose clock is behind votes against honest proposals.
+A clock that runs ahead makes a validator propose blocks that others refuse until their clocks
+catch up.
+
+Heights still measure the security windows: `unbond_delay`, `evidence_max_age`, `jail_blocks`,
+the epoch and a transaction's `exp`. Like Bitcoin's coinbase maturity (100 blocks), these count
+blocks because they protect consensus, which happens per block, not per second.
 
 ## Checkpoints and the weak-subjectivity period
 
@@ -531,6 +566,24 @@ rebuilds the same bytes when it serves history. Nodes of both versions work toge
   first (not `chain.db` or `chain.db.votes`).
 - Pruning is now the default on networks with validator admission. A node that should keep
   every block needs `"archive": true` in its `config.json` before it starts with this version.
+
+## Upgrading: block timestamps
+
+Blocks now carry a time, and genesis stake locks are dates judged by the chain's median time
+past ([Block times](#block-times)). Before, locks were block heights, and validators holding
+most of the stake could have released a lock early by producing blocks quickly.
+
+This is a chain rule, and every network relaunches:
+
+- Blocks have a new field, `time`, covered by the block ID, so proposals and votes differ from
+  the previous version's. Old and new nodes cannot agree on any block.
+- The network file needs `genesis_time` (Unix seconds or `YYYY-MM-DDTHH:MM:SSZ`), and lock
+  `cliff` and `end` are now dates. A file without `genesis_time` is refused with a message that
+  names [Network files](NETWORK_FILE.md). The genesis time enters the starting state, so the
+  chain ID changes: compute it again with `network-id` and publish the new file and ID.
+- Start every node from a fresh directory. The new software refuses to open a chain database
+  made before block times, with a message that names this section.
+- Before starting, make sure every validator's clock is right (NTP).
 
 ## What a node does not do yet
 

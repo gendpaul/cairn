@@ -143,6 +143,14 @@ python -m proto.wallet unjail my-wallet.json ~/cairn-validator <fee>
 
 and you become a candidate again.
 
+### Keep your clock right
+
+Your node stamps each block it proposes with its clock, and refuses blocks more than 2 hours
+ahead of it ([Block times](NODE.md#block-times)). Run NTP (`timedatectl` on Linux shows
+whether the clock is synchronized). A validator whose clock is behind by more than 2 hours
+votes against honest proposals and stalls while it waits for them; one whose clock is ahead
+proposes blocks the other validators refuse until their clocks catch up, and loses those slots.
+
 ### Penalties
 
 **Double signing** (signing two different blocks at the same height and round) is punished:
@@ -164,9 +172,14 @@ two validators the same consensus key all the same: one leaked key then puts bot
 A network's starting file can lock stake given at the start, for example a founder's allocation.
 The chain then refuses any unbond that would take that account's stake below the locked amount:
 
-- nothing is released before the lock's **cliff** height;
-- from there to its **end** height, the lock releases evenly block by block;
-- from the end height on, nothing is locked.
+- nothing is released before the lock's **cliff** date;
+- from there to its **end** date, the lock releases evenly second by second;
+- from the end date on, nothing is locked.
+
+The chain judges these dates by its median time past, the median time of the last 11 blocks
+([Block times](NODE.md#block-times)), as Bitcoin judges time locks. At one block per second
+it trails the clock by about six seconds. Producing blocks faster does not move it faster
+than the clock, so a lock cannot be shortened that way; at most it ends about two hours early.
 
 Everything else works as usual. Locked stake counts for validating, the validator proposes and
 is paid, and its rewards go to its ordinary balance, which is not locked. Stake bonded on top
@@ -175,7 +188,8 @@ of locked stake too, and the lock then simply leaves less to unbond.
 
 Locks exist only in the starting state. No transaction can create, change or remove one, and
 the chain ID commits to them, so a network with a different lock is a different chain.
-`stake` shows any lock on your address and how much you can unbond now.
+`stake` shows any lock on your address, its release dates (UTC), the chain's median time past,
+and how much you can unbond now.
 
 ## Leaving
 

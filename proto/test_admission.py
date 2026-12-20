@@ -60,7 +60,8 @@ def _node(d, name, admission=P):
 
 def _block(n, txs=()):
     h = n.height() + 1
-    return Block(h, n.stored_root(), sorted(n.validator_set_at(h))[0], n.policy.permitted_reward(h), list(txs))
+    return Block(h, n.stored_root(), sorted(n.validator_set_at(h))[0], n.policy.permitted_reward(h), list(txs),
+                 time=n.next_block_time())
 
 
 def _advance(n, k=1, txs=()):
@@ -310,7 +311,7 @@ class TestAdmissionRules(unittest.TestCase):
             for h in range(1, 14):
                 blk = _block(a, plan.get(h, []))
                 a.apply_block(blk)
-                b.apply_block(Block(blk.height, blk.parent_root, blk.proposer, blk.reward, blk.txs))
+                b.apply_block(Block(blk.height, blk.parent_root, blk.proposer, blk.reward, blk.txs, time=blk.time))
                 self.assertEqual(a.state.root(), b.state.root())
             self.assertEqual(a._meta("vset_transitions"), b._meta("vset_transitions"))
             hist = a._meta("vset_transitions"); a.db.close()
@@ -392,7 +393,8 @@ class TestWithdrawalQueue(unittest.TestCase):
             def blockof(txs):                                    # proposer: always a genesis validator, so
                 h = n.height() + 1                               # rewards and fees never reach the model's accounts
                 prop = min(a for a in n.validator_set_at(h) if a in gv)
-                return Block(h, n.stored_root(), prop, n.policy.permitted_reward(h), list(txs))
+                return Block(h, n.stored_root(), prop, n.policy.permitted_reward(h), list(txs),
+                             time=n.next_block_time())
             model_q = []; model_stake = {a[0]: 10_000 for a in accts}; model_bal = {a[0]: n.state.balance(a[0]) for a in accts}
             for _ in range(150):
                 h = n.height() + 1; txs = []
@@ -539,7 +541,7 @@ class TestSyncAcrossOnChainTransition(unittest.TestCase):
             items = []
             for h in range(1, 11):
                 blk = _block(src, plan.get(h, []))
-                pre = Block(blk.height, blk.parent_root, blk.proposer, blk.reward, blk.txs)
+                pre = Block(blk.height, blk.parent_root, blk.proposer, blk.reward, blk.txs, time=blk.time)
                 bid = block_id(pre)
                 items.append((pre, self._cert(h, bid, list(src.validator_set_at(h)), src.chain_id)))
                 src.apply_block(blk)

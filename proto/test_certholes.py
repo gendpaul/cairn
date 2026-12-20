@@ -104,7 +104,7 @@ class TestFillIsVerified(unittest.TestCase):
                 cvs = [ConsensusValidator(_node(os.path.join(d, f"{i}.db")), *k, dict(ST), "127.0.0.1", 0, [], reg)
                        for i, k in enumerate(K)]
                 v = cvs[0]
-                blk = Block(1, v.node.stored_root(), K[1][0], v.node.policy.permitted_reward(1))
+                blk = Block(1, v.node.stored_root(), K[1][0], v.node.policy.permitted_reward(1), time=v.node.next_block_time())
                 bd = block_to_dict(blk); bid = block_id(blk)
                 for cv in cvs: cv.node.apply_block(block_from_dict(dict(bd)), final=True)
                 good = [cv._vote_msg(1, 0, PRECOMMIT, bid) for cv in cvs[1:]]

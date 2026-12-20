@@ -511,8 +511,8 @@ def stake_summary(st, ch) -> str:
     if lk:
         free = max(0, ch["stake"] - lk["locked_now"])
         lines.append(f"Locked: {format_crn(lk['locked_now'])} of a starting lock of {format_crn(lk['amount'])}. Nothing is "
-                     f"released until after block {lk['cliff']:,}; all of it by block {lk['end']:,}. "
-                     f"You can unstake {format_crn(free)} now.")
+                     f"released until after {lk.get('cliff_utc', lk['cliff'])}; all of it by {lk.get('end_utc', lk['end'])} "
+                     f"(UTC, by the chain's clock). You can unstake {format_crn(free)} now.")
     for rel, amt in st.get("unbonding", []):
         lines.append(f"Unstaking {format_crn(amt)}: back in your balance at block {rel:,}.")
     return "\n".join(lines)

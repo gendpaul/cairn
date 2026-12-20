@@ -99,7 +99,8 @@ class TestChainRule(unittest.TestCase):
             def attempt(to):
                 t = sign_tx(reg, Tx(u[0], to, 5, n.state.nonce(u[0]) + 1, 0, SUITE, u[1]), u[2], n.chain_id)
                 h = n.height() + 1
-                b = Block(h, n.stored_root(), sorted(n.validator_set_at(h))[0], n.policy.permitted_reward(h), [t])
+                b = Block(h, n.stored_root(), sorted(n.validator_set_at(h))[0], n.policy.permitted_reward(h), [t],
+                          time=n.next_block_time())
                 err = n.block_error(b)
                 if err is None: n.apply_block(b)
                 return err
@@ -126,7 +127,7 @@ class TestOlderFiles(unittest.TestCase):
             self.assertIn(new, r.stdout, r.stdout + r.stderr)
             self.assertEqual(WC.load_keystore(ks)["address"], new)
             # the node program: a keystore and a key file storing the old form
-            net = {"network": "addr-test", "genesis_message": "addr test", "admission": {"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100},
+            net = {"network": "addr-test", "genesis_message": "addr test", "genesis_time": 1_767_225_600, "admission": {"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100},
                    "alloc": [[new, 0, 1000]]}
             np_ = os.path.join(d, "net.json")
             with open(np_, "w") as f: json.dump(net, f)
@@ -150,7 +151,7 @@ class TestOlderFiles(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for net, why in [({"alloc": [[typo, 0, 1000]]}, "alloc address"),
                              ({"alloc": [[a, 0, 1000]], "seeds": [{"host": "203.0.113.5", "port": 7200, "id": typo}]}, "seed id")]:
-                net.update(network="addr-test", genesis_message="addr test", admission={"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100})
+                net.update(network="addr-test", genesis_message="addr test", genesis_time=1_767_225_600, admission={"epoch": 20, "delay": 2, "unbond_delay": 200, "min_bond": 100})
                 p = os.path.join(d, "n.json")
                 with open(p, "w") as f: json.dump(net, f)
                 with self.assertRaises(CN.NodeError) as e: CN.load_network(p)

@@ -43,7 +43,7 @@ def tx_to_dict(t: Tx):
 # encoders produce, lowercase hex only, and no unknown fields; anything else is a ValueError.
 _TX_REQ = frozenset(("frm", "to", "amount", "nonce", "fee", "suite", "pk", "sig"))
 _TX_KEYS = _TX_REQ | {"kind", "exp"}
-_BLK_REQ = frozenset(("height", "parent", "proposer", "reward", "txs", "new_root"))
+_BLK_REQ = frozenset(("height", "parent", "proposer", "reward", "txs", "new_root", "time"))
 _BLK_KEYS = _BLK_REQ | {"commit", "evidence"}
 U64 = (1 << 64) - 1
 _HEXCH = frozenset("0123456789abcdef")
@@ -85,7 +85,8 @@ def _tx_exp(d):
     return v
 def block_to_dict(b: Block):
     d = {"height": b.height, "parent": b.parent_root.hex(), "proposer": b.proposer,
-         "reward": b.reward, "txs": [tx_to_dict(t) for t in b.txs], "new_root": b.new_root.hex()}
+         "reward": b.reward, "txs": [tx_to_dict(t) for t in b.txs], "new_root": b.new_root.hex(),
+         "time": b.time}                         # Unix seconds (proto.blocktime); covered by the block id
     if b.commit: d["commit"] = b.commit          # V-030; absent when empty
     if b.evidence: d["evidence"] = b.evidence
     return d
@@ -97,7 +98,7 @@ def block_from_dict(d):
     return Block(wire_uint(d["height"], "block height"), wire_hex(d["parent"], "block parent", 128),
                  wire_str(d["proposer"], "block proposer"), wire_uint(d["reward"], "block reward"),
                  [tx_from_dict(t) for t in txs], wire_hex(d["new_root"], "block new_root", 128),
-                 commit, ev)
+                 commit, ev, wire_uint(d["time"], "block time"))
 
 
 class Peer:

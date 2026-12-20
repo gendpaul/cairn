@@ -435,7 +435,7 @@ class TestSmallFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for alloc in ([[K[0][0].upper(), 1, 0]], [[K[0][0], -1, 0]], [[K[0][0], 1.5, 0]], [[K[0][0], True, 0]]):
                 p = os.path.join(d, "n.json")
-                with open(p, "w") as f: json.dump({"network": "x", "genesis_message": "x", "alloc": alloc, "admission": {}}, f)
+                with open(p, "w") as f: json.dump({"network": "x", "genesis_message": "x", "genesis_time": 1_767_225_600, "alloc": alloc, "admission": {}}, f)
                 with self.assertRaises(NodeError, msg=alloc): load_network(p)
 
     def test_key_and_signature_sizes(self):                        # V-084
@@ -555,8 +555,8 @@ class TestExpiry(unittest.TestCase):                              # V-091
             with self.assertRaises(ValueError) as e: apply_tx(reg, overlay(n.state), t, 11, K[0][0])
             self.assertIn("expired", str(e.exception))
             with self.assertRaises(ValueError):                                # a block carrying it is invalid
-                execute_block(reg, overlay(n.state), Block(11, b"", K[0][0], 0, [t]), {K[0][0]})
-            execute_block(reg, overlay(n.state), Block(10, b"", K[0][0], 0, [t]), {K[0][0]})
+                execute_block(reg, overlay(n.state), Block(11, b"", K[0][0], 0, [t], time=n.next_block_time()), {K[0][0]})
+            execute_block(reg, overlay(n.state), Block(10, b"", K[0][0], 0, [t], time=n.next_block_time()), {K[0][0]})
             apply_tx(reg, overlay(n.state), self._tx(0), 10**9, K[0][0])      # 0: no limit, as before
 
     def test_signed_and_one_encoding(self):
@@ -658,12 +658,12 @@ class TestProposalBinding(unittest.TestCase):                     # V-079, V-083
             with tempfile.TemporaryDirectory() as d:
                 cv, pk = self._setup(d, 0); h = cv.node.height() + 1
                 other = next(k[0] for k in K if k[0] != pk[0])
-                bad = Block(h, cv.node.stored_root(), other, cv.node.policy.permitted_reward(h))
+                bad = Block(h, cv.node.stored_root(), other, cv.node.policy.permitted_reward(h), time=cv.node.next_block_time())
                 m = self._sign(cv, pk, bad, 0, -1)
                 await cv._on_msg(_raw(m), m)
                 self.assertEqual(cv.stats.get("prop_wrong_proposer"), 1)
                 self.assertNotIn(m["bid"], cv.blocks); self.assertEqual(cv.engine.proposals, {})
-                good = Block(h, cv.node.stored_root(), pk[0], cv.node.policy.permitted_reward(h))
+                good = Block(h, cv.node.stored_root(), pk[0], cv.node.policy.permitted_reward(h), time=cv.node.next_block_time())
                 m = self._sign(cv, pk, good, 0, -1)
                 await cv._on_msg(_raw(m), m)
                 self.assertIn(m["bid"], cv.blocks)
@@ -675,7 +675,7 @@ class TestProposalBinding(unittest.TestCase):                     # V-079, V-083
             with tempfile.TemporaryDirectory() as d:
                 cv, pk = self._setup(d, 1); h = cv.node.height() + 1
                 orig = next(k for k in K if k[0] != pk[0])       # proposed in round 0 by someone else
-                blk = Block(h, cv.node.stored_root(), orig[0], cv.node.policy.permitted_reward(h))
+                blk = Block(h, cv.node.stored_root(), orig[0], cv.node.policy.permitted_reward(h), time=cv.node.next_block_time())
                 bid = block_id(blk)
                 sigs = [strict_vote(_vote(K[i], h, 0, PREVOTE, bid, cv.chain)) for i in range(3)]
                 qc = {"h": h, "r": 0, "bh": bid, "vset": cv.engine.vset,
@@ -705,7 +705,7 @@ class TestProposalBinding(unittest.TestCase):                     # V-079, V-083
                 snd = ConsensusValidator(n2, *pk, n2.validator_set_at(1), "127.0.0.1", 0, [], reg)
                 snd._start_height(); snd.engine.outbox.clear(); h = n2.height() + 1
                 orig = next(k for k in K if k[0] != pk[0])
-                blk = Block(h, n2.stored_root(), orig[0], n2.policy.permitted_reward(h)); bid = block_id(blk)
+                blk = Block(h, n2.stored_root(), orig[0], n2.policy.permitted_reward(h), time=n2.next_block_time()); bid = block_id(blk)
                 snd.blocks[bid] = blk
                 for i in range(3):
                     snd.signed_pv[(0, K[i][0], bid)] = strict_vote(_vote(K[i], h, 0, PREVOTE, bid, snd.chain))

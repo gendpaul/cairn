@@ -46,7 +46,7 @@ def py(*a, timeout=120):
 
 
 def network(d, vaddrs, funded, ports, tag="t1"):
-    net = {"network": "cairn-node-test", "genesis_message": f"cairn node test {tag}", "block_interval": 0.3,
+    net = {"network": "cairn-node-test", "genesis_message": f"cairn node test {tag}", "genesis_time": 1_767_225_600, "block_interval": 0.3,
            "admission": ADM,
            "alloc": [[a, 1000 * PEB, W] for a in vaddrs] + [[funded, 1000 * PEB, 0]],
            "seeds": [{"host": "127.0.0.1", "port": p, "id": a} for a, p in zip(vaddrs, ports)]}
@@ -110,7 +110,7 @@ class TestFiles(unittest.TestCase):
     def test_genesis_message_required(self):                       # V-081
         with tempfile.TemporaryDirectory() as d:
             vs = [keyfile(d, f"v{i}") for i in range(4)]
-            base = {"network": "cairn-v081", "genesis_message": "2027-01-01 first launch", "admission": ADM,
+            base = {"network": "cairn-v081", "genesis_message": "2027-01-01 first launch", "genesis_time": 1_767_225_600, "admission": ADM,
                     "alloc": [[a, 1000 * PEB, W] for _p, a in vs]}
             def load(**kw):
                 net = {k: v for k, v in dict(base, **kw).items() if v is not None}
@@ -129,7 +129,9 @@ class TestFiles(unittest.TestCase):
                             ({"genesis_message": "  "}, "genesis message is required"),
                             ({"genesis_message": 7}, "genesis message is required"),
                             ({"genesis_message": "a\u202eb"}, "printable ASCII"),
-                            ({"network": "Cairn Main"}, "network name")]:
+                            ({"network": "Cairn Main"}, "network name"),
+                            ({"genesis_time": None}, "lacks 'genesis_time'"),        # block timestamps
+                            ({"genesis_time": "2026-01-01"}, "YYYY-MM-DDTHH:MM:SSZ")]:
                 with self.assertRaises(CN.NodeError, msg=kw) as e: load(**kw)
                 self.assertIn(why, str(e.exception))
 

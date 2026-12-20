@@ -6,7 +6,7 @@ crash-safe persistence (one SQLite transaction per block) and recovery/snapshots
 Also runnable as a standalone process for a file-gossip multi-node network (__main__).
 """
 from __future__ import annotations
-import sqlite3
+import sqlite3, time
 from contextlib import contextmanager
 from . import codec
 from .crypto_core import SuiteRegistry
@@ -14,11 +14,13 @@ from .txmodel import State
 from .consensus_min import Block, execute_block, proposer_for, FinalityTracker, overlay
 from . import monetary
 from . import admission as adm
+from . import blocktime as bt
 
 # V-081: library defaults for Node.genesis when a test or local tool gives no network name or genesis
 # message. A public network never uses them: proto.cairn_node requires both in the network file.
 DEV_NETWORK = "cairn-dev"
 DEV_GENESIS_MESSAGE = "Cairn development chain (library default, not a public network)"
+DEV_GENESIS_TIME = 1_767_225_600     # 2026-01-01T00:00:00Z: library default genesis time (tests, local tools)
 
 # meta key (as older software stored the whole history in one meta value) -> table holding it now
 HIST_TABLES = {"vset_transitions": "vsets", "vkey_transitions": "vkeys"}
@@ -29,6 +31,8 @@ class Node:
                  policy: monetary.Policy | None = None):
         self.path = path
         self.reg = reg or SuiteRegistry()
+        # the node's clock (Unix seconds): block-time policy (proto.blocktime). Tests replace it.
+        self.clock = time.time
         self.validators = dict(validators)
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -172,6 +176,11 @@ class Node:
             raise ValueError("this chain database was written by older software that stored the validator-set "
                              "history in one value; this software cannot run that chain. Relaunch the network "
                              "(docs/NODE.md, \"Upgrading: validator-set history storage\")")
+        if bt.recent_times(self.state) is None:
+            self.db.close()
+            raise ValueError("this chain database was written by older software, before block timestamps; "
+                             "this software cannot run that chain. Relaunch the network "
+                             "(docs/NODE.md, \"Upgrading: block timestamps\")")
 
     def set_checkpoints(self, cps: dict):
         """V-080: trusted checkpoints {height: block id}. A block at a checkpoint height with another id
@@ -194,10 +203,26 @@ class Node:
         return r[0] if r else self.state.root()
     def finalized_height(self): return self._meta("final_h", 0)
 
+    # ---- block time (proto.blocktime) ----
+    def median_time_past(self):
+        """MTP of the newest block: the next block's time must exceed it, and the next block's
+        transactions evaluate stake locks at it. None on a chain without block times."""
+        return bt.median_time_past(self.state)
+
+    def block_time(self):
+        """Time of the newest block (the genesis time at height 0), or None."""
+        r = bt.recent_times(self.state)
+        return r[-1] if r else None
+
+    def next_block_time(self) -> int:
+        """A proposer's block time: max(clock, MTP + 1). 0 on chains without admission."""
+        if self.admission is None: return 0
+        return bt.next_time(self.state, self.clock())
+
     # ---- genesis ----
     def genesis(self, allocations: list[tuple], admission: "adm.AdmissionParams | None" = None,
                 message: str | None = None, locks: list[tuple] | None = None, network: str | None = None,
-                keys: dict | None = None):
+                keys: dict | None = None, genesis_time: int | None = None):
         """`network`, `message`: the network name and genesis message (V-081). With admission, both
         enter the chain id, so a relaunch of an identical genesis with a new message is a new chain.
         An empty message is refused. Left out (None), they take DEV_NETWORK / DEV_GENESIS_MESSAGE: a
@@ -207,7 +232,10 @@ class Node:
         genesis record, and the initial set is computed from the genesis stakes, not supplied.
         `locks`: [(addr, amount, cliff, end), ...] genesis stake locks (proto.admission.locked_at);
         they need admission, enter the state (so the chain id commits to them), and cannot change.
-        `keys`: {account: consensus key address} registered at genesis (V-094); needs admission."""
+        `keys`: {account: consensus key address} registered at genesis (V-094); needs admission.
+        `genesis_time`: Unix seconds (proto.blocktime); needs admission, enters the state (so the chain
+        id covers it). Block 1's time must be after it; locks must start no earlier. Left out (None), it
+        is DEV_GENESIS_TIME, a library default; the node program requires it in the network file."""
         if self.height() != 0: return
         # V-059: genesis is recorded by _commit_block(0) (the 'root' row). A node reopened before its
         # first block already has the genesis state, policy, admission and set loaded from the database;
@@ -218,10 +246,13 @@ class Node:
             raise ValueError("stake locks need on-chain admission")
         if keys and admission is None:
             raise ValueError("consensus keys need on-chain admission")
+        if genesis_time is not None and admission is None:
+            raise ValueError("a genesis time needs on-chain admission")
         if admission is not None:                      # V-081: refuse a bad label before writing anything
             network = DEV_NETWORK if network is None else network
             message = DEV_GENESIS_MESSAGE if message is None else message
             adm.check_genesis_label(network, message)
+            bt.parse_time(DEV_GENESIS_TIME if genesis_time is None else genesis_time, "genesis_time")
         total = sum(bal + stake for _, bal, stake in allocations)
         monetary.validate_genesis_supply(total)          # V-010: genesis <= cap
         for addr, bal, stake in allocations:
@@ -239,6 +270,7 @@ class Node:
         hist = khist = None
         if admission is not None:
             admission.validate()
+            bt.set_genesis_time(self.state, DEV_GENESIS_TIME if genesis_time is None else genesis_time)
             for addr, amount, cliff, end in (locks or ()):
                 adm.set_genesis_lock(self.state, addr, amount, cliff, end)
             for addr in sorted(keys or {}):
@@ -257,7 +289,7 @@ class Node:
         """Construct the next block with the CONSENSUS-correct reward (never a chosen value)."""
         h = self.height() + 1
         return Block(h, self.stored_root(), proposer_for(h, list(self.validators)),
-                     reward=self.policy.permitted_reward(h), txs=txs or [])
+                     reward=self.policy.permitted_reward(h), txs=txs or [], time=self.next_block_time())
 
     def genesis_supply(self) -> int:
         return self._meta("genesis_supply", 0)
@@ -283,6 +315,9 @@ class Node:
                 raise CheckpointConflict(blk.height, want, bid, own=True)
         if blk.parent_root != self.stored_root():
             raise ValueError("parent root mismatch")
+        # node policy (proto.blocktime): more than two hours ahead of our clock is not valid YET. Checked
+        # before execution (cheap to retry); only blocks with a quorum behind them are retried
+        bt.check_future(blk.height, blk.time, self.clock())
         trial = overlay(self.state)
         execute_block(self.reg, trial, blk, set(self.validator_set_at(blk.height)),
                       self.policy, self.admission, bid)  # raises the rule's own error type

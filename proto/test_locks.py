@@ -1,7 +1,7 @@
 """
 proto.test_locks: genesis stake locks (a founder's stake staked and locked: nothing released before a
-cliff height, then released evenly per block until an end height), and V-059 (a node reopened at
-height 0 re-applied the genesis allocations).
+cliff date, then released evenly per second until an end date, judged by the chain's median time past;
+proto.blocktime), and V-059 (a node reopened at height 0 re-applied the genesis allocations).
 Run: python -m proto.test_locks
 
 - the release schedule: exact values, never understated, monotone, bounds;
@@ -12,7 +12,8 @@ Run: python -m proto.test_locks
   after the end;
 - a locked validator validates, proposes and is paid; its rewards are spendable;
 - slashing still burns locked stake, and the lock then leaves less to unbond;
-- a long randomized sequence keeps stake >= the locked amount at every height and every pebble counted;
+- a long randomized sequence (random block times) keeps stake >= the locked amount at every height and
+  every pebble counted;
 - the wallet shows the lock and refuses an early unbond before signing;
 - network files: locks parsed and validated; a lock changes the chain id.
 """
@@ -26,6 +27,7 @@ from .crypto_core import SuiteRegistry, address
 from .evidence import SUITE
 from .monetary import ScheduleGPolicy, PEB
 from .node import Node
+from .blocktime import iso
 from .test_admission import _held
 
 reg = SuiteRegistry()
@@ -35,14 +37,17 @@ KEYS = [(address(SUITE, pk), pk, sk) for pk, sk in (reg.get(SUITE).keygen() for 
 F = KEYS[0]                        # the founder: 10,000 staked, all of it locked
 VALS = KEYS[1:4]
 USER = KEYS[4]
-LOCK = (F[0], 10_000, 20, 60)      # nothing released through height 20; evenly over 21..59; free from 60
+GT = 1_760_000_000                 # genesis time of these chains (Unix seconds, 2025-10-09; in the past)
+CLIFF, END = GT + 2_000, GT + 6_000
+LOCK = (F[0], 10_000, CLIFF, END)  # nothing released through CLIFF; evenly per second until END; free from END
 GEN = [(F[0], 1_000 * PEB, 10_000)] + [(v[0], 1_000 * PEB, 10_000) for v in VALS] + [(USER[0], 1_000 * PEB, 0)]
 GSUP = sum(b + s for _, b, s in GEN)
 
 
-def node(d, name="c.db", locks=(LOCK,), admission=P, message=None):
+def node(d, name="c.db", locks=(LOCK,), admission=P, message=None, genesis_time=GT):
     n = Node(os.path.join(d, name), {}, reg, policy=ScheduleGPolicy(GSUP))
-    n.genesis(GEN, admission=admission, message=message, locks=list(locks) if locks is not None else None)
+    n.genesis(GEN, admission=admission, message=message, locks=list(locks) if locks is not None else None,
+              genesis_time=genesis_time if admission is not None else None)
     return n
 
 
@@ -51,14 +56,23 @@ def tx(n, k, kind, amount, fee=0, to=None):
     return sign_tx(reg, Tx(k[0], to or k[0], amount, nonce, fee, SUITE, k[1], kind=kind), k[2], n.chain_id)
 
 
-def block(n, txs=(), proposer=None):
+def block(n, txs=(), proposer=None, t=None):
+    """The next block; its time is `t`, or the smallest valid one (MTP + 1): heights alone move the
+    chain's time as little as the rules allow."""
     h = n.height() + 1
     prop = proposer or sorted(n.validator_set_at(h))[0]
-    return Block(h, n.stored_root(), prop, n.policy.permitted_reward(h), list(txs))
+    return Block(h, n.stored_root(), prop, n.policy.permitted_reward(h), list(txs),
+                 time=t if t is not None else n.median_time_past() + 1)
 
 
 def advance_to(n, h):
     while n.height() < h: n.apply_block(block(n))
+
+
+def advance_mtp(n, T):
+    """Blocks timed T until the median time past is exactly T."""
+    while n.median_time_past() < T: n.apply_block(block(n, t=T))
+    assert n.median_time_past() == T
 
 
 def try_tx(n, t):
@@ -70,7 +84,7 @@ def try_tx(n, t):
 
 class TestSchedule(unittest.TestCase):
     def test_values(self):
-        lk = [10_000, 20, 60]
+        lk = [10_000, 20, 60]                         # (times; small numbers read easily)
         self.assertEqual([adm.locked_at(lk, h) for h in (0, 1, 20)], [10_000] * 3, "nothing released through the cliff")
         self.assertEqual(adm.locked_at(lk, 21), 9_750)
         self.assertEqual(adm.locked_at(lk, 40), 5_000, "half way: half released")
@@ -95,12 +109,14 @@ class TestSchedule(unittest.TestCase):
 class TestGenesis(unittest.TestCase):
     def test_validation(self):
         with tempfile.TemporaryDirectory() as d:
-            for i, (lock, why) in enumerate([((F[0], 10_001, 20, 60), "exceeds the genesis stake"),
-                                             ((F[0], 0, 20, 60), "positive"),
-                                             ((F[0], 10, 0, 60), "cliff"),
-                                             ((F[0], 10, 61, 60), "cliff"),
-                                             ((USER[0], 1, 20, 60), "exceeds the genesis stake"),
-                                             ((F[0], 10.5, 20, 60), "integers")]):
+            for i, (lock, why) in enumerate([((F[0], 10_001, CLIFF, END), "exceeds the genesis stake"),
+                                             ((F[0], 0, CLIFF, END), "positive"),
+                                             ((F[0], 10, GT - 1, END), "genesis_time <= cliff <= end"),
+                                             ((F[0], 10, 20, 60), "genesis_time <= cliff <= end"),  # heights
+                                             ((F[0], 10, END + 1, END), "genesis_time <= cliff <= end"),
+                                             ((USER[0], 1, CLIFF, END), "exceeds the genesis stake"),
+                                             ((F[0], 10.5, CLIFF, END), "integers"),
+                                             ((F[0], 10, True, END), "integers")]):
                 with self.assertRaises(ValueError) as e: node(d, f"bad{i}.db", locks=[lock])
                 self.assertIn(why, str(e.exception))
             with self.assertRaises(ValueError) as e: node(d, "dup.db", locks=[LOCK, LOCK])
@@ -110,9 +126,10 @@ class TestGenesis(unittest.TestCase):
 
     def test_chain_id_commits_to_the_lock(self):
         with tempfile.TemporaryDirectory() as d:
-            ids = {node(d, "a.db").chain_id, node(d, "b.db", locks=[(F[0], 10_000, 20, 61)]).chain_id,
-                   node(d, "c.db", locks=[(F[0], 9_999, 20, 60)]).chain_id, node(d, "d.db", locks=()).chain_id}
-            self.assertEqual(len(ids), 4, "any change to a lock is a different chain")
+            ids = {node(d, "a.db").chain_id, node(d, "b.db", locks=[(F[0], 10_000, CLIFF, END + 1)]).chain_id,
+                   node(d, "c.db", locks=[(F[0], 9_999, CLIFF, END)]).chain_id, node(d, "d.db", locks=()).chain_id,
+                   node(d, "g.db", locks=[(F[0], 10_000, CLIFF - 1, END)]).chain_id}
+            self.assertEqual(len(ids), 5, "any change to a lock is a different chain")
             n = node(d, "e.db", locks=None)
             self.assertFalse(any(k.startswith(adm.K_LOCK) for k in n.state.t.leaves()), "no lock, no lock keys")
             self.assertEqual(n.chain_id, node(d, "f.db", locks=()).chain_id)
@@ -124,7 +141,7 @@ class TestGenesis(unittest.TestCase):
             for _ in range(2):
                 n = node(d)
                 self.assertEqual((n.height(), n.chain_id, n.stored_root(), n.state.supply()), (0, cid, root, sup))
-                self.assertEqual(adm.lock_of(n.state, F[0]), [10_000, 20, 60])
+                self.assertEqual(adm.lock_of(n.state, F[0]), [10_000, CLIFF, END])
                 self.assertEqual(n.state.balance(F[0]), 1_000 * PEB); n.close()
             n = node(d); n.apply_block(block(n)); self.assertEqual(n.height(), 1); n.close()
 
@@ -136,25 +153,28 @@ class TestUnbond(unittest.TestCase):
             self.assertIn(F[0], n.validator_set_at(1), "locked stake validates from the first block")
             err = try_tx(n, tx(n, F, "unbond", 100))
             self.assertIn("stake is locked: 10000 must stay bonded", err)
-            self.assertIn("at most 0 can be unbonded now; release starts after height 20", err)
+            self.assertIn(f"at most 0 can be unbonded now; release starts after {iso(CLIFF)}", err)
             self.assertIsNone(try_tx(n, tx(n, F, "bond", 500)), "bonding more is allowed")
             self.assertIsNone(try_tx(n, tx(n, F, "unbond", 500)), "stake above the lock is free")
             self.assertIn("stake is locked", try_tx(n, tx(n, F, "unbond", 100)))
-            advance_to(n, 19)
-            self.assertIn("stake is locked", try_tx(n, tx(n, F, "unbond", 100)), "height 20: still all locked")
-            advance_to(n, 39)                                 # next block is 40: 5,000 locked, 5,000 free
+            advance_to(n, 60)                                 # many blocks, the clock barely moves
+            self.assertLess(n.median_time_past(), CLIFF)
+            self.assertIn("stake is locked", try_tx(n, tx(n, F, "unbond", 100)), "heights release nothing")
+            advance_mtp(n, CLIFF)
+            self.assertIn("stake is locked", try_tx(n, tx(n, F, "unbond", 100)), "at the cliff: still all locked")
+            advance_mtp(n, GT + 4_000)                        # half way: 5,000 locked, 5,000 free
             self.assertIn("at most 5000 can be unbonded now", try_tx(n, tx(n, F, "unbond", 5_001)))
-            advance_to(n, 40)                                 # next block is 41: ceil(10000*19/40) = 4,750 locked
+            advance_mtp(n, GT + 4_100)                        # ceil(10000*1900/4000) = 4,750 locked
             self.assertIn("at most 5250 can be unbonded now", try_tx(n, tx(n, F, "unbond", 5_251)))
             self.assertIsNone(try_tx(n, tx(n, F, "unbond", 5_250)), "exactly the released part")
             self.assertEqual(n.state.stake(F[0]), 4_750)
-            # next block is 42: ceil(10000*18/40) = 4,500 locked, so another 250 has been released
+            advance_mtp(n, GT + 4_200)                        # ceil(10000*1800/4000) = 4,500: 250 more released
             self.assertIn("at most 250 can be unbonded now", try_tx(n, tx(n, F, "unbond", 251)))
             self.assertIsNone(try_tx(n, tx(n, F, "unbond", 250)))
             self.assertEqual(n.state.stake(F[0]), 4_500)
-            advance_to(n, 58)                                 # next block is 59: 250 locked
-            self.assertIn("fully released at height 60", try_tx(n, tx(n, F, "unbond", 4_500)))
-            advance_to(n, 59)                                 # next block is 60: everything released
+            advance_mtp(n, END - 100)                         # 250 locked
+            self.assertIn(f"fully released at {iso(END)}", try_tx(n, tx(n, F, "unbond", 4_500)))
+            advance_mtp(n, END)                               # everything released
             self.assertIsNone(try_tx(n, tx(n, F, "unbond", 4_500)))
             self.assertEqual(n.state.stake(F[0]), 0)
             bal = n.state.balance(F[0]); advance_to(n, n.height() + P.unbond_delay + 1)
@@ -190,7 +210,7 @@ class TestUnbond(unittest.TestCase):
             self.assertEqual(n.state.stake(F[0]), 9_000)
             self.assertEqual(n.state.supply(), sup - 1_000)
             self.assertIn("at most 0 can be unbonded now", try_tx(n, tx(n, F, "unbond", 100)))
-            advance_to(n, 40)                                 # next block 41: 4,750 locked of 9,000
+            advance_mtp(n, GT + 4_100)                        # 4,750 locked of 9,000
             self.assertIn("at most 4250 can be unbonded now", try_tx(n, tx(n, F, "unbond", 4_251)))
             self.assertIsNone(try_tx(n, tx(n, F, "unbond", 4_250)))
             self.assertEqual(_held(n), n.state.supply())
@@ -199,8 +219,11 @@ class TestUnbond(unittest.TestCase):
         rnd = random.Random(2026)
         with tempfile.TemporaryDirectory() as d:
             n = node(d); accepted = refused = 0
-            while n.height() < 70:
+            last = GT
+            while n.height() < 120:
                 h = n.height() + 1
+                last = max(n.median_time_past() + 1, last + rnd.choice([0, 1, 30, 100, 200, 400]))
+                blk = lambda txs=(): block(n, txs, t=last)
                 r = rnd.random()
                 if r < 0.45:
                     t = tx(n, F, "unbond", rnd.choice([100, 250, 1_000, 2_500, rnd.randint(100, 10_000)]))
@@ -209,17 +232,18 @@ class TestUnbond(unittest.TestCase):
                 else:
                     t = None
                 if t is None:
-                    n.apply_block(block(n))
+                    n.apply_block(blk())
                 else:
-                    err = try_tx(n, t)
-                    if err is None: accepted += t.kind == "unbond"
+                    b = blk([t]); err = n.block_error(b)
+                    if err is None: n.apply_block(b); accepted += t.kind == "unbond"
                     else:
-                        refused += 1; n.apply_block(block(n))
-                lock_now = adm.locked_at(adm.lock_of(n.state, F[0]), n.height())
+                        refused += 1; n.apply_block(blk())
+                lock_now = adm.locked_at(adm.lock_of(n.state, F[0]), n.median_time_past())
                 self.assertGreaterEqual(n.state.stake(F[0]), lock_now, f"height {n.height()}")
                 self.assertEqual(_held(n), n.state.supply(), f"accounting at {n.height()}")
+            self.assertGreater(n.median_time_past(), END, "the run crossed the whole schedule")
             self.assertGreater(accepted, 3); self.assertGreater(refused, 3)
-            print(f"    randomized: {accepted} unbonds accepted, {refused} refused over 70 blocks")
+            print(f"    randomized: {accepted} unbonds accepted, {refused} refused over 120 blocks")
 
 
 class TestWalletAndNetworkFile(unittest.TestCase):
@@ -232,7 +256,7 @@ class TestWalletAndNetworkFile(unittest.TestCase):
             with open(ks) as f: fa = json.load(f)["address"]
             gen = [(fa, 10 * PEB, 10_000)] + [(v[0], 10 * PEB, 10_000) for v in VALS]
             n = Node(os.path.join(d, "w.db"), {}, reg, policy=ScheduleGPolicy(sum(b + s for _, b, s in gen)))
-            n.genesis(gen, admission=P, locks=[(fa, 8_000, 20, 60)]); n.close()
+            n.genesis(gen, admission=P, locks=[(fa, 8_000, CLIFF, END)], genesis_time=GT); n.close()
             def cli(*a):
                 r = subprocess.run([sys.executable, "-m", "proto.wallet", *map(str, a)], env=env,
                                    capture_output=True, text=True, timeout=120)
@@ -241,28 +265,42 @@ class TestWalletAndNetworkFile(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertIn("locked stake   : 8,000 peb of a genesis lock of 8,000", out)
             self.assertIn("can unbond now: 2,000 peb", out)
+            self.assertIn(f"nothing released until after {iso(CLIFF)}, all released at {iso(END)}", out)
+            self.assertIn(f"median time past, now {iso(GT)}", out)
             code, out = cli("unbond", ks, os.path.join(d, "w.db"), 2_001, 0, "127.0.0.1", 9, "--plain")
             self.assertEqual(code, 1); self.assertIn("the chain would refuse this unbond: stake is locked", out)
 
     def test_network_file(self):
         with tempfile.TemporaryDirectory() as d:
             base = {"network": "lock-test", "genesis_message": "lock test", "admission": P.to_dict(),
-                    "alloc": [[a, b, s] for a, b, s in GEN]}
+                    "genesis_time": GT, "alloc": [[a, b, s] for a, b, s in GEN]}
             def write(net, name):
                 p = os.path.join(d, name)
                 with open(p, "w") as f: json.dump(net, f)
                 return p
             plain = CN.load_network(write(base, "plain.json"))
             self.assertEqual(plain["locks"], [])
-            locked = json.loads(json.dumps(base)); locked["alloc"][0].append({"amount": 10_000, "cliff": 20, "end": 60})
+            locked = json.loads(json.dumps(base)); locked["alloc"][0].append({"amount": 10_000, "cliff": CLIFF, "end": END})
             ln = CN.load_network(write(locked, "locked.json"))
             self.assertEqual(ln["locks"], [LOCK])
             self.assertNotEqual(CN.chain_id_of(ln), CN.chain_id_of(plain))
-            for bad in ({"amount": 1, "cliff": 2}, {"amount": 1.5, "cliff": 2, "end": 3}, [1, 2, 3],
-                        {"amount": True, "cliff": 2, "end": 3}):
+            dated = json.loads(json.dumps(base))           # the same lock written as UTC dates
+            dated["alloc"][0].append({"amount": 10_000, "cliff": iso(CLIFF), "end": iso(END)})
+            dn = CN.load_network(write(dated, "dated.json"))
+            self.assertEqual(dn["locks"], [LOCK]); self.assertEqual(CN.chain_id_of(dn), CN.chain_id_of(ln))
+            for bad, why in (({"amount": 1, "cliff": CLIFF}, "a lock is"),
+                             ({"amount": 1.5, "cliff": CLIFF, "end": END}, "amount"), ([1, 2, 3], "a lock is"),
+                             ({"amount": True, "cliff": CLIFF, "end": END}, "amount"),
+                             ({"amount": 1, "cliff": 20, "end": 60}, "is before genesis_time"),      # heights
+                             ({"amount": 1, "cliff": GT - 1, "end": END}, "is before genesis_time"),
+                             ({"amount": 1, "cliff": END, "end": CLIFF}, "is before its cliff"),
+                             ({"amount": 1, "cliff": "2027-13-01T00:00:00Z", "end": END}, "not a valid date"),
+                             ({"amount": 1, "cliff": "2027-01-01 00:00", "end": END}, "YYYY-MM-DDTHH:MM:SSZ"),
+                             ({"amount": 1, "cliff": CLIFF, "end": 1.5}, "Unix seconds")):
                 b = json.loads(json.dumps(base)); b["alloc"][0].append(bad)
-                with self.assertRaises(CN.NodeError): CN.load_network(write(b, "bad.json"))
-            over = json.loads(json.dumps(base)); over["alloc"][0].append({"amount": 10_001, "cliff": 20, "end": 60})
+                with self.assertRaises(CN.NodeError) as e: CN.load_network(write(b, "bad.json"))
+                self.assertIn(why, str(e.exception), bad)
+            over = json.loads(json.dumps(base)); over["alloc"][0].append({"amount": 10_001, "cliff": CLIFF, "end": END})
             with self.assertRaises(CN.NodeError) as e: CN.chain_id_of(CN.load_network(write(over, "over.json")))
             self.assertIn("exceeds the genesis stake", str(e.exception))
 
@@ -282,6 +320,8 @@ class TestLive(unittest.TestCase):
         vals = [F] + VALS
         gen = [(k[0], 1_000 * PEB, 10_000) for k in vals] + [(USER[0], 1_000 * PEB, 0)]
         NET = "cairn-lock-test"; out = {}
+        import time as _time
+        gt = int(_time.time()) - 60                      # real clocks: the lock is 10 to 30 days ahead
         with tempfile.TemporaryDirectory() as d:
             ports = free_ports(4)
 
@@ -289,7 +329,8 @@ class TestLive(unittest.TestCase):
                 cvs = []
                 for i, k in enumerate(vals):
                     n = Node(os.path.join(d, f"n{i}.db"), {}, reg, policy=ScheduleGPolicy(sum(b + s for _, b, s in gen)))
-                    n.genesis(gen, admission=LP, locks=[(F[0], 10_000, 1_000, 4_000)])
+                    n.genesis(gen, admission=LP, locks=[(F[0], 10_000, gt + 10 * 86_400, gt + 30 * 86_400)],
+                              genesis_time=gt)
                     cert, key, _ = T.generate_self_signed(f"v{i}")
                     tls = {"mode": "open", "cert": cert, "key": key, "network": NET, "allow_local_addrs": True}
                     cvs.append(ConsensusValidator(n, *k, n.validator_set_at(1), "127.0.0.1", ports[i],

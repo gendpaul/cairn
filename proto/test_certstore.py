@@ -42,7 +42,7 @@ def _cert(h, bid, signers, keys=None, rnd=0, t=False):
 def _blk(h, vals, commit=None):
     b = {"height": h, "parent": os.urandom(32).hex(), "proposer": vals[h % len(vals)][0], "reward": 7,
          "txs": [{"frm": vals[0][0], "to": vals[1][0], "amount": 5, "nonce": h, "fee": 1, "suite": SUITE,
-                  "pk": vals[0][1].hex(), "sig": os.urandom(2420).hex()}], "new_root": ""}
+                  "pk": vals[0][1].hex(), "sig": os.urandom(2420).hex()}], "new_root": "", "time": 1_767_225_600 + h}
     if commit: b["commit"] = commit
     return b
 

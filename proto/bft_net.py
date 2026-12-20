@@ -26,6 +26,7 @@ from . import peerbook as PB
 from . import pqkex as PQ
 from .evidence import wire_vote_ok, wire_prop_ok
 from .checkpoints import CheckpointConflict
+from .blocktime import BlockFromFuture
 from .certstore import minimal_quorum
 from .evidence import (SUITE, vote_bytes, proposal_bytes, qc_digest, block_id, verify_sig, strict_vote,
                        make_evidence, MAX_EVIDENCE_PER_BLOCK, signer)
@@ -804,9 +805,10 @@ class ConsensusValidator:
             if commit and e.round == 0 and self._commit_grace(e.height, commit):
                 return                                   # a late precommit is in flight: wait briefly
             evid = self._select_evidence(e.height)
+        # block time (proto.blocktime): our clock, at least the median time past + 1
         mk = lambda txs, ev: Block(e.height, self.node.stored_root(), self.me,
                                    reward=self.node.policy.permitted_reward(e.height), txs=txs,
-                                   commit=commit, evidence=ev)
+                                   commit=commit, evidence=ev, time=self.node.next_block_time())
         blk = mk(self._select_txs(), evid); bid = block_id(blk)
         if evid and not self._proposal_valid(bid, blk):  # never let bad evidence cost us the slot
             self.stats["prop_self_invalid"] = self.stats.get("prop_self_invalid", 0) + 1
@@ -863,7 +865,10 @@ class ConsensusValidator:
                 msgs = list(self.engine.outbox); self.engine.outbox.clear()
                 await self._emit_all(msgs)
                 if self.engine.decision and not self.halted and self.node.height() + 1 == self.engine.height:
+                    h0 = self.node.height()
                     await self._commit(self.engine.decision, pump=False)
+                    if self.node.height() == h0:
+                        return                           # not applied (deferred or failed): no busy loop
                     continue
                 if not self.engine.outbox: return
 
@@ -940,7 +945,17 @@ class ConsensusValidator:
         cache = self.__dict__.setdefault("_validity", {})
         r = cache.get(bid)
         if r is None:
-            err = self.node.block_error(blk)
+            try:
+                self.node.check_block(blk); err = None
+            except BlockFromFuture as ex:
+                # more than two hours ahead of our clock (proto.blocktime): prevote nil, but do not
+                # remember the verdict, since the block becomes valid as our clock advances
+                self.stats["prop_future"] = self.stats.get("prop_future", 0) + 1
+                if os.environ.get("CAIRN_DEBUG"):
+                    print(f"[{self.me[:8]}] FUTURE PROPOSAL h={blk.height} bid={bid}: {ex}", flush=True)
+                return False
+            except Exception as ex:
+                err = f"{type(ex).__name__}: {ex}"
             r = err is None
             if not r:
                 self.stats["prop_invalid"] = self.stats.get("prop_invalid", 0) + 1
@@ -1053,6 +1068,11 @@ class ConsensusValidator:
             # V-080: the validator set finalized a block our trusted checkpoint contradicts. Never apply
             # it. (Prevotes for it were already refused: Node.block_error fails on it.)
             self._checkpoint_conflict(e, None); return
+        except BlockFromFuture as e:
+            # finalized by > 2/3, but more than two hours ahead of OUR clock (proto.blocktime). Not
+            # invalid: try again when our clock gets there (catch-up sync defers the same way)
+            self._future_retry(e)
+            return
         except Exception as e:
             from .diskguard import is_storage_error
             if is_storage_error(e):
@@ -1067,6 +1087,37 @@ class ConsensusValidator:
             return
         self._start_height()                               # advance
         if pump: await self._pump_engine()
+
+    FUTURE_RETRY_MAX = 30.0      # s: longest wait before a deferred future block is tried again
+
+    def _future_retry(self, ex):
+        """A finalized block is ahead of our clock (BlockFromFuture). Keep it and retry when the clock
+        should have reached it (at most FUTURE_RETRY_MAX from now, so a clock corrected meanwhile is
+        noticed): the engine keeps its decision and the pump commits it then. Never a halt or a ban."""
+        self.stats["future_deferred"] = self.stats.get("future_deferred", 0) + 1
+        import sys
+        if self.stats["future_deferred"] % 20 == 1 or os.environ.get("CAIRN_DEBUG"):     # ~every 10 min
+            print(f"[{self.me[:8]}] WAITING: {ex}", file=sys.stderr, flush=True)
+        delay = min(self.FUTURE_RETRY_MAX, max(0.5, ex.wait + 0.5))
+        self._future_hold = (ex.height, time.monotonic() + delay)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return                                       # no running loop (unit use): the caller retries
+        t = getattr(self, "_future_timer", None)
+        if t is not None and not t.cancelled() and t.when() > loop.time():
+            return                                       # a retry is already pending
+        def fire():
+            self._future_timer = None
+            if self.running and not self.halted:
+                asyncio.ensure_future(self._pump_engine())
+                if self._max_peer_h - self.node.height() >= self.SYNC_LAG: self._request_next()
+        self._future_timer = loop.call_later(delay, fire)
+
+    def _future_held(self, h, now) -> bool:
+        """True while catch-up of height `h` and above waits for our clock (see _future_retry)."""
+        fh = getattr(self, "_future_hold", None)
+        return fh is not None and h >= fh[0] and now < fh[1]
 
     # ---------- message handling ----------
     # ---------- connection liveness (V-037) ----------
@@ -1629,7 +1680,7 @@ class ConsensusValidator:
             short = True
         else:
             short = False
-        t0 = time.perf_counter(); conflict = None
+        t0 = time.perf_counter(); conflict = None; future = None
         ids = []; certs = []
         try:
             applied = self._apply_sync_items(items, ids, certs)
@@ -1637,6 +1688,11 @@ class ConsensusValidator:
         except CheckpointConflict as ex:
             # V-080: what applied before the conflicting block stays applied (and is persisted below)
             conflict = ex; applied = max(0, self.node.height() - h0)
+        except BlockFromFuture as ex:
+            # a certified block more than two hours ahead of our clock (proto.blocktime): not invalid,
+            # not yet valid. What applied before it stays applied (and is persisted below); the rest is
+            # fetched again once our clock gets there. The sender did nothing wrong: no penalty.
+            future = ex; applied = max(0, self.node.height() - h0)
         except Exception as ex:
             from .diskguard import is_storage_error
             if is_storage_error(ex):
@@ -1681,6 +1737,11 @@ class ConsensusValidator:
         if conflict is not None:
             self._checkpoint_conflict(conflict, req["q"] if req is not None else q)
             if conflict.own: return False
+        if future is not None:
+            self._future_retry(future)
+            if req is not None:
+                self._requeue(int(items[applied]["height"]), int(items[-1]["height"]))
+            return False
         if applied < len(items):
             self.stats["sync_rejects"] += 1          # an unverifiable certificate
             if req is not None:
@@ -1969,6 +2030,8 @@ class ConsensusValidator:
         cap = self._ws_ceiling()                         # V-080: sync held at the window's edge
         if cap is not None and h >= cap:
             self.stats["ws_held"] = self.stats.get("ws_held", 0) + 1; return
+        if self._future_held(h + 1, now):                # the next block waits for our clock
+            self.stats["future_held"] = self.stats.get("future_held", 0) + 1; return
         if self._next_frm <= h: self._next_frm = h + 1
         self._todo = [[max(a, h + 1), b] for a, b in self._todo if b > h]
         sent = 0

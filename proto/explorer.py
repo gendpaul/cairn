@@ -24,6 +24,9 @@ def snapshot(node_db):
             "label": "TESTNET — tokens have no monetary value",
             "height": n.height(),
             "finalized_height": n.finalized_height(),
+            # proto.blocktime: newest block's time and the median time past (Unix seconds; None before them)
+            "block_time": n.block_time(),
+            "median_time_past": n.median_time_past(),
             "state_root": n.stored_root().hex(),
             "issued_supply_peb": issued,
             "issued_supply_CRN": issued / PEB,
@@ -49,6 +52,7 @@ async function tick(){{let d=await (await fetch('/api')).json();
 document.getElementById('root').innerHTML=`
 <div class=b><span class=k>network</span> <span class=v>${{d.network}}</span> · <span class=v>${{d.status}}</span></div>
 <div class=b><span class=k>height</span> <span class=v>${{d.height}}</span> &nbsp; <span class=k>finalized</span> <span class=v>${{d.finalized_height}}</span></div>
+<div class=b><span class=k>block time</span> <span class=v>${{d.block_time?new Date(d.block_time*1000).toISOString():'none'}}</span> &nbsp; <span class=k>median time past</span> <span class=v>${{d.median_time_past?new Date(d.median_time_past*1000).toISOString():'none'}}</span></div>
 <div class=b><span class=k>issued supply</span> <span class=v>${{d.issued_supply_CRN.toLocaleString()}} CRN</span><br><span class=w>${{d.issued_supply_note}}</span></div>
 <div class=b><span class=k>remaining (est.)</span> <span class=v>${{d.remaining_issuance_CRN_estimate.toLocaleString()}} CRN</span> / cap ${{d.cap_CRN.toLocaleString()}}<br><span class=w>${{d.remaining_note}}</span></div>
 <div class=b><span class=k>state root</span><br><code>${{d.state_root}}</code></div>`;}}

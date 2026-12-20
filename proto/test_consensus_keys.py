@@ -77,7 +77,8 @@ class Chain:
         h = self.n.height() + 1
         prop = sorted(self.n.validator_set_at(h))[0]
         return Block(h, self.n.stored_root(), prop, self.n.policy.permitted_reward(h), list(txs),
-                     commit=self.commit(h) if commit is None else commit, evidence=list(ev))
+                     commit=self.commit(h) if commit is None else commit, evidence=list(ev),
+                     time=self.n.next_block_time())
     def cert(self, b):
         bid = block_id(b)
         return [strict_vote(_proper_vote(self.n, a, b.height, 0, PRECOMMIT, bid))
@@ -372,7 +373,7 @@ class TestProcesses(unittest.TestCase):
             self.assertEqual(code, 1); self.assertIn("refusing to overwrite", out)
             if os.name == "posix":
                 self.assertEqual(os.stat(os.path.join(d, "c0.key")).st_mode & 0o777, 0o600)
-            net = {"network": "cairn-ck-test", "genesis_message": "consensus key test 1", "block_interval": 0.3,
+            net = {"network": "cairn-ck-test", "genesis_message": "consensus key test 1", "genesis_time": 1_767_225_600, "block_interval": 0.3,
                    "admission": ADM,
                    "alloc": [[a, 1000 * PEB, W] for a in accts],
                    "consensus_keys": dict(zip(accts, cks)),
