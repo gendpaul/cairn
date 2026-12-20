@@ -40,7 +40,8 @@ from . import diskguard as DG
 from . import transport as T
 from .admission import AdmissionParams
 from .bft_net import ConsensusValidator, SOFTWARE_VERSION
-from .crypto_core import SuiteRegistry, address, parse_address, address_of_record, AddressError
+from .crypto_core import (SuiteRegistry, address, parse_address, address_of_record, AddressError,
+                          is_consensus_suite)
 from .evidence import SUITE
 from .mempool import DEFAULT_MIN_FEE_PER_BYTE, suite_min_fee
 from .monetary import ScheduleGPolicy
@@ -96,8 +97,11 @@ def load_network(path) -> dict:
         alloc, locks = [], []
         for e in n["alloc"]:
             if len(e) not in (3, 4): raise ValueError("alloc entries are [address, balance, stake(, lock)]")
-            try: parse_address(e[0])
+            try: s_id = parse_address(e[0])[0]
             except AddressError as ae: raise ValueError(f"alloc address {e[0]!r}: {ae}")
+            if not is_consensus_suite(s_id):         # V-099: no key of another scheme can spend or vote
+                raise ValueError(f"alloc address {e[0]!r}: signature scheme {s_id} is not accepted on the chain "
+                                 f"(only ML-DSA-44, {SUITE}); nobody could spend these coins")
             if e[0] != e[0].lower():                 # V-082: an upper-case entry is an account no key spends
                 raise ValueError(f"alloc address {e[0]!r}: write it in small letters")
             if not all(type(v) is int and v >= 0 for v in (e[1], e[2])):
@@ -111,8 +115,10 @@ def load_network(path) -> dict:
                     raise ValueError("lock amount, cliff and end must be integers")
                 locks.append((str(e[0]), lk["amount"], lk["cliff"], lk["end"]))
         for sd in n.get("seeds", []):
-            try: parse_address(sd["id"])
+            try: s_id = parse_address(sd["id"])[0]
             except AddressError as ae: raise ValueError(f"seed id {sd.get('id')!r}: {ae}")
+            if not is_consensus_suite(s_id):         # V-099: peers authenticate with ML-DSA-44 only
+                raise ValueError(f"seed id {sd.get('id')!r}: signature scheme {s_id} is not accepted (only ML-DSA-44)")
     except (TypeError, ValueError, KeyError) as e:
         raise NodeError(f"invalid network file: {e}")
     n["alloc"] = alloc; n["locks"] = locks
@@ -167,6 +173,9 @@ def load_key(datadir):
     if not wallet.key_matches(bytes.fromhex(ks["pubkey"]), sk):          # V-093
         raise NodeError("node.keystore.json: the key does not belong to the stored public key (file altered)")
     pk = bytes.fromhex(ks["pubkey"])
+    if ks.get("suite") != SUITE:                     # V-099 (cmd_init refuses these; this is a hand-copied file)
+        raise NodeError(f"node.keystore.json: signature scheme {ks.get('suite')!r} is not accepted on the chain "
+                        f"(only ML-DSA-44, {SUITE})")
     try: return address_of_record(ks["suite"], pk, ks["address"]), pk, sk
     except AddressError: raise NodeError("node.keystore.json: the stored address does not belong to the stored key")
 
@@ -186,11 +195,14 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     if net["chain_id"] != cid:
         raise NodeError(f"the network file states chain_id {net['chain_id'][:16]}…, but its contents produce "
                         f"{cid[:16]}…: the file was altered or damaged. Get it again from the network")
+    k = _jload(key) if key else None
+    if k is not None and "enc_sk" in k and k.get("suite") != SUITE:   # V-099: validators sign with ML-DSA-44 only
+        raise NodeError(f"--key: signature scheme {k.get('suite')!r} is not accepted on the chain "
+                        f"(only ML-DSA-44, {SUITE}); create the key with `wallet new`")
     os.makedirs(datadir, exist_ok=True)
     try: os.chmod(datadir, 0o700)
     except OSError: pass
     if key:
-        k = _jload(key)
         if "enc_sk" in k:
             try: ident = address_of_record(k["suite"], bytes.fromhex(k["pubkey"]), k["address"])
             except AddressError: raise NodeError("keystore address mismatch")

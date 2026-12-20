@@ -172,7 +172,9 @@ refuses, and does not pass on, a transaction:
 - that pays less than the node's minimum fee (below);
 - that has expired (its signed "valid until" block has passed);
 - that transfers 0 CRN to someone else's address: such transfers only serve address poisoning
-  (a transfer to the sender's own address is still accepted).
+  (a transfer to the sender's own address is still accepted);
+- that is signed with a signature scheme other than ML-DSA-44, or sends to an address of another
+  scheme (a chain rule, below).
 
 ### Minimum fee
 
@@ -222,6 +224,40 @@ height is invalid. This is a chain rule. A node from before it cannot read such 
 and stops following the chain at the first block that has one. Every validator of a network
 must upgrade **before** wallets that set expiry are used on it. Transactions without expiry are
 encoded exactly as before.
+
+## Upgrading: one signature scheme
+
+The chain now accepts exactly one signature scheme, ML-DSA-44, as Bitcoin accepted only ECDSA
+until a coordinated upgrade added Schnorr signatures (BIP 340/341). Before, a transaction could
+also be signed with ML-DSA-65 or SLH-DSA, although SLH-DSA has no NIST test-vector check yet.
+Now a block is invalid if a transaction in it:
+
+- is signed with another scheme (this covers bonds and every other kind), or
+- sends coins to an address of another scheme (nobody could spend them).
+
+Nodes also refuse such transactions on arrival, before any signature work, and do not pass them
+on. Votes, proposals, evidence and node identities were already ML-DSA-44 only. Network files
+with an allocation or seed of another scheme are refused, and so is a validator key of another
+scheme. The other two schemes stay in the code for research and tests; nothing signed with them
+is accepted.
+
+This is a chain rule: every validator of a network must upgrade together. An account whose
+address uses another scheme can no longer send or bond; its coins stay where they are. Neither
+wallet ever created such addresses, but check a test network before upgrading it. On a copy of
+a node folder (or the node folder of a stopped node), run:
+
+```sh
+python -m proto.scheme_check ~/cairn-node
+```
+
+It lists every account with a balance or stake under another scheme, and exits with status 1 if
+there is one. Move such coins out with the old software before the upgrade. A chain whose
+history already holds a transaction of another scheme cannot be replayed by the new software;
+start such a test network again from a new network file.
+
+Adding a scheme later is a coordinated upgrade of its own: conformance evidence for the scheme
+first, then a release that accepts it from an agreed block height (`CONSENSUS_SUITES` in
+`proto/crypto_core.py`).
 
 ## What a node does not do yet
 

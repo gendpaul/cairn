@@ -8,7 +8,8 @@ Backend: `pqcrypto` 1.0.0, Python bindings to Rust code. Its ML-DSA is the `back
 (0.2.0); keys and signing randomness come from `getrandom` (the OS source). It is NOT PQClean (an
 earlier note said so; corrected 2026-12-19, V-095) and it has no independent audit: Cairn checks it
 against NIST ACVP vectors and the pure-Python dilithium-py (audit/pq_bench). ML-DSA-44/65 (FIPS 204) + SLH-DSA-128s
-(FIPS 205) as a conservative fallback/break-glass suite. A liboqs backend can be
+(FIPS 205) as a conservative fallback/break-glass suite. Only ML-DSA-44 is valid on the chain
+(CONSENSUS_SUITES, V-099); the other two are library code, inactive in consensus. A liboqs backend can be
 slotted behind the same SuiteSpec interface for AVX2-optimized speed on target HW.
 
 Design goals demonstrated here:
@@ -97,8 +98,29 @@ NETWORK_ID = b"cairn-proto-devnet"   # placeholder; a real genesis sets this
 PROTOCOL_VERSION = 1
 
 
+# V-099: ONE signature scheme is valid on the chain. Like Bitcoin, which for its first twelve years
+# accepted exactly one (ECDSA over secp256k1) and added Schnorr only through a coordinated upgrade with
+# a defined activation (BIP 340/341), Cairn accepts exactly ML-DSA-44 in consensus: transactions (and
+# so every account that can spend), votes, proposals, evidence and peer identities. The registry below
+# still knows ML-DSA-65 and SLH-DSA-SHA2-128s; they are library code for research, tests and a possible
+# future upgrade, and nothing signed with them is accepted by a node.
+#
+# Adding a suite later is a chain-rule change that every validator makes together (docs/NODE.md,
+# "Upgrading: one signature scheme"): it needs its own conformance evidence first (SLH-DSA has no ACVP
+# check yet, V-028), then a release that accepts it from an agreed block height, for example by making
+# the check below `suite_id == CONSENSUS_SUITE or (suite_id == NEW and height >= ACTIVATION)`.
+CONSENSUS_SUITE = 0x0001                       # ML-DSA-44 (FIPS 204)
+CONSENSUS_SUITES = frozenset({CONSENSUS_SUITE})
+
+
+def is_consensus_suite(suite_id) -> bool:
+    """True iff `suite_id` is a signature scheme the chain accepts (V-099)."""
+    return type(suite_id) is int and suite_id in CONSENSUS_SUITES
+
+
 class SuiteRegistry:
-    """Consensus-governed allowlist. Unknown/non-usable suites are rejected."""
+    """Library allowlist of the schemes this code can sign and verify with. Unknown/non-usable suites
+    are rejected. Which of them the CHAIN accepts is CONSENSUS_SUITES above (V-099), not this registry."""
     def __init__(self):
         self._suites: dict[int, SuiteSpec] = {}
         for spec in (_mldsa44(), _mldsa65(), _slhdsa128s()):

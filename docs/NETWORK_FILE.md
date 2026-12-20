@@ -55,6 +55,9 @@ Rules checked when the file is loaded:
 
 - Every address (in `alloc` and the seeds' `id`) must be a valid checksummed address; a typo
   is refused, with the reason.
+- Every address must be an ML-DSA-44 address, the one signature scheme the chain accepts (see
+  "Upgrading: one signature scheme" in [Running a node](NODE.md)). Coins allocated to another
+  scheme's address could never be spent, so such a file is refused.
 
 - `admission` is required. The node program runs only networks with on-chain validator
   admission.
