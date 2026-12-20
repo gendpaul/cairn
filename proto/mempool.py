@@ -19,6 +19,7 @@ transactions into it directly, keep working; only `admit()` applies the checks.
 from __future__ import annotations
 import hashlib, heapq, itertools, time
 from collections import OrderedDict
+from .crypto_core import is_consensus_suite, parse_address, AddressError
 
 KIND_COST_AMOUNT = ("transfer", "bond")     # kinds whose amount leaves the sender's balance
 
@@ -60,6 +61,13 @@ def suite_min_fee(reg, suite_id: int, per_byte: int) -> int:
     """The minimum fee for a transaction signed with `suite_id`, before signing (for wallets)."""
     s = reg.get(suite_id)
     return min_fee(s.pk_len, s.sig_len, per_byte)
+
+
+def _to_suite_ok(to) -> bool:
+    """False only for a well-formed address of a scheme the chain does not accept (V-099). A malformed
+    address is left to the block rules, which refuse it anyway."""
+    try: return is_consensus_suite(parse_address(to)[0])
+    except AddressError: return True
 
 
 def _stake(state, addr) -> int:
@@ -127,6 +135,9 @@ class Mempool(dict):
     def precheck(self, tx, state, height=None) -> str | None:
         """Checks that need no signature work. None, or the reason to refuse. `height`: the next block's
         height, for the expiry check (V-091)."""
+        if not is_consensus_suite(tx.suite_id): return "suite_not_accepted"   # V-099: ML-DSA-44 only
+        if getattr(tx, "kind", "transfer") == "transfer" and not _to_suite_ok(tx.to):
+            return "suite_not_accepted"                            # V-099: coins nobody could spend
         if height is not None and tx.exp and tx.exp < height: return "expired"
         cur = state.nonce(tx.frm)
         if tx.nonce <= cur: return "stale"                         # V-060: that nonce is used already

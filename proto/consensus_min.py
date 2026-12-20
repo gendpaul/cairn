@@ -16,7 +16,7 @@ import hashlib
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from . import codec
-from .crypto_core import SuiteRegistry, address, is_address
+from .crypto_core import SuiteRegistry, address, is_address, is_consensus_suite, parse_address
 from .txmodel import State
 from . import admission as adm
 from .evidence import block_id
@@ -49,6 +49,8 @@ _VERIFIED_CAP = 100_000
 
 def verify_tx(reg: SuiteRegistry, tx: Tx, chain=None) -> bool:
     if tx.kind not in adm.KINDS:
+        return False
+    if not is_consensus_suite(tx.suite_id):            # V-099: one signature scheme (ML-DSA-44) on the chain
         return False
     if address(tx.suite_id, tx.pubkey) != tx.frm:      # address must bind the pubkey
         return False
@@ -96,6 +98,10 @@ def apply_tx(reg, state: State, tx: Tx, height: int, fee_to: str, admission=None
     if tx.kind == adm.KIND_TRANSFER:
         # a transfer must name a well-formed (checksummed) address: a typo can never burn coins
         if not is_address(tx.to): raise ValueError("'to' is not a valid Cairn address")
+        if not is_consensus_suite(parse_address(tx.to)[0]):
+            # V-099: no key of another signature scheme can spend on this chain, so coins sent to such an
+            # address could not move until a coordinated upgrade; refuse them instead
+            raise ValueError("'to' uses a signature scheme this chain does not accept (only ML-DSA-44)")
         state.apply_transfer(tx.frm, tx.to, tx.amount, tx.nonce, tx.fee, fee_to)
     elif admission is None:
         raise ValueError(f"{tx.kind} transactions are not enabled on this chain")
@@ -151,6 +157,8 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
         if (tx.frm, tx.nonce) in seen:
             raise ValueError("duplicate tx in block")
         seen.add((tx.frm, tx.nonce))
+        if not is_consensus_suite(tx.suite_id):
+            raise ValueError(f"signature scheme {tx.suite_id!r} is not accepted on this chain (only ML-DSA-44)")
         if not verify_tx(reg, tx, chain):
             raise ValueError("invalid signature / address mismatch")
         apply_tx(reg, state, tx, blk.height, blk.proposer, admission)
