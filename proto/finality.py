@@ -13,6 +13,7 @@ from .bft import PRECOMMIT
 from .bft_net import vote_bytes, SUITE, block_id
 from .evidence import strict_vote
 from .p2p import block_from_dict
+from .checkpoints import CheckpointConflict
 
 
 def verify_finality_cert(height: int, bid: str, cert_votes: list, vset_stakes: dict, reg,
@@ -71,7 +72,13 @@ def incremental_sync(node, items, vset_by_height, reg, ids=None, certs=None) -> 
 
     `items`: iterable of (block, cert_votes). `vset_by_height(h)`: returns the stake map at h.
     `ids`: a list that receives (height, block_id) of each applied block, in order (the id is
-    computed once, here). `certs`: receives each applied block's canonical certificate (V-070)."""
+    computed once, here). `certs`: receives each applied block's canonical certificate (V-070).
+
+    V-080: a block at one of the node's trusted checkpoints (node.checkpoints) with another id raises
+    CheckpointConflict; so does the checkpoint's own block when it does not follow from the node's
+    state (raised by Node.check_block). Blocks applied before it stay applied (and are listed in
+    `ids` and `certs`)."""
+    cps = getattr(node, "checkpoints", None) or {}
     applied = 0
     # one durable commit for the whole run instead of one per block; each block still applies
     # whole or not at all, and what applied before a refusal or error is kept (Node.batch)
@@ -81,6 +88,11 @@ def incremental_sync(node, items, vset_by_height, reg, ids=None, certs=None) -> 
                 break                                    # must be contiguous
             vset = vset_by_height(blk.height)
             bid = block_id(blk)
+            want = cps.get(blk.height)
+            if want is not None and bid != want:
+                # V-080: a trusted checkpoint names another block here. Checked BEFORE the certificate:
+                # a conflicting block is refused (and its sender treated as hostile) whatever it carries.
+                raise CheckpointConflict(blk.height, want, bid)
             canon = canonical_cert(blk.height, bid, cert, vset, reg, getattr(node, "chain_id", None))
             if canon is None:
                 break                                    # unverified certificate -> refuse

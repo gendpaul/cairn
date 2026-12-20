@@ -23,6 +23,9 @@ connect. Whoever launches a network publishes it; node operators pass it to
   },
   "seeds": [
     {"host": "203.0.113.5", "port": 7200, "id": "crn1qqq…"}
+  ],
+  "checkpoints": [
+    [86400, "3f5a…(64 hex characters)"]
   ]
 }
 ```
@@ -36,6 +39,7 @@ connect. Whoever launches a network publishes it; node operators pass it to
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
 | `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults)) |
 | `seeds` | nodes new nodes connect to first; `id` is the node's identity, and a node refuses a seed that cannot prove it |
+| `checkpoints` | optional `[height, "block id"]` pairs that nodes treat as final: a node refuses a chain with another block at one of these heights ([Checkpoints](NODE.md#checkpoints-and-the-weak-subjectivity-period)). The block ID is 64 lowercase hex characters, as `latest_block` in a node's `status` shows it |
 
 ### Stake locks
 
@@ -66,6 +70,8 @@ Rules checked when the file is loaded:
 - The parameters must be consistent, for example `unbond_delay ≥ epoch + delay +
   evidence_max_age`, so stake cannot leave before misbehaviour can still be punished.
 - The total of balances and stakes must not exceed the 100,000,000 CRN cap.
+- Each checkpoint must be a height of 1 or more and a 64-character lowercase hex block ID, and
+  one height may not name two blocks.
 
 ## The chain ID
 
@@ -95,6 +101,10 @@ name, the message and the starting state instead.
 3. Start the first validators from it (`init --key …`, then `run`), add their addresses,
    ports and identities as `seeds`, and publish the file. Adding seeds does not change the
    chain ID.
+4. With each release, you may add a recent finalized block as a checkpoint, taken from
+   `latest_block` in your nodes' `status` (check that they agree). Adding checkpoints does not
+   change the chain ID. Checkpoints are each node's policy, not a chain rule: a node set up with
+   an older file just lacks them, and operators can add one with `--checkpoint`.
 
 Publish the chain ID through a second channel too (the website, for example), so operators
 can check they received the right file.

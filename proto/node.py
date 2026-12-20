@@ -35,6 +35,7 @@ class Node:
         self.db.commit()
         self.state = State()
         self._batch = 0                                    # > 0 inside batch(): see there
+        self.checkpoints = {}                              # V-080: {height: block id}, node policy
         self._load()
         self.finality = FinalityTracker(self.validators)
         self._explicit_policy = policy
@@ -96,6 +97,21 @@ class Node:
         if effective_height <= self.height() + 1:          # already/next active -> adopt now
             self.validators = dict(stakes)
             self.finality = FinalityTracker(self.validators)
+
+    def set_checkpoints(self, cps: dict):
+        """V-080: trusted checkpoints {height: block id}. A block at a checkpoint height with another id
+        is refused (check_block), whichever path brings it (sync, proposal, commit). Node policy: it
+        changes nothing in the chain's rules or state."""
+        self.checkpoints = dict(cps or {})
+
+    def mark_checkpoint_conflict(self, height: int, bid: str):
+        """V-080: record that this database's chain does not lead to checkpoint (height, bid). The node
+        program refuses to start on it while that checkpoint is configured (proto.cairn_node)."""
+        self._set_meta("checkpoint_conflict", [int(height), str(bid)])
+
+    def checkpoint_conflict_mark(self):
+        """[height, block id] recorded by mark_checkpoint_conflict, or None."""
+        return self._meta("checkpoint_conflict", None)
 
     def height(self): return self._meta("height", 0)
     def stored_root(self):
@@ -172,6 +188,17 @@ class Node:
         validators prevote only blocks that pass it, so a finalized block always applies."""
         if blk.height != self.height() + 1:
             raise ValueError(f"non-contiguous block {blk.height} have {self.height()}")
+        want = self.checkpoints.get(blk.height)
+        if want is not None:                         # V-080: a trusted checkpoint (node policy)
+            from .checkpoints import CheckpointConflict
+            if bid is None:
+                from .evidence import block_id
+                bid = block_id(blk)
+            if bid != want:
+                raise CheckpointConflict(blk.height, want, bid)
+            if blk.parent_root != self.stored_root():
+                # the checkpoint's own block does not follow from our state: our chain below it is false
+                raise CheckpointConflict(blk.height, want, bid, own=True)
         if blk.parent_root != self.stored_root():
             raise ValueError("parent root mismatch")
         trial = overlay(self.state)
