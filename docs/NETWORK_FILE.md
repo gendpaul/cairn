@@ -54,8 +54,10 @@ not restrict. The amount cannot exceed the account's starting stake.
 Heights, not dates, define a lock. To turn years into heights, divide by the network's
 `block_interval`: one year (365.25 days) is 31,557,600 seconds, so at one block per second a
 1-year cliff is height 31,557,600 and a 4-year end is height 126,230,400 (1 year locked, then
-released over 3 years). A height never comes faster than `block_interval` per block, so a lock
-lasts **at least** the stated time; if blocks run slower, it lasts longer.
+released over 3 years). The real time depends on how fast blocks come. `block_interval` is the
+pace honest validators keep, not a chain rule: blocks carry no timestamp. If blocks run slower,
+a lock lasts longer; validators holding most of the stake could produce blocks faster and
+shorten it.
 
 Rules checked when the file is loaded:
 
