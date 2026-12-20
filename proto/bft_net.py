@@ -215,7 +215,7 @@ class ConsensusValidator:
         # earlier than `block_interval` after that height started, and extends the round-0 timeout
         # by the same amount so non-proposers wait for it. Later rounds are not paced.
         self.block_interval = float(block_interval)
-        self._t_height_start = 0.0; self._paced_for = None
+        self._t_height_start = 0.0; self._paced_for = None; self._grace_for = None
         self._commit_t = {}                              # height -> monotonic commit time (V-045)
         # bind outbound connections to `host` as source address, so every packet a validator
         # sends is attributable to its IP (used by the kernel-level fault harness). Off by default.
@@ -739,6 +739,8 @@ class ConsensusValidator:
             commit = self._commit_record(e.height)
             if commit is None:                           # cannot build a valid block: let the round pass
                 self.stats["prop_no_commit"] = self.stats.get("prop_no_commit", 0) + 1; return
+            if commit and e.round == 0 and self._commit_grace(e.height, commit):
+                return                                   # a late precommit is in flight: wait briefly
             evid = self._select_evidence(e.height)
         mk = lambda txs, ev: Block(e.height, self.node.stored_root(), self.me,
                                    reward=self.node.policy.permitted_reward(e.height), txs=txs,
@@ -750,6 +752,30 @@ class ConsensusValidator:
             blk = mk(self._select_txs(), []); bid = block_id(blk)
         self.blocks[bid] = blk
         e.propose(bid)
+
+    COMMIT_GRACE = 0.5      # seconds after the target height committed (capped at a quarter round)
+
+    def _commit_grace(self, h, commit) -> bool:
+        """Liveness fairness. A validator that is online but slower than the quorum signs its precommit
+        after the others have moved on; at full speed (no block_interval) the record for that height may
+        be built before the precommit arrives, and an honest validator is then counted absent and can be
+        jailed. If we hold a member's PREVOTE for the target height but not its precommit, the precommit
+        is very likely in flight: defer this round-0 proposal once, until COMMIT_GRACE after the target
+        height committed. A member we heard nothing from (offline) causes no wait. Returns True if the
+        proposal was deferred (a timer proposes it later)."""
+        if self._grace_for == h: return False
+        t = adm.commit_target(h, self.node.admission)
+        start = self._t_round_start.get(t + 1)           # when height t committed (t+1 started)
+        if start is None: return False
+        wait = min(self.COMMIT_GRACE, self.round_timeout / 4) - (time.perf_counter() - start)
+        if wait <= 0: return False
+        have = {m["v"] for m in commit}; vset = self.node.validator_set_at(t)
+        if not any(s == PREVOTE and v in vset and v not in have for (v, _r, s) in self._votes.get(t, {})):
+            return False
+        self._grace_for = h
+        self.stats["commit_grace_waits"] = self.stats.get("commit_grace_waits", 0) + 1
+        asyncio.get_running_loop().call_later(wait, self._paced_propose, h)
+        return True
 
     def _paced_propose(self, h):
         e = self.engine
