@@ -1,5 +1,18 @@
 # Runtime dependencies of the release code (proto/). Versions are the ones the test suites ran with.
 cryptography==51.0.1     # TLS certificates, keystore encryption (AES-GCM)
-pqcrypto==1.0.0          # ML-DSA-44 signatures (Rust: backbone-ml-dsa 0.2.0; unaudited, see V-095)
+#
+# Signatures (ML-DSA-44) and ML-KEM-768 come from liboqs 0.17.0, a C library that pip cannot
+# install. Build it into the virtual environment once (docs/INSTALL.md has the full steps):
+#   git clone --depth 1 --branch 0.17.0 https://github.com/open-quantum-safe/liboqs.git
+#     (commit 53cad902c0e2b9104de2497c0cf2c86d1f6a2b83)
+#   cmake -S liboqs -B liboqs/build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
+#         -DOQS_DIST_BUILD=ON -DOQS_USE_OPENSSL=OFF -DOQS_ALGS_ENABLED=STD \
+#         -DOQS_BUILD_ONLY_LIB=ON -DCMAKE_INSTALL_PREFIX="$VIRTUAL_ENV"
+#   cmake --build liboqs/build --parallel 4 && cmake --install liboqs/build
+# proto/pq_backend.py loads it directly (no Python binding package) and refuses to start if it is
+# missing or older than 0.17.0.
+#
 # Tests only:
 # hypothesis
+# pqcrypto==1.0.0        # the previous signing library; proto/test_crypto_backend.py cross-checks
+#                        # liboqs against it when installed (skipped otherwise)

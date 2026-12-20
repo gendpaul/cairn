@@ -223,6 +223,28 @@ and stops following the chain at the first block that has one. Every validator o
 must upgrade **before** wallets that set expiry are used on it. Transactions without expiry are
 encoded exactly as before.
 
+## Upgrading: signing library
+
+Cairn now signs and verifies with **liboqs 0.17.0** instead of `pqcrypto` 1.0.0. Build liboqs
+once as shown in [Install](INSTALL.md); a node does not start without it.
+
+This is not a chain rule. Both libraries implement the same standard (ML-DSA-44, FIPS 204):
+keys, addresses and signatures are unchanged, and old wallet and key files open as before. The
+tests checked this both ways: 5,000 messages signed by each library verified by the other,
+secret keys made by either library signing with the other, an old wallet file unlocked and used
+by the new code, and 20,000 damaged signatures that both libraries rejected alike. So nodes can
+upgrade one at a time, in any order.
+
+Why: liboqs's ML-DSA code (mldsa-native) is written to take the same time whatever the secret key
+is. liboqs checks its portable and x86-64 ML-DSA code for secret-dependent branches with
+valgrind (its ARM64 code is written the same way but not checked). `pqcrypto`'s Rust code had
+no such evidence and no audit. This lowers the risk that a validator's key leaks through timing;
+it is not a proof that no leak exists. liboqs calls itself a research project and its ML-DSA code
+has had no full independent audit.
+
+Signing is also faster: on the test machine an ML-DSA-44 signature took about 0.07 ms instead
+of 6.5 ms, and a check about 0.03 ms instead of 0.12 ms.
+
 ## What a node does not do yet
 
 - There is no remote API: other programs read a node only through its folder.

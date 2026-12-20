@@ -4,18 +4,21 @@ proto.crypto_core — compiled PQ signature core + versioned suite registry.
 ISOLATED PROTOTYPE (Phase III). Does NOT import or modify the cairn/ package.
 Architecture-neutral: knows nothing about accounts vs UTXO.
 
-Backend: `pqcrypto` 1.0.0, Python bindings to Rust code. Its ML-DSA is the `backbone-ml-dsa` crate
-(0.2.0); keys and signing randomness come from `getrandom` (the OS source). It is NOT PQClean (an
-earlier note said so; corrected 2026-12-19, V-095) and it has no independent audit: Cairn checks it
-against NIST ACVP vectors and the pure-Python dilithium-py (audit/pq_bench). ML-DSA-44/65 (FIPS 204) + SLH-DSA-128s
-(FIPS 205) as a conservative fallback/break-glass suite. A liboqs backend can be
-slotted behind the same SuiteSpec interface for AVX2-optimized speed on target HW.
+Backend (V-018): liboqs (Open Quantum Safe) 0.17.0, C, through the small ctypes binding in
+proto/pq_backend.py. Its ML-DSA is mldsa-native; liboqs documents its portable and x86-64 code as
+"no branching on secrets", checked with valgrind. Until 2026-12-20 Cairn used `pqcrypto` 1.0.0
+(Rust backbone-ml-dsa 0.2.0: unaudited, no constant-time evidence, V-095). Both produce standard
+FIPS 204 keys and signatures and verify each other's (proto/test_crypto_backend.py), so the switch
+changes no key, address or signature format. pqcrypto is now a test-only cross-check; this module
+never imports it. Checked against NIST ACVP vectors (proto/test_crypto_backend.py). ML-DSA-44/65
+(FIPS 204) + SLH-DSA-SHA2-128s (FIPS 205) as a conservative fallback/break-glass suite, plus
+ML-KEM-768 (FIPS 203) key encapsulation (kem_* below) for transport code.
 
 Design goals demonstrated here:
   - every key/signature is tagged with a u16 suite_id (crypto-agility)
   - the registry is an ALLOWLIST: an unknown or non-ACTIVE suite is rejected
   - domain separation: a signature is bound to a context tag; cross-context replay fails
-  - verify() is normalized to return bool (pqcrypto raises on failure)
+  - verify() returns bool; it never raises on a bad signature
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -23,7 +26,14 @@ from enum import Enum
 from typing import Callable, Optional
 import hashlib
 
-from pqcrypto.sign import ml_dsa_44, ml_dsa_65, slh_dsa_sha2_128s
+from . import pq_backend
+
+# The release backend. Loading fails loudly (pq_backend.BackendUnavailable, an ImportError) if
+# liboqs is missing, older than pq_backend.LIBOQS_MIN_VERSION, or lacks ML-DSA-44: a node never
+# falls back to another signing library on its own.
+_BACKEND = pq_backend.liboqs()
+_BACKEND._sig_obj(pq_backend.ML_DSA_44)        # the consensus suite must be present at import
+BACKEND_NAME = f"liboqs {_BACKEND.version}"
 
 
 class Status(Enum):
@@ -43,6 +53,7 @@ class SuiteSpec:
     _sign: Callable
     _verify: Callable
     status: Status = Status.ACTIVE
+    backend: str = "liboqs"
 
     def keygen(self):
         return self._keygen()
@@ -54,26 +65,30 @@ class SuiteSpec:
         # V-084: exact sizes before the library sees them (a short key must never reach native code)
         if len(pk) != self.pk_len or len(sig) != self.sig_len:
             return False
-        # pqcrypto raises on invalid; normalize to bool.
+        # The backend returns bool; a library error also counts as "invalid".
         try:
-            self._verify(pk, msg, sig)
-            return True
+            return bool(self._verify(pk, msg, sig))
         except Exception:
             return False
 
 
+def _liboqs_suite(suite_id: int, name: str, alg: str) -> SuiteSpec:
+    pk_len, _, sig_len = pq_backend.SIG_SIZES[alg]
+    b = _BACKEND
+    return SuiteSpec(suite_id, name, pk_len, sig_len,
+                     lambda: b.keygen(alg),
+                     lambda sk, msg: b.sign(alg, sk, msg),
+                     lambda pk, msg, sig: b.verify(alg, pk, msg, sig),
+                     Status.ACTIVE, "liboqs")
+
 def _mldsa44():
-    return SuiteSpec(0x0001, "ML-DSA-44", ml_dsa_44.PUBLIC_KEY_SIZE, ml_dsa_44.SIGNATURE_SIZE,
-                     ml_dsa_44.keygen, ml_dsa_44.sign, ml_dsa_44.verify, Status.ACTIVE)
+    return _liboqs_suite(0x0001, "ML-DSA-44", pq_backend.ML_DSA_44)
 
 def _mldsa65():
-    return SuiteSpec(0x0002, "ML-DSA-65", ml_dsa_65.PUBLIC_KEY_SIZE, ml_dsa_65.SIGNATURE_SIZE,
-                     ml_dsa_65.keygen, ml_dsa_65.sign, ml_dsa_65.verify, Status.ACTIVE)
+    return _liboqs_suite(0x0002, "ML-DSA-65", pq_backend.ML_DSA_65)
 
 def _slhdsa128s():
-    return SuiteSpec(0x0010, "SLH-DSA-SHA2-128s", slh_dsa_sha2_128s.PUBLIC_KEY_SIZE,
-                     slh_dsa_sha2_128s.SIGNATURE_SIZE, slh_dsa_sha2_128s.keygen,
-                     slh_dsa_sha2_128s.sign, slh_dsa_sha2_128s.verify, Status.ACTIVE)
+    return _liboqs_suite(0x0010, "SLH-DSA-SHA2-128s", pq_backend.SLH_DSA_SHA2_128S)
 
 
 # Domain-separation tags: a signature is only valid under its declared context.
@@ -113,7 +128,7 @@ class SuiteRegistry:
     def set_status(self, suite_id: int, status: Status):
         s = self.get(suite_id)
         self._suites[suite_id] = SuiteSpec(s.suite_id, s.name, s.pk_len, s.sig_len,
-                                           s._keygen, s._sign, s._verify, status)
+                                           s._keygen, s._sign, s._verify, status, s.backend)
 
     def can_sign(self, suite_id: int) -> bool:
         return self.get(suite_id).status == Status.ACTIVE
@@ -151,6 +166,33 @@ class SuiteRegistry:
         # never orphaned by a suite retirement. (A RETIRED suite still cannot sign
         # or be accepted in new blocks.)
         return self.get(suite_id).verify(pk, self._domain_msg(context, suite_id, msg), sig)
+
+
+# ML-KEM-768 key encapsulation (FIPS 203), through liboqs. Not used by consensus; offered for a
+# post-quantum transport key exchange. Sizes in bytes:
+KEM_ALG = "ML-KEM-768"
+KEM_PK_LEN = 1184          # encapsulation (public) key
+KEM_SK_LEN = 2400          # decapsulation (secret) key
+KEM_CT_LEN = 1088          # ciphertext
+KEM_SS_LEN = 32            # shared secret
+
+
+def kem_keygen() -> tuple[bytes, bytes]:
+    """New ML-KEM-768 key pair: (public key 1184 B, secret key 2400 B)."""
+    return _BACKEND.kem_keygen(pq_backend.ML_KEM_768)
+
+
+def kem_encaps(pk: bytes) -> tuple[bytes, bytes]:
+    """Encapsulate to `pk`: (ciphertext 1088 B, shared secret 32 B). ValueError on a malformed
+    public key."""
+    return _BACKEND.kem_encaps(pq_backend.ML_KEM_768, pk)
+
+
+def kem_decaps(sk: bytes, ct: bytes) -> bytes:
+    """Shared secret (32 B) for ciphertext `ct`. A tampered ciphertext does NOT raise: ML-KEM
+    returns an unrelated pseudo-random secret (implicit rejection), so the two sides' keys simply
+    differ and the first authenticated message fails."""
+    return _BACKEND.kem_decaps(pq_backend.ML_KEM_768, sk, ct)
 
 
 # Versioned address: suite_id(2B) || SHA-384(pk)[:32]. pubkey hidden until spend.

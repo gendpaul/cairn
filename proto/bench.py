@@ -29,7 +29,8 @@ def main():
     print("=" * 96)
     print("CAIRN PHASE III PROTOTYPE — END-TO-END BENCHMARK")
     print(f"machine: {platform.platform()}  python {platform.python_version()} ({platform.machine()})")
-    print("backend: pqcrypto 1.0.0 (Rust, backbone-ml-dsa). An AVX2-optimised library (liboqs) may be faster.")
+    from .crypto_core import BACKEND_NAME
+    print(f"backend: {BACKEND_NAME} (proto/pq_backend.py)")
     print("=" * 96)
 
     # 1. crypto per suite
