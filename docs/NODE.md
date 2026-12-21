@@ -176,7 +176,9 @@ like the checkpoints Bitcoin releases carry. The node:
 - refuses any block at that height with another ID, and bans the peer that sent it;
 - stops (exit code 5) if the checkpoint's real block does not follow from the blocks it already
   has: it was given a false history below the checkpoint. It then refuses to start on that
-  chain. Delete `chain.db`, `chain.db.certs` and `chain.db.votes` and start again;
+  chain. Delete `chain.db` and `chain.db.certs` and start again. A validator keeps
+  `chain.db.votes`: it stops the validator signing twice, and only makes it wait until it has
+  synced past the heights it signed. (The node's own message also names `chain.db.votes`.);
 - refuses to start if its stored chain has a different block at a checkpoint height.
 
 Checkpoints come from three places, used together: the network file's `checkpoints`
@@ -353,6 +355,11 @@ requirements if they changed, and start it again. The chain and keys stay in the
 
 Read the release notes first: a change to the chain rules or the network protocol must be
 installed by every validator together, by a set time. See [Upgrades and emergencies](UPGRADES.md).
+
+Never delete `chain.db.votes` when you update, or when you go back to an earlier release: it is
+what stops a validator signing twice. A node that refuses blocks the rest of the network has
+finalized (it runs other rules) stays at its height and keeps asking for them: `status` then
+shows `height` staying behind `best_peer_height`. It does not yet say why in the log.
 
 ## Backups and moving
 

@@ -444,7 +444,7 @@ Only unbonding is restricted. Locked stake counts for voting like any other stak
 validator proposes and is paid; its rewards are spendable; penalties still apply, and a burn
 comes out of locked stake too. **A lock does not limit voting power.** Locks exist only in the
 starting state; no transaction can create, change or remove one, and the chain ID commits to
-them.
+them. Only a change of the software could, and only for those who run it (Section 14.1).
 
 ## 8. Monetary policy
 
@@ -763,7 +763,14 @@ Cairn follows Bitcoin here.
   account, reverse a transaction or change a balance. The code contains no such key, and no
   founder key has powers that other keys lack.
 - **Rules change only when the people running nodes choose to run new rules.** Anyone can propose
-  a change. It takes effect only if validators holding more than two thirds of the stake run it.
+  a change. Most changes take effect only if validators holding more than two thirds of the stake
+  run it; a change that only makes the rules stricter needs more than one third (Section 14.2).
+
+**What the protocol does not promise.** Nothing in the protocol stops a release that changes the
+issuance schedule, the cap or the genesis stake locks: validators holding more than two thirds of
+the stake can run it and finalize blocks under it. What protects a holder is their own node: it
+refuses blocks made under rules it does not run and stops following the chain. Not changing the
+schedule, the cap or the locks is the project's promise, not a rule of the protocol.
 
 **What this means at launch.** The first validators will be run by one operator, the project's
 founder, who will hold most of the stake. Until independent operators hold more than one third,
@@ -780,12 +787,16 @@ section is written down so that anyone can check what the founder does against w
 | Network protocol | the peer greeting and transport version | All nodes and wallets, together. Blocks and balances are unaffected |
 | Chain rules | what makes a block or transaction valid, rewards, penalties, validator selection | All validators, together, at an agreed activation point |
 
-**Why a chain-rule upgrade stops Cairn instead of splitting it.** A block is final only with
-precommits from more than two thirds of the stake. If validators disagree about the rules, neither
-group can reach two thirds, so the chain stops rather than splitting into two chains. Nothing that
-was finalized is lost; blocks resume once enough validators run the same rules. A node that has
-not upgraded stops following the chain at the activation point. This is the main difference from
-Bitcoin, where a disputed change can produce two chains that both keep growing.
+**Why a rule disagreement does not split Cairn.** A block is final only with precommits from more
+than two thirds of the stake, and an honest validator signs one vote per height, round and step
+whatever rules it runs, so two different blocks cannot both be finalized at one height unless
+more than a third of the stake signs twice. This is the main difference from Bitcoin, where a
+disputed change can produce two chains that both keep growing. Whether the chain stops depends on
+the change. If every block differs between the two rule sets, the chain stops unless one group
+holds more than two thirds; that group continues and the other group's nodes stop. A stricter
+rule is in force once more than a third runs it, and the chain does not stop. A looser rule
+takes effect only with more than two thirds, and the chain continues without it until then. A
+node that refuses a finalized block stays at its height; it does not yet say why.
 
 ### 14.3 How a chain-rule upgrade is done
 
@@ -799,13 +810,24 @@ is:
 3. **Release.** The release contains both the old and the new rule. The new rule applies from an
    activation time: the first block whose parent's median time past is at or after that time.
    The median time past is part of the chain state, so every node switches at exactly the same
-   block. This is Bitcoin's "flag day" method. The release is published at least two weeks before
-   activation.
+   block. This is a "flag day", as Bitcoin used for P2SH (BIP 16). The release is published at
+   least two weeks before activation. Not built yet: the code has no such switch, and every rule
+   applies to every height; the first change to a running chain must add it.
 4. **Readiness.** Validators install the release before the activation time and say so. If it is
    clear that validators holding more than two thirds of the stake will not be ready, a new
    release moves the activation time later.
 5. **Activation.** From the activation block on, the new rule applies. If less than two thirds of
-   the stake has upgraded, the chain stops at that block and resumes when enough validators have.
+   the stake has upgraded, the chain usually stops at that block and resumes when enough
+   validators have (a stricter or looser rule behaves as above).
+
+A change of the network greeting must be released so that it accepts both versions for a while:
+today a node accepts exactly one, so installing such a release early would split the network at
+once. A change that needs new state entries must make them in the activation block, under the
+chain rules; each test release so far instead refused the previous release's database, which a
+main network cannot do. Neither is built yet. If an upgrade fails before a block under the new
+rule is finalized, validators can return to the previous release, keeping their vote log. A
+validator locked on a block at the height where the chain stopped stays locked after a restart,
+so a new rule (or a return to the old one) must take effect only above that height.
 
 Not built yet: an on-chain readiness signal. Bitcoin's BIP 9 lets miners signal readiness in
 blocks, and activation waits for enough of them; Cairn relies on operators reporting readiness.
@@ -821,10 +843,13 @@ and a critical problem is handled in five steps:
    transactions cannot be finalized either, and blocks already final stay final. This halt needs
    no special key; it is validators switching off.
 3. **Fix** it privately and run the full test suite. A fix that changes a chain rule gets an
-   activation point, normally the next block after the restart.
+   activation height above the height where the chain stopped.
 4. **Release and restart.** Validators upgrade and continue from the last finalized block. Nodes
    that were offline for long use a recent checkpoint published by at least two sources that
-   agree.
+   agree. Known problem: a restarted validator remembers its lock but not the block or votes that
+   would let that block be proposed again, so if validators holding more than a third were locked
+   on an unfinalized block when every validator stopped, that height cannot be finalized after
+   the restart. It must be fixed before a main network launches.
 5. **Disclose** what happened, the fix and credit to the reporter, once most nodes have upgraded.
    Bitcoin Core handles serious bugs the same way.
 
@@ -847,16 +872,18 @@ is the same open problem Bitcoin faces with quantum computers.
 
 | Chain | Upgrades | Emergencies |
 |---|---|---|
-| Bitcoin | Written proposal (BIP); release; activation once enough miners signal readiness, or at a set date | 2010 overflow bug fixed within hours and the chain with the bad block abandoned; 2013 accidental chain split resolved within hours by miners going back to the old version; a serious 2018 bug fixed quietly in a routine release and disclosed after most nodes upgraded |
-| Ethereum | Changes scheduled for a set time, agreed on public developer calls; several independent node programs | A bug in one node program does not take down the others |
-| Cosmos chains | An on-chain vote sets an upgrade height; the chain stops there, validators swap software and restart | Fixes shared privately with validators before disclosure; validators can halt the chain by stopping |
+| Bitcoin | Written proposal (BIP); release; activation once enough miners signal readiness, or at a set date | 2010 overflow bug fixed within hours and the chain with the bad block abandoned; 2013 accidental chain split resolved within hours by miners going back to the old version; 2018 (CVE-2018-17144): an urgent release announced as a crash fix, the coin-creation part disclosed two days later |
+| Ethereum | Changes scheduled for a set time, agreed on public developer calls; several independent node programs | A bug in one node program should not stop the chain, as long as no single program runs too large a share of the validators |
+| Cosmos chains | An on-chain vote sets an upgrade height; the chain stops there, validators swap software and restart | Fixes shared privately with validators before disclosure; validators can halt the chain by agreement, as Osmosis's did in 2022 after a bug in an upgrade |
 
 Cairn takes Bitcoin's approach (no on-chain voting, no administrator powers, releases with a set
 activation point) on a chain that, like the Cosmos chains, stops rather than splits.
 
 **Release integrity.** Each release candidate is a git tag with a source archive, a SHA-256 hash
-for every source file and a record of the build environment. Not done yet: releases signed with a
-published key, and reproducible builds that anyone can check byte for byte.
+for every file of the node code and a record of the build environment. None of it is signed, so
+nobody can yet check that a release comes from the project. Not done yet: tags and hash files
+signed with a key published in advance, hashes for the Python packages, and reproducible builds
+that anyone can check byte for byte.
 
 ## 15. Status and limitations
 
@@ -889,7 +916,9 @@ published key, and reproducible builds that anyone can check byte for byte.
   validator count directly sets the cost of storage and bandwidth. The proposed limit is 100.
 - **Throughput has not been measured on a real network.** No figure is claimed.
 - **Upgrades depend on people.** There is no on-chain readiness signal, releases are not yet
-  signed with a published key, and builds are not yet reproducible.
+  signed with a published key, and builds are not yet reproducible. The code cannot yet switch
+  from one rule to another at an agreed block, or carry its state across such a switch: every
+  change so far has started a new test network.
 - **No privacy.** Transactions and balances are public.
 
 ## 16. Proposed main-network parameters
