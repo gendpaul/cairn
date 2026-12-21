@@ -215,9 +215,9 @@ def _kworker(cfg_path, idx, dur, out):
     args = (nd, me, bytes.fromhex(pk_hex), bytes.fromhex(sk_hex), stakes, ip(idx), PORT, boot, reg)
     if adv:
         from .adversary import AdversaryValidator
-        cv = AdversaryValidator(*args, tls=tls, bind_src=True, mode=adv)
+        cv = AdversaryValidator(*args, tls=tls, bind_src=True, mode=adv, test_transport=True)   # X-6: a test harness
     else:
-        cv = ConsensusValidator(*args, tls=tls, bind_src=True)
+        cv = ConsensusValidator(*args, tls=tls, bind_src=True, test_transport=True)   # X-6: a test harness
     stopfile = os.environ.get("KF_STOPFILE")
 
     async def _main():

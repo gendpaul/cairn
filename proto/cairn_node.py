@@ -95,8 +95,10 @@ def _secret(p, data: bytes):
 def seed_pins(net, me) -> dict:
     """V-073: (host, port) -> identity for every seed in the network file. A seed must prove that
     identity in the handshake, or the connection is refused (an on-path attacker answering at a
-    seed's address could otherwise stand in for it and eclipse a new node)."""
-    return {(s["host"], int(s["port"])): s["id"] for s in net.get("seeds", []) if s.get("id") and s.get("id") != me}
+    seed's address could otherwise stand in for it and eclipse a new node). X-5: identities are
+    compared in small letters, the spelling the handshake proves (load_network also lowers them)."""
+    return {(s["host"], int(s["port"])): s["id"].lower() for s in net.get("seeds", [])
+            if isinstance(s.get("id"), str) and s["id"] and s["id"].lower() != str(me or "").lower()}
 
 
 def load_network(path) -> dict:
@@ -161,10 +163,13 @@ def load_network(path) -> dict:
                     raise ValueError(f"lock of {e[0]!r}: end {BT.iso(end)} is before its cliff {BT.iso(cliff)}")
                 locks.append((str(e[0]), lk["amount"], cliff, end))
         for sd in n.get("seeds", []):
+            if not isinstance(sd, dict) or not isinstance(sd.get("id"), str):
+                raise ValueError(f"seed {sd!r}: each seed is {{\"host\", \"port\", \"id\"}} with the node's identity")
             try: s_id = parse_address(sd["id"])[0]
             except AddressError as ae: raise ValueError(f"seed id {sd.get('id')!r}: {ae}")
             if not is_consensus_suite(s_id):         # V-099: peers authenticate with ML-DSA-44 only
                 raise ValueError(f"seed id {sd.get('id')!r}: signature scheme {s_id} is not accepted (only ML-DSA-44)")
+            sd["id"] = sd["id"].lower()              # X-5: the spelling the handshake proves
         ck = n.get("consensus_keys", {})                 # V-094: genesis consensus keys
         if not isinstance(ck, dict): raise ValueError("consensus_keys is {account: consensus key address}")
         for a, k in ck.items():
@@ -303,6 +308,10 @@ def cmd_init(datadir, network_file, key=None, port=7200, advertise=None, host="0
     print(f"network        : {net['network']}")
     print(f"genesis message: {net['genesis_message']}")
     print(f"genesis time   : {BT.iso(net['genesis_time'])}")
+    adm_p = AdmissionParams(**net["admission"])
+    gnote = genesis_age_note(net, height=max([0] + list(merged_checkpoints(net, {}, own_cps))),
+                             trusting=CP.ws_window_seconds(adm_p, net.get("block_interval")))
+    if gnote: print(f"WARNING: {gnote}")                # T-2
     print(f"chain id       : {cid}")
     print("                 compare it with the chain ID the network publishes (its website, for example)")
     for h, bid in sorted(merged_checkpoints(net, {}, own_cps).items()):
@@ -400,10 +409,37 @@ def checkpoint_startup_check(nd: Node, cps: dict, certs_path) -> list:
     return unconfirmed
 
 
+GENESIS_LAUNCH_SLACK = 86_400  # T-2: s a new network's genesis_time may lie before its launch
+
+
+def genesis_age_note(net, now=None, height=0, trusting=None):
+    """T-2: a warning (text) when the network file's genesis_time lies far before `now`, else None.
+    A new network's genesis_time must be its launch time (within GENESIS_LAUNCH_SLACK): a fresh node
+    judges its starting point (height 0) by that time, and once it is more than the trusting period
+    old every new node is stale at birth (it then needs a --checkpoint to sync, by design: a node
+    cannot tell an old genesis time from an old chain). `trusting`: the clock check's window
+    (ws_window_seconds); `height`: the node's height (a node past genesis has newer trusted points)."""
+    now = time.time() if now is None else now
+    age = now - net["genesis_time"]
+    if height == 0 and trusting is not None and age > trusting:
+        return (f"genesis_time {BT.iso(net['genesis_time'])} is {age / 86400:.1f} days ago, longer than the trusting "
+                f"period ({trusting / 86400:.1f} days): this new node will be judged out of date by its clock and, in "
+                "\"refuse\" mode, needs a recent --checkpoint HEIGHT:BLOCKID to sync (docs/NODE.md, Checkpoints). "
+                "If this network was "
+                "launched recently, its network file is wrong: genesis_time must be the launch time")
+    if height == 0 and age > GENESIS_LAUNCH_SLACK:
+        return (f"genesis_time {BT.iso(net['genesis_time'])} is {age / 86400:.1f} days ago. If you are launching this "
+                "network now, set genesis_time to the launch time (within a day): a fresh node judges its "
+                "starting point by it (docs/NETWORK_FILE.md)")
+    return None
+
+
 def cmd_network_id(network_file):
     net = load_network(network_file)
     cid = chain_id_of(net)
     print(cid)
+    note = genesis_age_note(net)                         # T-2: the network's creator sees it first
+    if note: print(f"NOTE: {note}")
     if net.get("chain_id") and net["chain_id"] != cid:
         print(f"NOTE: the file states chain_id {net['chain_id']}, which does not match"); return 1
     return 0
@@ -475,7 +511,11 @@ def _status(cv, nd, me, net, t0) -> dict:
             "halted": cv.halted, "chain_halted": _chain_halted(nd), "uptime_s": int(time.monotonic() - t0),
             "min_fee_per_byte": cv.mempool.min_fee_per_byte, "latest_block": _latest_block(cv),
             "history": "archive" if not cv.cert_retain else f"pruned {cv.cert_retain}",
-            **cv.ws_status(), **key_status(cv, nd), **upgrade_status(cv)}
+            **cv.ws_status(), **key_status(cv, nd), **upgrade_status(cv),
+            # ---- RC8 transport/time (wt/rc8-net): clock-skew signals, T-4 (proto.bft_net.clock_status) ----
+            "clock": cv.clock_status(),
+            # ---- end RC8 transport/time block ----
+            }
 
 
 def upgrade_status(cv) -> dict:
@@ -552,9 +592,14 @@ def cmd_run(datadir, checkpoints=None):
         nd.close(); raise
     if any(h not in cfg_cps for h in cli_cps):          # kept for later runs: a checkpoint stays true
         cfg["checkpoints"] = CP.to_list({**cfg_cps, **cli_cps}); _jdump(cfg_p, cfg)
-    window = nd.admission.unbond_delay if nd.admission is not None else None
+    window = CP.ws_window_blocks(nd.admission)           # V-080 / T-1: inside the unbonding delay
     wsm = ws_mode_setting(cfg, net, window) if window else None
     window_s = CP.ws_window_seconds(nd.admission, net.get("block_interval"))     # V-106: the clock check
+    if window and window_s is None:
+        print("NOTE: the unbonding period is too short for the weak-subjectivity clock check (under half an "
+              "hour: a test network); only the peers' tip is checked")
+    gnote = genesis_age_note(net, height=max([nd.height()] + list(cps)), trusting=window_s if wsm else None)
+    if gnote: print(f"WARNING: {gnote}")                # T-2
     try:
         keep = history_setting(cfg, nd)
     except NodeError:
@@ -662,6 +707,15 @@ def cmd_status(datadir):
         win_s = f", {ws['window_seconds']} s" if ws.get("window_seconds") else ""
         print(f"{'weak subj.':<15}: {ws.get('state')} (window {ws.get('window')} blocks{win_s}, {ws.get('mode')}, "
               f"anchor {ws.get('anchor')}, tip seen {ws.get('tip_seen')}){note}")
+    # ---- RC8 transport/time (wt/rc8-net): clock-skew signals, T-4 ----
+    ck = st.get("clock")
+    if ck:
+        off = ck.get("proposal_offset_s")
+        print(f"{'clock':<15}: proposals refused as early {ck.get('prop_future')}, blocks waited for "
+              f"{ck.get('future_deferred')}, others' proposal times "
+              + (f"{off:+.0f} s from this clock" if off is not None else "not seen yet")
+              + (f" -- WARNING: {ck['warning']}" if ck.get("warning") else ""))
+    # ---- end RC8 transport/time block ----
     return 0 if running else 1
 
 

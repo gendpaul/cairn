@@ -272,20 +272,27 @@ apply, the same as Bitcoin's:
   is shorter. Every node checks this the same way. Times need not increase from one block to the
   next, but the median only moves forward. Bitcoin uses the same rule over the same 11 blocks
   (BIP 113).
-- **Node rule.** A node does not accept a block whose time is more than 2 hours ahead of its own
-  clock, as a Bitcoin node does not. Such a block is not invalid, only early: a validator votes
-  against it as a proposal, and a node that receives it already finalized waits and tries again
-  until its clock is within 2 hours of it. It does not blame or ban the peer that sent it.
+- **Node rule.** A node does not accept a block whose time is more than 10 minutes ahead of its
+  own clock. Bitcoin allows 2 hours, twelve of its blocks; Cairn's blocks come every 5 seconds and
+  its validators keep their clocks synchronized, so a shorter limit is ample and tightens every
+  bound below. Such a block is not invalid, only early: a validator votes against it as a
+  proposal, and a node that receives it already finalized waits and tries again until its clock
+  is within 10 minutes of it. It does not blame or ban the peer that sent it. A time that no
+  clock can reach (after the year 9999) makes a block invalid, not early.
 
 Together the rules tie the median to real time. Producing blocks quickly does not move it faster
 than the clock: with times that only creep forward, the median gains about one second per six
-blocks, and a proposer cannot go more than 2 hours past the other nodes' clocks. Validators
-holding more than two thirds of the stake could finalize blocks with later times anyway; honest
-nodes then stop at the first such block and wait for their clocks to reach it, so those blocks
-take effect for nobody who runs an honest node until their time has come.
+blocks, and a proposer cannot go more than 10 minutes past the clocks of the validators whose
+votes it needs. A burst of blocks as fast as the rules allow reaches that limit after at most
+3,600 blocks and then goes no faster than six blocks per second. Validators holding more than two
+thirds of the stake could finalize blocks with later times anyway; honest nodes then stop at the
+first such block and wait for their clocks to reach it, so those blocks take effect for nobody who
+runs an honest node until their time has come. Quantities counted in blocks (the epoch, the
+liveness window, a transaction's expiry) do shrink in real time during such a burst; the
+security periods count time as well (below).
 
-Nodes must therefore keep their clocks right (NTP). A validator whose clock runs more than two
-hours behind votes against honest proposals; one whose clock runs ahead proposes blocks the
+Nodes must therefore keep their clocks right (NTP). A validator whose clock runs more than ten
+minutes behind votes against honest proposals; one whose clock runs ahead proposes blocks the
 others refuse until their clocks catch up.
 
 **Pacing.** A network sets a target `block_interval`. An honest proposer does not make its
@@ -492,8 +499,9 @@ cannot be earlier than the network's starting time.
 The chain judges these dates by the median time past at the block before the one holding the
 unbond, as Bitcoin judges time locks (BIP 113). Producing blocks faster does not move the median
 faster than the clock, so validators holding most of the stake cannot shorten a lock that way;
-because a proposer can run at most two hours ahead of the other nodes' clocks, a lock can end at
-most about two hours early (Section 6.6).
+because a proposer can run at most ten minutes ahead of the other nodes' clocks, a lock can end at
+most about ten minutes early (Section 6.6). Proposers with less than a third of the stake approach
+that bound only when many honest proposers' rounds fail.
 
 Only unbonding is restricted. Locked stake counts for voting like any other stake; the
 validator proposes and is paid; its rewards are spendable; penalties still apply, and a burn
@@ -630,7 +638,10 @@ the role of the Finished messages in TLS 1.3. Bitcoin's BIP 324 has a similar st
 first encrypted packet must decrypt correctly before any message is processed.
 
 The layer is mandatory: the greeting version (now 3) and the key exchange are signed, so nobody
-between two peers can remove it, and a node refuses peers of the earlier version. Bitcoin's
+between two peers can remove it, and a node refuses peers of the earlier version. A node accepts an
+explicit set of greeting versions (only 3 today), so a later change to the transport can be rolled
+out in steps, with releases that accept both the old and the new version; two peers then use the
+lower version they share, and because it is signed, nobody between them can lower it. Bitcoin's
 BIP 324 transport is classical; this layer goes beyond it.
 
 **How the two layers fit together.** Each message is encrypted twice, once by the inner layer and
@@ -683,11 +694,15 @@ start on stored data from another chain, and refuses peers that sign for another
 ### 10.2 Finding and keeping peers
 
 A new node connects first to the seeds listed in the network file and checks each seed's identity.
-Nodes exchange signed address records (valid for 24 hours) and keep them in a bucketed address
+Nodes exchange signed address records (valid for 24 hours; each names the network and the chain
+ID, so records of an earlier launch with the same name are refused) and keep them in a bucketed address
 table modelled on Bitcoin Core's, which limits how much of the table any one network range can
 fill. A node keeps eight outbound connections, at most one per /16 network, and saves two anchor
 peers at shutdown to dial first. Inbound connections are limited per address and per range, and
-misbehaving peers are banned for an hour. This is eclipse **mitigation**, not a proof of
+misbehaving peers are banned for an hour. Unfinished handshakes have one overall deadline and are
+limited per host and per subnet; when their budget is full a newcomer displaces the least advanced
+one, never one whose peer has proven a validator key. A peer that accepts connections but refuses
+the greeting is dialed again only after a growing delay (up to a minute). This is eclipse **mitigation**, not a proof of
 resistance: peers are grouped by /16 rather than by autonomous system, and there are no
 block-relay-only connections or outbound rotation yet.
 
@@ -746,11 +761,19 @@ Cairn's defence has two parts.
 
 When it starts, a node checks whether its newest trusted point is too old, in two ways:
 
-- **By its own clock.** If that block's time is older than the unbonding period plus two hours,
-  the node is out of date, whatever its peers say. The two hours are the clock difference that
-  block times already allow (Section 6.6).
-- **By its peers.** If the tip its peers report is more than the window, in blocks, beyond its
-  trusted point, it is out of date.
+- **By its own clock.** If that block's median time past is older than the **trusting period**,
+  the node is out of date, whatever its peers say. The trusting period is the unbonding period
+  less a margin of 30 minutes and 11 block intervals, for the clock differences that block times
+  allow (Section 6.6), so the check errs on the safe side: it fires before any stake that signed
+  at that point can have been withdrawn. Cosmos light clients likewise trust for less than the
+  unbonding period.
+- **By its peers.** If the tip its peers report is more than the window, in blocks (the unbonding
+  delay less one epoch), beyond its trusted point, it is out of date.
+
+A new network's starting time must be its launch time: a new node's first trusted point is the
+starting state, so a starting time older than the trusting period would make every new node out
+of date on day one. The node software warns when the network file's starting time lies more than
+a day in the past.
 
 An out-of-date node either refuses to sync past the window's edge or warns, depending on its
 setting. By default it refuses when the window lasts at least a day, which applies to the
@@ -987,7 +1010,7 @@ that anyone can check byte for byte.
   (Section 9.3). The transport code around ML-KEM is Cairn's own and has not had an external
   review. No one can promise that any scheme will resist all future attacks, and no migration
   procedure to another signature scheme is built yet.
-- **Clocks matter.** Nodes rely on their own clocks: for the two-hour rule, and for telling
+- **Clocks matter.** Nodes rely on their own clocks: for the ten-minute rule, and for telling
   whether they have been away too long. A node whose clock is badly wrong stalls, and one whose
   clock was set back can be shown an old chain as current.
 - **The issuance schedule counts blocks.** Validators that ignore the target pace could pay it out
@@ -1031,9 +1054,9 @@ chain ID commits to them. Where a period has a length in blocks and one in time,
 | Downtime penalty | none (jailing only) | |
 | Earliest unjail | 720 blocks and 3,600 s | 1 hour |
 
-Two block-time values are fixed in the code, not in the network file, and equal Bitcoin's: the
-median time past is taken over the last 11 blocks, and a node waits for a block more than 2 hours
-(7,200 s) ahead of its clock.
+Two block-time values are fixed in the code, not in the network file: the median time past is
+taken over the last 11 blocks, as in Bitcoin, and a node waits for a block more than 10 minutes
+(600 s) ahead of its clock (Bitcoin: 2 hours).
 
 ## References
 

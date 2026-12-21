@@ -138,11 +138,17 @@ python -m proto.wallet send my-wallet.json ~/cairn-node <to> <amount> <fee> 203.
 | Option | Meaning |
 |---|---|
 | `--net NAME` | send only if the node is on this network |
-| `--node-id crn1…` | send only if the node proves this identity |
-| `--plain` | unencrypted connection, for local test nodes run without TLS only |
+| `--node-id crn1…` | send only if the node proves this identity (small or capital letters; a malformed one is refused before connecting) |
+| `--plain` | unencrypted connection without any identity or chain check, for test nodes run without TLS only. Refused for a node on another machine when the chain has a chain ID (every network the node program runs); always prints a warning |
 
 Without `--net` and `--node-id` the wallet accepts the node's network and identity and prints
-them. When you give a node folder and no address, both are filled in from that folder.
+them. When you give a node folder and no address, both are filled in from that folder (the
+identity from its `status.json`, written once the node has run).
+
+**Without an identity, any node at that address is accepted.** It receives your signed
+transaction. It cannot change it or send it to another chain, but it could drop it. The wallet
+then says `NOTE: the node's identity was not checked`. Give `--node-id` when the node is not
+yours, or not on your machine.
 
 The wallet greets nodes with a throwaway key made for that one connection, never with your
 account key.

@@ -41,7 +41,7 @@ def _fake_rec(n, host, port, ts=None):
     return {"pk": "%064x" % n, "host": host, "port": port, "ts": int(time.time() if ts is None else ts), "sig": ""}
 
 
-def _fake_check(reg_, suite, rec, net, now, allow_local=False):
+def _fake_check(reg_, suite, rec, net, now, allow_local=False, cid=""):
     if not PB.addr_ok(rec["host"], rec["port"], allow_local): return None, "address"
     return "crn1" + rec["pk"][-40:], None
 

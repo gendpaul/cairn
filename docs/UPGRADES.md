@@ -35,10 +35,25 @@ schedule, the cap or the locks is the project's promise, not a rule of the proto
 | Kind | Examples | Who must upgrade |
 |---|---|---|
 | **Node policy** | minimum fee, waiting-transaction limits, peer limits, checkpoints, logging | Each node on its own, whenever it likes. Nodes with different policies work together. Like Bitcoin's relay policy. |
-| **Network protocol** | the peer greeting and transport version | All nodes and wallets, together. A node on an old version cannot connect to new ones. Blocks and balances are unaffected. |
+| **Network protocol** | the peer greeting and transport version | All nodes and wallets, in steps (below). A node that accepts only an old version cannot connect to one that sends only a new one. Blocks and balances are unaffected. |
 | **Chain rules** | what makes a block or transaction valid, rewards, penalties, validator selection | All validators, together, at an agreed activation point. |
 
 The `Upgrading: ...` sections of [the node guide](NODE.md) say which kind each past change was.
+
+### How a transport version changes
+
+Each release has a greeting version it sends and a set of versions it accepts
+(`AUTH_VERSION` and `ACCEPTED_VERSIONS` in `proto/transport.py`; RC8 sends and accepts only 3).
+Two nodes use the lower of the versions they send; the version is signed with the rest of the
+greeting, so nobody between them can lower it, and both refuse a greeting whose version they do not
+accept. A new version N + 1 is rolled out in three releases, like Bitcoin's BIP 324, which nodes
+use only with peers that also offer it:
+
+1. accept N and N + 1, send N (works with every node of the previous release);
+2. once nodes have upgraded: accept N and N + 1, send N + 1;
+3. once release 2 is everywhere: accept only N + 1.
+
+Wallets and faucets follow the same steps. A release says which step it is.
 
 ### What happens when validators run different rules
 
@@ -83,7 +98,9 @@ value; from then on:
 3. **Release.** The release contains both the old and the new rule. The new rule applies from an
    **activation time**: the first block whose parent's median time past (MTP, see
    [Block times](NODE.md#block-times)) is at or after that time. MTP is part of the chain state,
-   so every node switches at exactly the same block. This is a "flag day", as Bitcoin used for
+   so every node switches at exactly the same block. Because block times may run up to 10 minutes
+   ahead of honest clocks, activation can come up to about 10 minutes before the stated time by
+   those clocks; never later than the MTP says. This is a "flag day", as Bitcoin used for
    P2SH (BIP 16); Bitcoin's later methods judge their dates by MTP too. The release is published
    at least **two weeks** before activation. The switch is `proto/rules.py`: a changed rule is
    written as "if `rule_active(name, parent state, height)` then the new rule, else the old one",
@@ -105,12 +122,13 @@ value; from then on:
    upgraded; a stricter or looser rule behaves as described
    [above](#what-happens-when-validators-run-different-rules).
 
-**Changes to the network protocol** follow the same steps, with one difference. Today a node
-accepts exactly one greeting version, so nodes that install a release with a new version cannot
-reach those that have not. Installing such a release early, as step 4 asks, would split the
-network at once, and with between one third and two thirds of the stake on each side the chain
-would stop at once, not at the activation time. A release that changes the greeting must
-therefore accept both the old and the new version, and a later release drops the old one.
+**Changes to the network protocol** follow the same steps, with one difference. A node that
+accepts only the old greeting version cannot reach one that sends only the new one, so installing
+such a release early, as step 4 asks, would split the network at once, and with between one third
+and two thirds of the stake on each side the chain would stop at once, not at the activation time.
+A release that changes the greeting must therefore go in the three steps
+[above](#how-a-transport-version-changes): accept both versions first, send the new one next, and
+drop the old one last.
 
 **Changes to the state.** Each release candidate so far refuses chain databases made by the one
 before, and test networks start again. A main network cannot. A change that needs new entries in

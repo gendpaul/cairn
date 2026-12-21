@@ -58,7 +58,7 @@ This guide is for whoever runs the faucet. People requesting CRN use the page on
    | Field | Meaning |
    |---|---|
    | `node_db` | the faucet node's `chain.db` (read only) |
-   | `node`, `net`, `node_id` | where grants are sent, and the network and identity that node must prove (`status` shows the identity) |
+   | `node`, `net`, `node_id` | where grants are sent, and the network and identity that node must prove (`status` shows the identity). Without `node_id` (null) any node answering at `node` is accepted: it receives the signed grants and could drop them, though not change them. The faucet warns at start; set it unless the node is on the same machine. Capitals are lowered; an invalid address is refused at start |
    | `listen` | where the HTTP service listens |
    | `allow_origin` | the website's origin; only pages from it may call the faucet |
    | `grant`, `fee` | pebbles per grant, and the fee on each: `"min"` (the default) pays the default minimum fee nodes pass on (see [Node: minimum fee](NODE.md#minimum-fee)) |

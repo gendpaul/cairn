@@ -7,9 +7,11 @@ whoever talks to it most. This module is the middle ground used by Bitcoin Core 
 (Heilman et al., "Eclipse Attacks on Bitcoin's Peer-to-Peer Network"), adapted to signed identities:
 
 1. **Signed peer records.** A node advertises (identity key, host, port, time), signed with its own
-   ML-DSA key under its own domain tag. A record cannot be forged for another identity, a stale
-   one cannot be replayed beyond RECORD_TTL, and dialing an address pins the identity the record
-   names, so a man-in-the-middle at that address is refused by the transport handshake.
+   ML-DSA key under its own domain tag, together with the network name and (X-8, RC8: record
+   version 2) the chain id. A record cannot be forged for another identity, a stale one cannot be
+   replayed beyond RECORD_TTL, a record from another chain with the same network name (an earlier
+   launch) is refused, and dialing an address pins the identity the record names, so a
+   man-in-the-middle at that address is refused by the transport handshake.
 2. **Bucketed, bounded address table.** "new" holds addresses heard from peers, "tried" holds
    addresses we have connected to ourselves. Placement is a keyed hash, secret to this node:
    - all addresses heard from one source /16 land in at most NEW_PER_SOURCE of NEW_BUCKETS buckets;
@@ -27,7 +29,7 @@ The table holds no consensus weight: which peers a node talks to never changes w
 """
 import hashlib, ipaddress, json, os, random, time
 
-RECORD_VERSION = 1
+RECORD_VERSION = 2           # X-8 (RC8): records carry and sign the chain id; version 1 records are refused
 RECORD_TTL = 24 * 3600       # s: an older record is refused and never handed out (nodes re-sign hourly)
 RECORD_SKEW = 600            # s: a record dated further in the future is refused
 ENTRY_MAX_AGE = 7 * 24 * 3600  # s: an entry neither refreshed nor reached for this long may be replaced
@@ -80,24 +82,40 @@ def addr_ok(host, port, allow_local=False) -> bool:
     return True
 
 
-def record_bytes(net: str, pk_hex: str, host: str, port: int, ts: int) -> bytes:
+def record_bytes(net: str, pk_hex: str, host: str, port: int, ts: int, cid: str = "") -> bytes:
+    """What a record's signature covers: the record version, network name, chain id (X-8; "" on a
+    chain without one), identity key, address and time."""
     from . import codec
-    return codec.encode({"v": RECORD_VERSION, "net": net, "pk": pk_hex, "host": host,
+    return codec.encode({"v": RECORD_VERSION, "net": net, "cid": cid, "pk": pk_hex, "host": host,
                          "port": port, "ts": ts})
 
 
-def make_record(reg, suite, sk, pk: bytes, net: str, host: str, port: int, ts=None) -> dict:
+def make_record(reg, suite, sk, pk: bytes, net: str, host: str, port: int, ts=None, cid: str = "") -> dict:
     ts = int(time.time() if ts is None else ts)
-    sig = reg.sign(suite, "peer", sk, record_bytes(net, pk.hex(), host, port, ts))
-    return {"pk": pk.hex(), "host": host, "port": port, "ts": ts, "sig": sig.hex()}
+    sig = reg.sign(suite, "peer", sk, record_bytes(net, pk.hex(), host, port, ts, cid))
+    return {"v": RECORD_VERSION, "cid": cid, "pk": pk.hex(), "host": host, "port": port, "ts": ts, "sig": sig.hex()}
 
 
-def check_record(reg, suite, rec, net, now, allow_local=False):
+_REC_FIELDS = {"v", "cid", "pk", "host", "port", "ts", "sig"}
+_REC_V1_FIELDS = {"pk", "host", "port", "ts", "sig"}
+
+
+def check_record(reg, suite, rec, net, now, allow_local=False, cid: str = ""):
     """(identity, None) for a valid record, else (None, reason). reason 'bad_sig' means the sender
-    relayed a forgery; the other reasons (old, future, address, shape) can happen to honest peers."""
+    relayed a forgery; the other reasons (old, future, address, shape, version, chain) can happen to
+    honest peers: 'version' is a record of the format before RC8 (from a node not yet upgraded),
+    'chain' one signed for another chain id (X-8: a relaunch under the same network name)."""
     from .crypto_core import address
-    if not isinstance(rec, dict) or set(rec) != {"pk", "host", "port", "ts", "sig"}:
+    if isinstance(rec, dict) and set(rec) == _REC_V1_FIELDS:
+        return None, "version"
+    if not isinstance(rec, dict) or set(rec) != _REC_FIELDS:
         return None, "shape"
+    if type(rec["v"]) is not int or rec["v"] != RECORD_VERSION:
+        return None, "version"
+    if not isinstance(rec["cid"], str) or len(rec["cid"]) > 128:
+        return None, "shape"
+    if rec["cid"] != cid:
+        return None, "chain"
     pk, sig, ts = rec["pk"], rec["sig"], rec["ts"]
     if (not isinstance(pk, str) or len(pk) != PK_HEX or not isinstance(sig, str) or len(sig) > SIG_HEX_MAX
             or not isinstance(ts, int) or isinstance(ts, bool)):
@@ -112,7 +130,7 @@ def check_record(reg, suite, rec, net, now, allow_local=False):
         pkb, sigb = bytes.fromhex(pk), bytes.fromhex(sig)
     except ValueError:
         return None, "shape"
-    if not reg.verify(suite, "peer", pkb, record_bytes(net, pk, rec["host"], rec["port"], ts), sigb):
+    if not reg.verify(suite, "peer", pkb, record_bytes(net, pk, rec["host"], rec["port"], ts, cid), sigb):
         return None, "bad_sig"
     return address(suite, pkb), None
 
@@ -127,8 +145,9 @@ class AddrBook:
     KEEP_TRIED = 4 * 3600     # s: a tried entry that worked this recently is not evicted
     RETRY_AFTER = 60          # s between dials of one address
 
-    def __init__(self, reg, suite, net, me=None, allow_local=False, key=None, rng=None, split_local=False):
+    def __init__(self, reg, suite, net, me=None, allow_local=False, key=None, rng=None, split_local=False, cid=""):
         self.reg = reg; self.suite = suite; self.net = net; self.me = me
+        self.cid = cid                          # X-8: the chain id records must name
         self.allow_local = allow_local
         self.split_local = split_local          # netgroup(local=True): see there
         self.key = key or os.urandom(32)
@@ -188,9 +207,9 @@ class AddrBook:
 
     def add(self, rec, src_ip, now=None) -> str:
         """Learn a record heard from a peer at src_ip. Returns added | refresh | known | conflict |
-        collision | self | an invalid-record reason (bad_sig, old, future, address, shape)."""
+        collision | self | an invalid-record reason (bad_sig, old, future, address, shape, version, chain)."""
         now = time.time() if now is None else now
-        ident, why = check_record(self.reg, self.suite, rec, self.net, now, self.allow_local)
+        ident, why = check_record(self.reg, self.suite, rec, self.net, now, self.allow_local, cid=self.cid)
         if ident is None:
             self._bump("rec_" + why); return why
         if ident == self.me:
@@ -263,20 +282,21 @@ class AddrBook:
         rows = [dict(e, table=t) for t, tab in (("new", self.new), ("tried", self.tried)) for e in tab.values()]
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"v": 1, "net": self.net, "key": self.key.hex(), "entries": rows}, f)
+            json.dump({"v": 2, "net": self.net, "cid": self.cid, "key": self.key.hex(), "entries": rows}, f)
             f.flush(); os.fsync(f.fileno())
         os.replace(tmp, path); self.dirty = False
 
     @classmethod
-    def load(cls, path, reg, suite, net, me=None, allow_local=False, rng=None, split_local=False):
-        """A saved table (same placement key). Anything unreadable or from another network yields an
-        empty table: the address table is a cache, and losing it only costs rediscovery."""
+    def load(cls, path, reg, suite, net, me=None, allow_local=False, rng=None, split_local=False, cid=""):
+        """A saved table (same placement key). Anything unreadable, from another network or chain
+        (X-8), or of the format before RC8 yields an empty table: the address table is a cache, and
+        losing it only costs rediscovery."""
         try:
             with open(path) as f:
                 d = json.load(f)
-            if d.get("v") != 1 or d.get("net") != net:
-                raise ValueError("other network")
-            book = cls(reg, suite, net, me, allow_local, bytes.fromhex(d["key"]), rng, split_local)
+            if d.get("v") != 2 or d.get("net") != net or d.get("cid") != cid:
+                raise ValueError("other network, chain or format")
+            book = cls(reg, suite, net, me, allow_local, bytes.fromhex(d["key"]), rng, split_local, cid)
             for r in d["entries"]:
                 t = r.pop("table")
                 r["group"] = netgroup(r["rec"]["host"], r["rec"]["port"], split_local)   # rules may have changed
@@ -288,9 +308,9 @@ class AddrBook:
             book.dirty = False
             return book
         except FileNotFoundError:
-            return cls(reg, suite, net, me, allow_local, None, rng, split_local)
+            return cls(reg, suite, net, me, allow_local, None, rng, split_local, cid)
         except Exception:
-            book = cls(reg, suite, net, me, allow_local, None, rng, split_local); book.stats["load_failed"] = 1
+            book = cls(reg, suite, net, me, allow_local, None, rng, split_local, cid); book.stats["load_failed"] = 1
             return book
 
 

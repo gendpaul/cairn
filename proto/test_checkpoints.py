@@ -13,7 +13,8 @@ operator trusts pins the real history:
 - a node whose stored chain disagrees with a configured checkpoint refuses to start;
 - the weak-subjectivity guard holds sync at the window's edge (refuse) or flags it (warn);
 - V-106: the guard also judges the newest trusted block by the node's own clock, so peers that report a
-  low tip cannot hide that the node is stale; clock differences within two hours do not flip it;
+  low tip cannot hide that the node is stale; T-1 (RC8): it judges the trusted block's median time past
+  against a trusting period shorter than the unbonding period, so it errs on the safe (early) side;
 - network file, config and --checkpoint parsing; adding checkpoints does not change the chain id.
 No network: everything here runs in one process without opening a port.
 """
@@ -313,6 +314,14 @@ class TestWeakSubjectivityClock(unittest.TestCase):
 
     def _close(self, cv): cv.node.close(); cv.certstore.close()
 
+    def _mtp(self, h):
+        """The median time past recorded by the state after block h (T-1: what the anchor is judged by)."""
+        from .blocktime import median, MTP_WINDOW
+        if "_g" not in type(self).__dict__:
+            n = _node(self.tmp.name, "mtp-probe"); type(self)._g = n.block_time(); n.close()
+        times = [type(self)._g] + [self.times[x] for x in range(1, h + 1)]
+        return median(times[-MTP_WINDOW:])
+
     def test_stale_by_clock_although_peers_report_a_low_tip(self):
         from .blocktime import MAX_FUTURE
         n = _node(self.tmp.name, "probe"); g = n.block_time(); n.close()
@@ -347,15 +356,21 @@ class TestWeakSubjectivityClock(unittest.TestCase):
         self.assertEqual((cv.ws, cv.ws_status()["weak_subjectivity"]["stale_by"]), ("stale", "tip"))
         self._close(cv)
 
-    def test_clock_differences_within_two_hours(self):
+    def test_clock_judged_on_the_safe_side(self):
+        """T-1 (RC8): the window passed in (ws_window_s) is already the trusting period, the unbonding
+        period less a margin for clock differences (CP.ws_window_seconds), so the judge adds no
+        tolerance of its own: stale as soon as the anchor's median time is more than the window old.
+        (RC7 added MAX_FUTURE on top, on the unsafe side; this test replaces
+        test_clock_differences_within_two_hours.) A time ahead of our clock is fresh."""
         from .blocktime import MAX_FUTURE
         n = _node(self.tmp.name, "probe4"); g = n.block_time(); n.close()
-        for i, clock in enumerate((g + self.W + MAX_FUTURE - 1,      # our clock up to two hours fast
-                                   g + self.W + 1,                    # just past the window: within the margin
-                                   g - MAX_FUTURE)):                  # the block two hours ahead of our clock
+        for i, (clock, want) in enumerate(((g + self.W - 1, "ok"), (g + self.W, "ok"),
+                                           (g + self.W + 1, "stale"),       # RC7: ok (inside its 2-hour margin)
+                                           (g + self.W + MAX_FUTURE - 1, "stale"),
+                                           (g - MAX_FUTURE, "ok"))):        # the anchor ahead of our clock
             cv = self._cv(f"skew{i}", "refuse", clock)
             cv._max_peer_h = 5; cv._ws_tick(1000.0); cv._ws_tick(1000.0 + cv.WS_SETTLE)
-            self.assertEqual(cv.ws, "ok", clock - g)
+            self.assertEqual(cv.ws, want, clock - g)
             self._close(cv)
 
     def test_checkpoint_judged_when_its_block_arrives(self):
@@ -367,7 +382,8 @@ class TestWeakSubjectivityClock(unittest.TestCase):
         self.assertEqual((cv._ws_clock, cv._ws_ceiling()), ("pending", 25), "no further than the checkpoint")
         self.assertFalse(asyncio.run(cv._apply_items(self.honest, None, Peer("x"))))
         self.assertEqual(cv.node.height(), 25)
-        self.assertEqual(cv._ws_anchor_time, t25, "the time of the block whose id is the checkpoint's")
+        self.assertEqual(cv._ws_anchor_time, self._mtp(25),
+                         "the median time past of the block whose id is the checkpoint's (T-1)")
         cv._ws_tick(1001.0)
         self.assertEqual((cv.ws, cv._ws_ceiling(), cv._ws_why), ("stale", 25, "clock"))
         self._close(cv)
@@ -385,7 +401,7 @@ class TestWeakSubjectivityClock(unittest.TestCase):
         cv = self._cv("cpwarn", "warn", t25 + self.W + MAX_FUTURE + 1, {25: self.hid[25]})
         self.assertTrue(asyncio.run(cv._apply_items(self.honest, None, Peer("x"))))
         cv._ws_tick(1000.0)
-        self.assertEqual((cv._ws_anchor_time, cv.ws, cv._ws_why), (t25, "stale", "clock"))
+        self.assertEqual((cv._ws_anchor_time, cv.ws, cv._ws_why), (self._mtp(25), "stale", "clock"))
         self._close(cv)
 
     def test_off_without_seconds(self):
@@ -396,14 +412,29 @@ class TestWeakSubjectivityClock(unittest.TestCase):
         self._close(cv)
 
     def test_window_seconds_helper(self):
+        """T-1 (RC8): the trusting period is the unbonding period less 3 x MAX_FUTURE (release MTP
+        ahead of the clocks, this node's clock error, an anchor block's time ahead of its MTP) and
+        MTP_WINDOW block intervals (the MTP's lag); None when nothing positive is left."""
+        from .blocktime import MAX_FUTURE
+        self.assertEqual(MAX_FUTURE, 600)
         p = types.SimpleNamespace(unbond_delay=300)
-        self.assertEqual(CP.ws_window_seconds(p, 1.0), 300)
-        self.assertEqual(CP.ws_window_seconds(p, 600), 180_000)
+        self.assertIsNone(CP.ws_window_seconds(p, 1.0), "300 s: too short for the clock check")
+        self.assertEqual(CP.ws_window_seconds(p, 600), 180_000 - 1_800 - 6_600)
         self.assertIsNone(CP.ws_window_seconds(p, 0))
         self.assertIsNone(CP.ws_window_seconds(None, 1.0))
         # V-104: a network's unbonding time wins over blocks x interval
         q = types.SimpleNamespace(unbond_delay=300, unbond_time=1_814_400)
-        self.assertEqual(CP.ws_window_seconds(q, 1.0), 1_814_400)
+        self.assertEqual(CP.ws_window_seconds(q, 1.0), 1_814_400 - 1_800 - 11)
+        self.assertEqual(CP.ws_window_seconds(q, 5.0), 1_814_400 - 1_800 - 55, "mainnet: 21 days less 31 min")
+
+    def test_window_blocks_helper(self):
+        """T-1 (RC8): the tip check's window lies inside the unbonding delay: stake unbonded up to
+        epoch + delay blocks before the anchor still voted at it."""
+        self.assertEqual(CP.ws_window_blocks(types.SimpleNamespace(unbond_delay=362_880, epoch=720, delay=2)),
+                         362_880 - 722)
+        self.assertEqual(CP.ws_window_blocks(types.SimpleNamespace(unbond_delay=20, epoch=10, delay=2)), 8)
+        self.assertEqual(CP.ws_window_blocks(types.SimpleNamespace(unbond_delay=3, epoch=10, delay=2)), 1)
+        self.assertIsNone(CP.ws_window_blocks(None))
 
 
 class TestParsing(unittest.TestCase):

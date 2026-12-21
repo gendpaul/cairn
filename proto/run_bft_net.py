@@ -34,7 +34,7 @@ def _worker(cfg_path, idx, port, bootstrap_s, dur, out):
                "all_peer_certs": [c for c, _ in certs] + cfg.get("extra_trust", []),
                "peer_certs": {("127.0.0.1", ports[j]): certs[j][0] for j in range(len(certs))}}
     cv = ConsensusValidator(nd, me, bytes.fromhex(pk_hex), bytes.fromhex(sk_hex),
-                            stakes, "127.0.0.1", int(port), boot, reg, tls=tls)
+                            stakes, "127.0.0.1", int(port), boot, reg, tls=tls, test_transport=True)   # X-6
     asyncio.run(cv.serve(float(dur)))
     fin = {str(h): {"bid": b, "latency": lat} for h, (b, lat) in cv.finalized.items()}
     try:

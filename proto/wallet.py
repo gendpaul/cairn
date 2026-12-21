@@ -24,8 +24,11 @@ chain and, unless [host port] is given, submits to that node on this machine.
 Submitting (send/bond/unbond/unjail/setkey) goes to a node at [host port] (default 127.0.0.1 7200) over the
 node's encrypted, authenticated connection (TLS 1.3 + the ML-DSA greeting that open-mode nodes require):
   --net NAME       network name the node must be on (default: accept the node's and print it)
-  --node-id crn1…  identity the node must prove (default: accept any and print it)
-  --plain          unencrypted legacy connection, for local test nodes run without TLS only
+  --node-id crn1…  identity the node must prove (default with a node directory: that node's identity
+                   from its status.json; otherwise none, and the wallet says that it was not checked)
+  --plain          unencrypted test connection, for test nodes run without TLS only: no encryption, no
+                   identity or chain check. Refused for a node on another machine when the chain has a
+                   chain id (every chain with on-chain admission)
   --expires N      the transaction is valid for the next N blocks only (default: about an hour of
                    blocks; 0 = never expires, not recommended: an unincluded copy stays valid)
 The wallet greets the node with a throwaway key made for that one connection, never the account key.
@@ -238,6 +241,107 @@ def _short(cid: str) -> str:
     return (cid[:16] + "…") if cid else "(none: a chain without on-chain admission)"
 
 
+def canonical_node_id(v):
+    """X-5: a node identity as the handshake proves it: an address, in small letters (the all-capitals
+    spelling of the same address is accepted and lowered). ValueError, with the reason, otherwise."""
+    from .crypto_core import parse_address
+    if not isinstance(v, str) or not v.strip():
+        raise ValueError("a node identity is an address (crn1…)")
+    v = v.strip()
+    try:
+        parse_address(v)
+    except AddressError as e:
+        raise ValueError(f"node identity {v!r} is not a valid address: {e}")
+    return v.lower()
+
+
+# X-2: what a timeout at each stage of the greeting means (one deadline covers them all)
+_STAGE_TIMEOUT = {
+    "greeting": "the node did not send a Cairn greeting (wrong port, or not an open-mode node)",
+    "auth": "the node refused this connection's identity check (possible interception, or the node is "
+            "overloaded): nothing sent",
+    "finished": "the node did not confirm the connection keys (possible interception or tampering): nothing sent"}
+
+
+async def _greet(r, w, T, PQ, net, cid, node_id, stage):
+    """The greeting of submit_open, up to the node's verified finished frame and identity check.
+    `stage[0]` names the step in progress (for the timeout message). Returns (channel, the node's
+    identity, its greeting, the network name, the link version)."""
+    try:
+        ph = await _read_frame(r, T.HELLO_MAX)
+    except (asyncio.IncompleteReadError, ValueError):
+        raise SubmitError(_STAGE_TIMEOUT["greeting"])
+    acc = T.ACCEPTED_VERSIONS
+    if isinstance(ph, dict) and ph.get("t") == "hello" and type(ph.get("v")) is int and ph["v"] not in acc:
+        want = " or ".join(str(v) for v in sorted(acc))
+        if ph["v"] < 2:
+            raise SubmitError("the node runs older software without the post-quantum connection layer "
+                              f"(greeting version {ph['v']}, this wallet needs {want}): nothing sent. "
+                              "The node must be upgraded")
+        if ph["v"] < min(acc):
+            raise SubmitError(f"the node runs older software (greeting version {ph['v']}, this wallet needs "
+                              f"{want}): nothing sent. The node must be upgraded")
+        raise SubmitError(f"the node runs newer software (greeting version {ph['v']}, this wallet accepts "
+                          f"{want}): nothing sent. Upgrade this wallet")
+    try:
+        T.check_hello(ph, dialer=False)
+    except ValueError as e:
+        raise SubmitError(f"the node's greeting is not one this wallet understands ({e})")
+    if net is not None and ph["net"] != net:
+        raise SubmitError(f"the node is on network {ph['net']!r}, not {net!r}: nothing sent")
+    net = ph["net"]
+    if ph["cid"] != cid:
+        raise SubmitError(f"the node is on chain {_short(ph['cid'])}, but the transaction is for chain "
+                          f"{_short(cid)}: nothing sent. The network may have been relaunched, or the node "
+                          "belongs to another network with the same name")
+    ppk = bytes.fromhex(ph["pk"])
+    pk, sk = reg.get(SUITE).keygen()        # throwaway identity for this connection only
+    ek, dk = PQ.kem_keygen()                 # throwaway ML-KEM-768 key for this connection only
+    nonce = os.urandom(16).hex()
+    hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "cid": cid, "pk": pk.hex(), "n": nonce,
+             "kex": T.KEX, "ek": ek.hex(), "sw": WALLET_SW}
+    w.write(_frame(hello))
+    fp = T.peer_fingerprint(w.get_extra_info("ssl_object"))
+    if not fp: raise SubmitError("the node presented no certificate")
+    lv = T.link_version(T.AUTH_VERSION, ph["v"])                 # U-6
+    kw = dict(chain_id=cid, pk_client=pk, pk_server=ppk, kem_ek=ek,
+              hello_c=T.hello_hash(hello), hello_s=T.hello_hash(ph), version=lv)
+    def tr(role, ct=b""):
+        return T.auth_transcript(net, fp, nonce, ph["n"], role, kem_ct=ct, **kw)
+    sig = reg.sign(SUITE, "p2p", sk, tr("c"))
+    w.write(_frame({"t": "auth", "sig": sig.hex()})); await w.drain()
+    stage[0] = "auth"
+    ct = b""
+    try:
+        pa = await _read_frame(r, T.HELLO_MAX)
+        psig, ct = T.check_auth(pa, listener=True)
+        ok = reg.verify(SUITE, "p2p", ppk, tr("s", ct), psig)
+    except asyncio.IncompleteReadError:
+        # The node checks our proof before giving its own (V-067). Our proof names the certificate
+        # we were shown, so a relay or interceptor between us makes the node refuse it here.
+        raise SubmitError(_STAGE_TIMEOUT["auth"])
+    except (ValueError, KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise SubmitError("the node failed to prove its identity for this connection "
+                          "(possible interception): nothing sent")
+    th = T.session_transcript_hash(net, fp, nonce, ph["n"], kem_ct=ct, **kw)
+    sess = PQ.Session(PQ.kem_decaps(dk, ct), th, dialer=True)
+    w.write(sess.finished_frame()); await w.drain()
+    stage[0] = "finished"
+    try:
+        fin = await _read_finished(r, sess)
+    except asyncio.IncompleteReadError:
+        fin = False
+    if not fin:                              # V-105: keys not confirmed: send nothing
+        raise SubmitError(_STAGE_TIMEOUT["finished"])
+    chan = sess.channel
+    ident = address(SUITE, ppk)
+    if node_id is not None and ident != node_id:
+        raise SubmitError(f"the node proved identity {ident}, not the expected {node_id}: nothing sent")
+    return chan, ident, ph, net, lv
+
+
 async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0, chain_id=None) -> dict:
     """Deliver `tx` to an open-mode node: TLS 1.3, then the mutual ML-DSA greeting of proto.transport
     (each side signs the network, the chain id, both nonces, both keys, both whole greetings and the
@@ -255,6 +359,11 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0, chai
     if chain_id is None:
         raise SubmitError("this wallet does not know which chain the transaction is for (no chain id): nothing "
                           "sent. Use it with a node directory or chain database of that network")
+    if node_id is not None:
+        try:
+            node_id = canonical_node_id(node_id)          # X-5: refused before connecting, not after
+        except ValueError as e:
+            raise SubmitError(f"{e}: nothing sent")
     try:
         cid = T.chain_tag(chain_id)
     except ValueError:
@@ -266,73 +375,13 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0, chai
     except (OSError, asyncio.TimeoutError, ssl.SSLError) as e:
         raise SubmitError(f"could not open an encrypted connection to {host}:{port} ({e.__class__.__name__}: {e})"
                           " - is a node listening there with TLS? (use --plain only for a test node without TLS)")
+    stage = ["greeting"]
     try:
         try:
-            ph = await asyncio.wait_for(_read_frame(r, T.HELLO_MAX), T.HANDSHAKE_TIMEOUT)
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ValueError):
-            raise SubmitError("the node did not send a Cairn greeting (wrong port, or not an open-mode node)")
-        if isinstance(ph, dict) and ph.get("t") == "hello" and type(ph.get("v")) is int and ph["v"] < T.AUTH_VERSION:
-            if ph["v"] < 2:
-                raise SubmitError("the node runs older software without the post-quantum connection layer "
-                                  f"(greeting version {ph['v']}, this wallet needs {T.AUTH_VERSION}): nothing sent. "
-                                  "The node must be upgraded")
-            raise SubmitError(f"the node runs older software (greeting version {ph['v']}, this wallet needs "
-                              f"{T.AUTH_VERSION}): nothing sent. The node must be upgraded")
-        try:
-            T.check_hello(ph, dialer=False)
-        except ValueError as e:
-            raise SubmitError(f"the node's greeting is not one this wallet understands ({e})")
-        if net is not None and ph["net"] != net:
-            raise SubmitError(f"the node is on network {ph['net']!r}, not {net!r}: nothing sent")
-        net = ph["net"]
-        if ph["cid"] != cid:
-            raise SubmitError(f"the node is on chain {_short(ph['cid'])}, but the transaction is for chain "
-                              f"{_short(cid)}: nothing sent. The network may have been relaunched, or the node "
-                              "belongs to another network with the same name")
-        ppk = bytes.fromhex(ph["pk"])
-        pk, sk = reg.get(SUITE).keygen()        # throwaway identity for this connection only
-        ek, dk = PQ.kem_keygen()                 # throwaway ML-KEM-768 key for this connection only
-        nonce = os.urandom(16).hex()
-        hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "cid": cid, "pk": pk.hex(), "n": nonce,
-                 "kex": T.KEX, "ek": ek.hex(), "sw": WALLET_SW}
-        w.write(_frame(hello))
-        fp = T.peer_fingerprint(w.get_extra_info("ssl_object"))
-        if not fp: raise SubmitError("the node presented no certificate")
-        kw = dict(chain_id=cid, pk_client=pk, pk_server=ppk, kem_ek=ek,
-                  hello_c=T.hello_hash(hello), hello_s=T.hello_hash(ph))
-        def tr(role, ct=b""):
-            return T.auth_transcript(net, fp, nonce, ph["n"], role, kem_ct=ct, **kw)
-        sig = reg.sign(SUITE, "p2p", sk, tr("c"))
-        w.write(_frame({"t": "auth", "sig": sig.hex()})); await w.drain()
-        ct = b""
-        try:
-            pa = await asyncio.wait_for(_read_frame(r, T.HELLO_MAX), T.HANDSHAKE_TIMEOUT)
-            psig, ct = T.check_auth(pa, listener=True)
-            ok = reg.verify(SUITE, "p2p", ppk, tr("s", ct), psig)
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-            # The node checks our proof before giving its own (V-067). Our proof names the certificate
-            # we were shown, so a relay or interceptor between us makes the node refuse it here.
-            raise SubmitError("the node refused this connection's identity check (possible interception, "
-                              "or the node is overloaded): nothing sent")
-        except (ValueError, KeyError, TypeError):
-            ok = False
-        if not ok:
-            raise SubmitError("the node failed to prove its identity for this connection "
-                              "(possible interception): nothing sent")
-        th = T.session_transcript_hash(net, fp, nonce, ph["n"], kem_ct=ct, **kw)
-        sess = PQ.Session(PQ.kem_decaps(dk, ct), th, dialer=True)
-        w.write(sess.finished_frame()); await w.drain()
-        try:
-            fin = await asyncio.wait_for(_read_finished(r, sess), T.HANDSHAKE_TIMEOUT)
-        except (asyncio.IncompleteReadError, asyncio.TimeoutError):
-            fin = False
-        if not fin:                              # V-105: keys not confirmed: send nothing
-            raise SubmitError("the node did not confirm the connection keys (possible interception or "
-                              "tampering): nothing sent")
-        chan = sess.channel
-        ident = address(SUITE, ppk)
-        if node_id is not None and ident != node_id:
-            raise SubmitError(f"the node proved identity {ident}, not the expected {node_id}: nothing sent")
+            async with asyncio.timeout(T.HANDSHAKE_TIMEOUT):     # X-2: one deadline for the whole greeting
+                chan, ident, ph, net, lv = await _greet(r, w, T, PQ, net, cid, node_id, stage)
+        except TimeoutError:
+            raise SubmitError(_STAGE_TIMEOUT[stage[0]])
         mf = ph.get("mf", 0)                     # signed with the whole greeting (V-105)
         if mf > 0:
             from .mempool import tx_min_fee
@@ -358,8 +407,9 @@ async def submit_open(tx, host, port, net=None, node_id=None, timeout=10.0, chai
         w.write(_frame({"t": "tx", "d": tx_to_dict(tx)}, chan)); await w.drain()
         await asyncio.sleep(0.3)                 # let the frame leave before the close notification
         h = status.get("h")
-        return {"mode": "tls", "net": net, "chain": cid, "node": ident,
-                "height": h if isinstance(h, int) else None, "role": status.get("role")}
+        return {"mode": "tls", "net": net, "chain": cid, "node": ident, "node_checked": node_id is not None,
+                "height": h if isinstance(h, int) else None, "role": status.get("role"),
+                "version": lv}
     finally:
         try:
             w.close(); await asyncio.wait_for(w.wait_closed(), 2.0)
@@ -380,11 +430,26 @@ def _submit_plain(tx, host, port):
     return {"mode": "plain"}
 
 
+def _loopback_host(host) -> bool:
+    import ipaddress
+    if str(host).lower() == "localhost": return True
+    try: return ipaddress.ip_address(str(host)).is_loopback
+    except ValueError: return False
+
+
 def _submit(tx, host, port, conn=None, chain=None):
     """`chain`: the chain id `tx` is signed for (from _build); V-105: the node must be on that chain."""
     c = CONN if conn is None else conn
     try:
         if c.get("mode") == "plain":
+            # X-6: no encryption, no identity check, no chain check. Only for test nodes without TLS: a
+            # chain with a chain id (on-chain admission) is refused unless the node is on this machine.
+            if chain and not _loopback_host(host):
+                raise SubmitError("--plain (no encryption, no identity or chain check) is for test nodes on "
+                                  "this machine; this chain has a chain id, so send to a node over the "
+                                  "encrypted connection (leave out --plain)")
+            print("WARNING: --plain sends the transaction unencrypted, without checking the node's identity "
+                  "or chain: for a test node without TLS only", file=sys.stderr)
             return _submit_plain(tx, host, port)
         return asyncio.run(submit_open(tx, host, port, c.get("net"), c.get("node_id"),
                                        chain_id=chain))
@@ -398,8 +463,14 @@ def _delivered(info, host, port):
     if info.get("mode") == "plain":
         return f"sent UNENCRYPTED to {host}:{port} (no confirmation; legacy test mode)"
     hh = f", node height {info['height']}" if info.get("height") is not None else ""
-    return (f"delivered over TLS to {host}:{port}: node {info['node']} on network {info['net']!r}{hh}; "
-            "the node relays it to the validators")
+    out = (f"delivered over TLS to {host}:{port}: node {info['node']} on network {info['net']!r}{hh}; "
+           "the node relays it to the validators")
+    if not info.get("node_checked", True):
+        # X-7: whoever answered at that address got the signed transaction. It cannot change it, but it
+        # could drop it; say so, and how to require the node's identity
+        out += ("\nNOTE: the node's identity was not checked (any node at that address was accepted). "
+                "Pass --node-id <its identity> to require it, or use the node's directory")
+    return out
 
 
 def parse_fee(fee) -> int:
@@ -659,6 +730,9 @@ def _take_options(a):
         elif k in ("--net", "--node-id"):
             v = v if eq else next(it, None)
             if not v: print(f"{k} needs a value"); sys.exit(1)
+            if k == "--node-id":
+                try: v = canonical_node_id(v)            # X-5: small letters; a malformed one is refused here
+                except ValueError as e: print(f"--node-id: {e}"); sys.exit(1)
             CONN["net" if k == "--net" else "node_id"] = v
         elif x.startswith("--"): print(f"unknown option {x}"); sys.exit(1)
         else: rest.append(x)
@@ -695,6 +769,9 @@ def _use_datadir(a):
             with open(os.path.join(d, "status.json")) as f: CONN["node_id"] = CONN["node_id"] or json.load(f).get("node")
         except (OSError, ValueError):
             pass
+        if CONN["node_id"] is None:              # X-7: say it rather than skip the check silently
+            print(f"NOTE: {d} has no status.json naming the node's identity yet (has the node run?); the "
+                  "identity of the node at that port will not be checked", file=sys.stderr)
     return a
 
 

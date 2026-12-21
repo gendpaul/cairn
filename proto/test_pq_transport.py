@@ -32,6 +32,15 @@ from .bft_net import ConsensusValidator
 from .consensus_min import Tx, sign_tx
 from .test_onboarding import reg, SUITE, _setup, _keys, _cv, _open_tls, NET
 
+
+def _sealed(data):
+    """X-9: a write that is a sealed frame, not a JSON greeting frame. Testing data[4:5] != b"{" missed
+    the 1 in 256 sealed frames whose first ciphertext byte is "{" (a flaky failure)."""
+    try:
+        return not isinstance(json.loads(data[4:]), dict)
+    except ValueError:
+        return True
+
 PORT0 = 9500                                   # this suite's live and loopback ports: 9500-9599
 PORT_V3 = 9140                                 # V-105 wallet tests: 9140-9149
 
@@ -447,7 +456,7 @@ class TestGreeting(_Greeting, unittest.TestCase):
 
     def test_missing_finished_closes(self):
         def drop(who, data):                             # the dialer's sealed finished frame never arrives
-            return b"" if who == "dialer" and data[4:5] != b"{" else data
+            return b"" if who == "dialer" and _sealed(data) else data
         with mock.patch.object(T, "HANDSHAKE_TIMEOUT", 1.0):
             ra, rb, link = self.greet(drop)
         self.assertIsNone(ra, "the listener never admits a peer whose keys are unconfirmed")
@@ -457,7 +466,7 @@ class TestGreeting(_Greeting, unittest.TestCase):
     def test_wrong_finished_closes(self):
         for who_bad in ("dialer", "listener"):
             def flip(who, data, who_bad=who_bad):
-                if who == who_bad and data[4:5] != b"{":
+                if who == who_bad and _sealed(data):
                     b = bytearray(data); b[10] ^= 1; return bytes(b)
                 return data
             with mock.patch.object(T, "HANDSHAKE_TIMEOUT", 2.0):

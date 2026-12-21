@@ -26,7 +26,7 @@ from . import peerbook as PB
 from . import pqkex as PQ
 from .evidence import wire_vote_ok, wire_prop_ok
 from .checkpoints import CheckpointConflict
-from .blocktime import BlockFromFuture
+from .blocktime import BlockFromFuture, recent_times as bt_recent
 from .certstore import minimal_quorum
 from .evidence import (SUITE, vote_bytes, proposal_bytes, qc_digest, block_id, verify_sig, strict_vote,
                        make_evidence, MAX_EVIDENCE_PER_BLOCK, signer)
@@ -88,6 +88,23 @@ def _content_key(t, m):
 
 def _loopback(ip: str) -> bool:
     return ip.startswith("127.") or ip in ("::1", "localhost")
+
+
+def _hs_keys(ip: str):
+    """X-2: the groups an unfinished inbound handshake counts against: (host, subnet). IPv4: the
+    address and its /24. IPv6: the /64 (what one subscriber usually holds, so one host cannot take
+    a slot per address) and the /48. An IPv4-mapped IPv6 address counts as the IPv4 address."""
+    import ipaddress
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ("h:" + str(ip), "n:" + str(ip))
+    if a.version == 6 and a.ipv4_mapped is not None:
+        a = a.ipv4_mapped
+    p = a.packed
+    if a.version == 4:
+        return ("h:" + str(a), "n:%d.%d.%d" % (p[0], p[1], p[2]))
+    return ("h:" + p[:8].hex(), "n:" + p[:6].hex())
 
 
 def decode_frame(raw: bytes):
@@ -288,8 +305,20 @@ class ConsensusValidator:
                  disk_guard=None, cert_retain: int | None = None,
                  history_depth: int | None = None, sync_budget_bps: int | None = None,
                  min_fee_per_byte: int = 0, checkpoints: dict | None = None,
-                 ws_window: int | None = None, ws_mode: str | None = None, ws_window_s: int | None = None):
+                 ws_window: int | None = None, ws_mode: str | None = None, ws_window_s: int | None = None,
+                 test_transport: bool = False):
         self.node = node; self.me = me; self.pk = pk; self.sk = sk
+        # X-6 (RC8): pinned (classical TLS only) and plaintext transport are for test networks. On a
+        # chain with a chain id (every chain with on-chain admission) they are refused unless the node
+        # and every peer it dials are on this machine (loopback), or the caller passes
+        # test_transport=True (test harnesses that use other addresses). cairn_node uses open mode only.
+        if not (tls and tls.get("mode") == "open") and not test_transport:
+            from .transport import chain_tag
+            if chain_tag(getattr(node, "chain_id", None)) and not (
+                    _loopback(str(host)) and all(_loopback(str(h)) for (h, _p) in (bootstrap or ()))):
+                raise ValueError("only open-mode transport (TLS 1.3 + the post-quantum greeting) may be used on a "
+                                 "chain with a chain id; pinned and plaintext transport are for test networks "
+                                 "(pass test_transport=True in a test harness)")
         # V-094: `me` is the validator ACCOUNT this node acts for; `ident` is the address of the key it
         # holds (its network identity). They differ when the account registered a separate consensus
         # key: the node then signs with that key only, and never holds the account (funds) key.
@@ -417,6 +446,13 @@ class ConsensusValidator:
         self._holes = set()                              # V-051: committed heights with no stored certificate
         self._fill = None; self._fill_t = 0.0            # outstanding hole-fill request; last attempt
         self._hs_pending = 0; self._hs_out = 0; self._hs_ip = {}; self._banned = {}; self._my_fp = None
+        self._hs_tab = {}                                # X-2: unfinished inbound handshakes (see _hs_enter)
+        self._dialing = set()                            # X-1: addresses with a dial or handshake in progress
+        self._wrong_id_said = set()                      # X-1: (address, identity) already reported
+        # U-6: the greeting version this node sends, and the versions it accepts from a peer (a release
+        # in a transport transition may accept two; proto.transport.ACCEPTED_VERSIONS)
+        from . import transport as _T
+        self.auth_version = _T.AUTH_VERSION; self.accepted_versions = frozenset(_T.ACCEPTED_VERSIONS)
         self.pq_limits = {}                              # V-027: frame / byte limits per key (tests lower them)
         self._banned_ip = {}                                      # V-076
         # V-014 discovery (open mode): address table, our signed record, discovered outbound dials
@@ -1268,10 +1304,11 @@ class ConsensusValidator:
         cache = self.__dict__.setdefault("_validity", {})
         r = cache.get(bid)
         if r is None:
+            self._note_proposal_time(blk)                # T-4: clock-skew signal for status
             try:
                 self.node.check_block(blk); err = None
             except BlockFromFuture as ex:
-                # more than two hours ahead of our clock (proto.blocktime): prevote nil, but do not
+                # more than MAX_FUTURE ahead of our clock (proto.blocktime): prevote nil, but do not
                 # remember the verdict, since the block becomes valid as our clock advances
                 self.stats["prop_future"] = self.stats.get("prop_future", 0) + 1
                 if os.environ.get("CAIRN_DEBUG"):
@@ -1493,7 +1530,9 @@ class ConsensusValidator:
     MAX_PER_IP = 8               # non-validator connections from one IP address
     MAX_PENDING_HANDSHAKES = 32  # unauthenticated INBOUND connections held at once
     MAX_PENDING_OUT = 32         # V-067: our own dials, a separate budget
-    HS_PER_IP = 4                # V-067: unfinished inbound handshakes per remote IP
+    HS_PER_IP = 4                # V-067 / X-2: unfinished inbound handshakes per host (IPv4 address, IPv6 /64)
+    HS_PER_NET = 8               # X-2: ... and per subnet (IPv4 /24, IPv6 /48)
+    HS_EVICT_MIN_AGE = 0.25      # X-2: s a pending handshake runs before a newcomer may take its slot
     BAN_SCORE = 100              # misbehaviour score at which an identity is disconnected and banned
     BAN_SECONDS = 3600.0
     MAX_PER_GROUP = 16           # non-validator inbound connections from one /16 (V-014)
@@ -1519,111 +1558,171 @@ class ConsensusValidator:
         if n != len(PQ.FIN_PREFIX) + PQ.FIN_SIZE + PQ.TAG: return False
         return sess.check_finished(hdr, await reader.readexactly(n))
 
+    # ---- X-2: the budget of unfinished inbound handshakes ----
+    # Before the handshake ends nobody is known, so the budget is shared. Three rules keep idle or slow
+    # connections from holding it: one deadline for the whole handshake (HANDSHAKE_TIMEOUT, not one per
+    # read); limits per host and per subnet (HS_PER_IP, HS_PER_NET; loopback exempt for single-machine
+    # test networks); and when the budget is full, a newcomer takes the slot of the least advanced
+    # pending handshake (no greeting yet first, then no valid signature yet), from the subnet holding
+    # the most slots, oldest first, provided it has run HS_EVICT_MIN_AGE. A handshake whose peer has
+    # proven a key of the validator set is never displaced (validators' inbound links keep their room).
+    # Keeping every slot busy then takes a steady stream of new connections from many subnets, instead
+    # of a few idle ones (review finding X-2; any fixed budget can still be filled by enough addresses).
+    def _hs_enter(self, ip, writer):
+        keys = _hs_keys(ip)
+        if not _loopback(ip) and (self._hs_ip.get(keys[0], 0) >= self.HS_PER_IP
+                                  or self._hs_ip.get(keys[1], 0) >= self.HS_PER_NET):
+            return None
+        live = [e for e in self._hs_tab.values() if not e["dying"]]
+        if len(live) >= self.MAX_PENDING_HANDSHAKES and not self._hs_evict(live):
+            return None
+        e = {"t0": time.monotonic(), "keys": keys, "w": writer, "stage": 0, "val": False, "dying": False}
+        self._hs_tab[id(e)] = e; self._hs_pending += 1
+        for k in keys: self._hs_ip[k] = self._hs_ip.get(k, 0) + 1
+        return e
+
+    def _hs_evict(self, live) -> bool:
+        now = time.monotonic()
+        cand = [e for e in live if not e["val"] and now - e["t0"] >= self.HS_EVICT_MIN_AGE]
+        if not cand: return False
+        per_net = {}
+        for e in live: per_net[e["keys"][1]] = per_net.get(e["keys"][1], 0) + 1
+        v = min(cand, key=lambda e: (e["stage"], -per_net[e["keys"][1]], e["t0"]))
+        v["dying"] = True
+        self.stats["hs_evicted"] = self.stats.get("hs_evicted", 0) + 1
+        try:
+            tr = getattr(v["w"], "transport", None)
+            if tr is not None: tr.abort()
+            else: v["w"].close()
+        except Exception:
+            pass
+        return True
+
+    def _hs_leave(self, e):
+        if self._hs_tab.pop(id(e), None) is None: return
+        self._hs_pending -= 1
+        for k in e["keys"]:
+            if self._hs_ip.get(k, 0) <= 1: self._hs_ip.pop(k, None)
+            else: self._hs_ip[k] -= 1
+
     async def _handshake(self, reader, writer, inbound):
         """Mutual identity proof bound to this TLS channel (see proto.transport OPEN admission).
-        Returns the peer's identity (address of its ML-DSA key) or None."""
+        Returns the peer's identity (address of its ML-DSA key) or None. X-2: the whole handshake has
+        one deadline, HANDSHAKE_TIMEOUT."""
         from . import transport as T
         # V-067: inbound and outbound handshakes have separate budgets (one IP holding every shared slot
-        # blocked a node's outgoing connections too), and each remote IP may hold only a few unfinished
-        # inbound handshakes (loopback excepted: single-machine test networks).
+        # blocked a node's outgoing connections too); inbound ones are limited per host and subnet (X-2).
         ip = (writer.get_extra_info("peername") or ("?",))[0]
+        slot = None
         if inbound:
-            if self._hs_pending >= self.MAX_PENDING_HANDSHAKES or (
-                    self._hs_ip.get(ip, 0) >= self.HS_PER_IP and not _loopback(ip)):
+            slot = self._hs_enter(ip, writer)
+            if slot is None:
                 self.stats["hs_overload"] = self.stats.get("hs_overload", 0) + 1; return None
-            self._hs_pending += 1; self._hs_ip[ip] = self._hs_ip.get(ip, 0) + 1
         else:
             if self._hs_out >= self.MAX_PENDING_OUT:
                 self.stats["hs_out_overload"] = self.stats.get("hs_out_overload", 0) + 1; return None
             self._hs_out += 1
         net = self.tls["network"]
         try:
-            # V-027 / V-105 (AUTH_VERSION 3), message by message, all inside TLS 1.3:
-            #   1. both sides: hello {v, net, cid, pk, n, kex[, sw, mf]}; the dialer's also carries "ek",
-            #      a fresh ML-KEM-768 encapsulation key. Each hello is checked strictly (T.check_hello)
-            #      and hashed whole (T.hello_hash); both hashes are in every signed transcript below;
-            #   2. dialer -> listener: auth {sig over transcript "c" (no ciphertext yet)};
-            #   3. listener checks it, encapsulates to ek, and replies auth {sig over transcript "s",
-            #      which also covers the ciphertext, ct}, followed by its sealed finished frame;
-            #   4. the dialer checks that and decapsulates. Both derive per-direction traffic keys and
-            #      confirmation keys (proto.pqkex.Session) from the shared secret and the hash of the
-            #      whole greeting. The dialer sends its finished frame; each side checks the other's.
-            #      Only then is the peer returned (and admitted); every later frame is sealed.
-            cid = T.chain_tag(getattr(self.node, "chain_id", None))
-            nonce = os.urandom(16).hex()
-            hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "cid": cid, "pk": self.pk.hex(), "n": nonce,
-                     "kex": T.KEX}
-            dk = None
-            if not inbound:
-                ek, dk = PQ.kem_keygen(); hello["ek"] = ek.hex()
-            if clean_sw(self.software): hello["sw"] = self.software
-            if self.mempool.min_fee_per_byte:                     # so a wallet can refuse to send too little
-                hello["mf"] = self.mempool.min_fee_per_byte
-            T.check_hello(hello, dialer=not inbound)             # never send what a peer must refuse
-            self._write_frame(writer, hello)
-            await writer.drain()
-            ph = await asyncio.wait_for(self._read_frame(reader, T.HELLO_MAX), T.HANDSHAKE_TIMEOUT)
-            if isinstance(ph, dict) and ph.get("t") == "hello" and ph.get("v") != T.AUTH_VERSION:
-                self.stats["hs_wrong_version"] = self.stats.get("hs_wrong_version", 0) + 1   # e.g. not upgraded
-            T.check_hello(ph, dialer=inbound)
-            if ph["net"] != net: raise ValueError("other network")
-            if ph["cid"] != cid:
-                # V-105: the same network name on another chain (a relaunch, or another genesis)
-                self.stats["hs_wrong_chain"] = self.stats.get("hs_wrong_chain", 0) + 1
-                raise ValueError("other chain")
-            ppk = bytes.fromhex(ph["pk"])
-            if inbound:
-                ek = bytes.fromhex(ph["ek"])
-                if not PQ.ek_valid(ek): raise ValueError("missing or malformed ML-KEM key")
-                fp = self._my_fp; nc, ns = ph["n"], nonce; pkc, pks = ppk, self.pk
-                hc, hs = T.hello_hash(ph), T.hello_hash(hello)
-            else:
-                fp = T.peer_fingerprint(writer.get_extra_info("ssl_object")); nc, ns = nonce, ph["n"]
-                pkc, pks = self.pk, ppk
-                hc, hs = T.hello_hash(hello), T.hello_hash(ph)
-            if not fp: raise ValueError("no server certificate")
-            kw = dict(chain_id=cid, pk_client=pkc, pk_server=pks, kem_ek=ek, hello_c=hc, hello_s=hs)
-            def tr(role, ct=b""):
-                return T.auth_transcript(net, fp, nc, ns, role, kem_ct=ct, **kw)
-            if inbound:
-                # V-067: the dialer proves its key first (it sends its auth without waiting for ours), so
-                # an unauthenticated connection can no longer make us sign (~7 ms) or encapsulate for free.
-                pa = await asyncio.wait_for(self._read_frame(reader, T.HELLO_MAX), T.HANDSHAKE_TIMEOUT)
-                psig, _ = T.check_auth(pa, listener=False)
-                if not self.reg.verify(SUITE, "p2p", ppk, tr("c"), psig): raise ValueError("bad auth signature")
-                ct, ss = PQ.kem_encaps(ek)
-                sig = self.reg.sign(SUITE, "p2p", self.sk, tr("s", ct))
-                th = T.session_transcript_hash(net, fp, nc, ns, kem_ct=ct, **kw)
-                sess = PQ.Session(ss, th, dialer=False, **self.pq_limits)
-                self._write_frame(writer, {"t": "auth", "sig": sig.hex(), "ct": ct.hex()})
-                writer.write(sess.finished_frame()); await writer.drain()
-            else:
-                sig = self.reg.sign(SUITE, "p2p", self.sk, tr("c"))
-                self._write_frame(writer, {"t": "auth", "sig": sig.hex()}); await writer.drain()
-                pa = await asyncio.wait_for(self._read_frame(reader, T.HELLO_MAX), T.HANDSHAKE_TIMEOUT)
-                psig, ct = T.check_auth(pa, listener=True)
-                if not self.reg.verify(SUITE, "p2p", ppk, tr("s", ct), psig): raise ValueError("bad auth signature")
-                th = T.session_transcript_hash(net, fp, nc, ns, kem_ct=ct, **kw)
-                sess = PQ.Session(PQ.kem_decaps(dk, ct), th, dialer=True, **self.pq_limits)
-                writer.write(sess.finished_frame()); await writer.drain()
-            # V-105: explicit key confirmation. The peer's first sealed frame must be its finished frame;
-            # nothing else is read, and the peer is not admitted, before it verifies.
-            if not await asyncio.wait_for(self._read_finished(reader, sess), T.HANDSHAKE_TIMEOUT):
-                self.stats["hs_bad_finished"] = self.stats.get("hs_bad_finished", 0) + 1
-                raise ValueError("bad finished frame")
-            writer._cairn_pq = sess.channel
-            writer._cairn_sw = clean_sw(ph.get("sw"))           # informational; see SOFTWARE_VERSION
-            return address(SUITE, ppk)
+            async with asyncio.timeout(T.HANDSHAKE_TIMEOUT):          # X-2: one deadline, not one per read
+                return await self._handshake_steps(reader, writer, inbound, ip, slot, net, T)
         except Exception:
             self.stats["auth_fail"] = self.stats.get("auth_fail", 0) + 1
             return None
         finally:
-            if inbound:
-                self._hs_pending -= 1
-                if self._hs_ip.get(ip, 0) <= 1: self._hs_ip.pop(ip, None)
-                else: self._hs_ip[ip] -= 1
-            else:
-                self._hs_out -= 1
+            if inbound: self._hs_leave(slot)
+            else: self._hs_out -= 1
+
+    async def _handshake_steps(self, reader, writer, inbound, ip, slot, net, T):
+        # V-027 / V-105 (AUTH_VERSION 3), message by message, all inside TLS 1.3:
+        #   1. both sides: hello {v, net, cid, pk, n, kex[, sw, mf]}; the dialer's also carries "ek",
+        #      a fresh ML-KEM-768 encapsulation key. Each hello is checked strictly (T.check_hello)
+        #      and hashed whole (T.hello_hash); both hashes are in every signed transcript below;
+        #   2. dialer -> listener: auth {sig over transcript "c" (no ciphertext yet)};
+        #   3. listener checks it, encapsulates to ek, and replies auth {sig over transcript "s",
+        #      which also covers the ciphertext, ct}, followed by its sealed finished frame;
+        #   4. the dialer checks that and decapsulates. Both derive per-direction traffic keys and
+        #      confirmation keys (proto.pqkex.Session) from the shared secret and the hash of the
+        #      whole greeting. The dialer sends its finished frame; each side checks the other's.
+        #      Only then is the peer returned (and admitted); every later frame is sealed.
+        # U-6: each side sends its own greeting version and accepts the versions in its accepted set;
+        # the link runs the lower of the two (T.link_version), which both transcripts bind.
+        cid = T.chain_tag(getattr(self.node, "chain_id", None))
+        nonce = os.urandom(16).hex()
+        mine = self.auth_version; accepted = frozenset(self.accepted_versions)
+        hello = {"t": "hello", "v": mine, "net": net, "cid": cid, "pk": self.pk.hex(), "n": nonce,
+                 "kex": T.KEX}
+        dk = None
+        if not inbound:
+            ek, dk = PQ.kem_keygen(); hello["ek"] = ek.hex()
+        if clean_sw(self.software): hello["sw"] = self.software
+        if self.mempool.min_fee_per_byte:                     # so a wallet can refuse to send too little
+            hello["mf"] = self.mempool.min_fee_per_byte
+        T.check_hello(hello, dialer=not inbound, accepted=accepted | {mine})   # never send what a peer must refuse
+        self._write_frame(writer, hello)
+        await writer.drain()
+        ph = await self._read_frame(reader, T.HELLO_MAX)
+        if isinstance(ph, dict) and ph.get("t") == "hello" and ph.get("v") not in accepted:
+            self.stats["hs_wrong_version"] = self.stats.get("hs_wrong_version", 0) + 1   # e.g. not upgraded
+        T.check_hello(ph, dialer=inbound, accepted=accepted)
+        if ph["net"] != net: raise ValueError("other network")
+        if ph["cid"] != cid:
+            # V-105: the same network name on another chain (a relaunch, or another genesis)
+            self.stats["hs_wrong_chain"] = self.stats.get("hs_wrong_chain", 0) + 1
+            raise ValueError("other chain")
+        ppk = bytes.fromhex(ph["pk"])
+        lv = T.link_version(mine, ph["v"])
+        if inbound:
+            slot["stage"] = 1
+            # X-3: a banned address is refused before any signature check, encapsulation or signature.
+            # The greeting (free to read) names the key the peer claims; validators are never IP-banned
+            # (_penalize), so only a claim of a validator key goes on to be checked.
+            if self._banned_ip.get(ip, 0) > time.monotonic() and not self._val_ident(address(SUITE, ppk)):
+                self.stats["hs_banned_ip"] = self.stats.get("hs_banned_ip", 0) + 1
+                raise ValueError("banned address")
+            ek = bytes.fromhex(ph["ek"])
+            if not PQ.ek_valid(ek): raise ValueError("missing or malformed ML-KEM key")
+            fp = self._my_fp; nc, ns = ph["n"], nonce; pkc, pks = ppk, self.pk
+            hc, hs = T.hello_hash(ph), T.hello_hash(hello)
+        else:
+            fp = T.peer_fingerprint(writer.get_extra_info("ssl_object")); nc, ns = nonce, ph["n"]
+            pkc, pks = self.pk, ppk
+            hc, hs = T.hello_hash(hello), T.hello_hash(ph)
+        if not fp: raise ValueError("no server certificate")
+        kw = dict(chain_id=cid, pk_client=pkc, pk_server=pks, kem_ek=ek, hello_c=hc, hello_s=hs, version=lv)
+        def tr(role, ct=b""):
+            return T.auth_transcript(net, fp, nc, ns, role, kem_ct=ct, **kw)
+        if inbound:
+            # V-067: the dialer proves its key first (it sends its auth without waiting for ours), so
+            # an unauthenticated connection can no longer make us sign (~7 ms) or encapsulate for free.
+            pa = await self._read_frame(reader, T.HELLO_MAX)
+            psig, _ = T.check_auth(pa, listener=False)
+            if not self.reg.verify(SUITE, "p2p", ppk, tr("c"), psig): raise ValueError("bad auth signature")
+            slot["stage"] = 2; slot["val"] = self._val_ident(address(SUITE, ppk))   # X-2: proven key
+            ct, ss = PQ.kem_encaps(ek)
+            sig = self.reg.sign(SUITE, "p2p", self.sk, tr("s", ct))
+            th = T.session_transcript_hash(net, fp, nc, ns, kem_ct=ct, **kw)
+            sess = PQ.Session(ss, th, dialer=False, **self.pq_limits)
+            self._write_frame(writer, {"t": "auth", "sig": sig.hex(), "ct": ct.hex()})
+            writer.write(sess.finished_frame()); await writer.drain()
+        else:
+            sig = self.reg.sign(SUITE, "p2p", self.sk, tr("c"))
+            self._write_frame(writer, {"t": "auth", "sig": sig.hex()}); await writer.drain()
+            pa = await self._read_frame(reader, T.HELLO_MAX)
+            psig, ct = T.check_auth(pa, listener=True)
+            if not self.reg.verify(SUITE, "p2p", ppk, tr("s", ct), psig): raise ValueError("bad auth signature")
+            th = T.session_transcript_hash(net, fp, nc, ns, kem_ct=ct, **kw)
+            sess = PQ.Session(PQ.kem_decaps(dk, ct), th, dialer=True, **self.pq_limits)
+            writer.write(sess.finished_frame()); await writer.drain()
+        # V-105: explicit key confirmation. The peer's first sealed frame must be its finished frame;
+        # nothing else is read, and the peer is not admitted, before it verifies.
+        if not await self._read_finished(reader, sess):
+            self.stats["hs_bad_finished"] = self.stats.get("hs_bad_finished", 0) + 1
+            raise ValueError("bad finished frame")
+        writer._cairn_pq = sess.channel
+        writer._cairn_sw = clean_sw(ph.get("sw"))           # informational; see SOFTWARE_VERSION
+        writer._cairn_v = lv
+        return address(SUITE, ppk)
 
     def _admit(self, ident, inbound, ip, expected=None):
         """Connection admission. Validators (by STAKE in the current set) always get a slot; anyone
@@ -1632,7 +1731,16 @@ class ConsensusValidator:
         def deny(k):
             self.stats[k] = self.stats.get(k, 0) + 1; return False
         if ident == self.ident: return deny("admit_self")
-        if expected is not None and ident != expected: return deny("admit_wrong_identity")
+        if expected is not None and ident != expected:
+            if (ip, expected, ident) not in self._wrong_id_said and len(self._wrong_id_said) < 256:
+                # X-1: tell the operator once (a seed re-initialised with a new key, or a wrong network
+                # file); the dial loop backs off instead of re-dialing every second
+                self._wrong_id_said.add((ip, expected, ident))
+                import sys
+                print(f"[{self.me[:8]}] PEER IDENTITY MISMATCH: {ip} proved identity {ident}, but {expected} "
+                      f"was expected (network file seed id, or the peer's signed record). Not connected; "
+                      f"retried with back-off", file=sys.stderr, flush=True)
+            return deny("admit_wrong_identity")
         if self._banned.get(ident, 0) > time.monotonic(): return deny("admit_banned")
         peers = [q for (_w, q) in list(self.peers.values())]
         # at most one connection per identity PER DIRECTION (two validators that dial each other
@@ -1694,7 +1802,9 @@ class ConsensusValidator:
             self.stats["bans"] = self.stats.get("bans", 0) + 1
             q.kick = True
 
-    async def _handle(self, reader, writer, inbound=True, expected=None):
+    async def _handle(self, reader, writer, inbound=True, expected=None, admitted=None):
+        """One connection, from the handshake to its close. `admitted` (X-1): an asyncio.Event set once
+        the peer is registered, so a dialer knows whether the attempt succeeded."""
         addr = "%s:%d" % writer.get_extra_info("peername")[:2]
         ident = None
         if self._open_mode():
@@ -1717,7 +1827,17 @@ class ConsensusValidator:
             except Exception: pass
             return
         tag = PQ.TAG if q.chan is not None else 0
-        self.peers[addr] = (writer, q); self.stats["peers"] = max(self.stats["peers"], len(self.peers))
+        # X-4: inbound and outbound links have separate keys ("in/" + address for inbound), and an entry
+        # is never replaced: an inbound connection from an outbound peer's address (same host or NAT,
+        # source port = its listening port) can neither displace nor, on closing, remove that link.
+        key = ("in/" + addr) if inbound else addr
+        if key in self.peers:
+            self.stats["peer_key_busy"] = self.stats.get("peer_key_busy", 0) + 1
+            try: writer.close()
+            except Exception: pass
+            return
+        self.peers[key] = (writer, q); self.stats["peers"] = max(self.stats["peers"], len(self.peers))
+        if admitted is not None: admitted.set()
         self._set_keepalive(writer)
         wtask = asyncio.create_task(self._writer(writer, q))     # dedicated outbound writer
         if self.book is not None:
@@ -1766,7 +1886,8 @@ class ConsensusValidator:
         except Exception:
             pass
         finally:
-            self.peers.pop(addr, None); wtask.cancel()
+            if self.peers.get(key, (None, None))[1] is q: self.peers.pop(key, None)    # X-4: only our own entry
+            wtask.cancel()
             for rid, req in list(self._reqs.items()):
                 if req["q"] is q:                        # outstanding request died with the connection
                     del self._reqs[rid]; self._requeue(req["frm"], req["to"])
@@ -2049,6 +2170,7 @@ class ConsensusValidator:
         False when not all of it applied (the rest is fetched again, from another peer).
         `q`: the sender of an unsolicited run (req is None)."""
         cap = self._ws_ceiling(); h0 = self.node.height()      # items start at h0 + 1 (callers check)
+        pre = bt_recent(self.node.state) if self._ws_clock == "pending" else None   # T-1: anchor's MTP
         if cap is not None and h0 + len(items) > cap:
             # V-080: the weak-subjectivity guard stops sync at the edge of the window (see _ws_tick)
             items = items[:max(0, cap - h0)]
@@ -2066,7 +2188,7 @@ class ConsensusValidator:
             # V-080: what applied before the conflicting block stays applied (and is persisted below)
             conflict = ex; applied = max(0, self.node.height() - h0)
         except BlockFromFuture as ex:
-            # a certified block more than two hours ahead of our clock (proto.blocktime): not invalid,
+            # a certified block more than MAX_FUTURE ahead of our clock (proto.blocktime): not invalid,
             # not yet valid. What applied before it stays applied (and is persisted below); the rest is
             # fetched again once our clock gets there. The sender did nothing wrong: no penalty.
             future = ex; applied = max(0, self.node.height() - h0)
@@ -2085,7 +2207,7 @@ class ConsensusValidator:
             return False
         if applied > 0:
             self.stats["synced_blocks"] += applied
-            if self._ws_clock == "pending": self._ws_capture(items[:applied], h0)   # V-106
+            if self._ws_clock == "pending": self._ws_capture(items[:applied], h0, pre)   # V-106
             if self.certstore is not None:
                 # V-040: persist what we synced, so a recovered node can serve that history too
                 try:
@@ -2180,36 +2302,57 @@ class ConsensusValidator:
         if self._ws_tip_ok and self._ws_clock in (None, "ok"):
             self.ws = "ok"
 
-    def _ws_capture(self, items=None, h0=None):
-        """V-106: note the anchor block's time once this node has the block. From a run of synced
-        blocks just applied (items, starting at h0 + 1), from the node's newest block when the node
-        stands at the anchor, or from the certificate store."""
+    def _ws_capture(self, items=None, h0=None, pre=None):
+        """V-106 / T-1: note the anchor's median time past (the median of the anchor block's time and
+        the ten before it, as the state after the anchor records it) once this node has the block.
+        From a run of synced blocks just applied (items, starting at h0 + 1; `pre`: the time window of
+        the state at h0), from the node's own state when it stands at the anchor, or from the
+        certificate store. No time mark after the anchor can be earlier than this value, so the stake
+        that voted at the anchor cannot be released before it + unbond_time by the chain's own clock.
+        If the ten blocks before the anchor are not at hand, the anchor block's own time is used
+        (ws_window_seconds keeps a margin for that case)."""
+        from . import blocktime as BT
         a = self._ws_anchor
         if self._ws_anchor_time is not None: return
         try:
             if items is not None and h0 is not None and h0 < a <= h0 + len(items):
-                self._ws_anchor_time = int(block_from_dict(items[a - h0 - 1]["blk"]).time)
+                times = [int(block_from_dict(it["blk"]).time) for it in items[:a - h0]]
+                if pre:
+                    self._ws_anchor_time = BT.median((list(pre) + times)[-BT.MTP_WINDOW:])
+                else:
+                    self._ws_anchor_time = times[-1]
             elif self.node.height() == a:
-                self._ws_anchor_time = self.node.block_time()
+                self._ws_anchor_time = self.node.median_time_past()
             elif self.node.height() > a and self.certstore is not None:
                 row = self.certstore.get(a)
-                if row is not None: self._ws_anchor_time = int(block_from_dict(row["blk"]).time)
+                if row is not None:
+                    times = []
+                    for h in range(max(1, a - BT.MTP_WINDOW + 1), a + 1):
+                        r = row if h == a else self.certstore.get(h)
+                        if r is None: break
+                        times.append(int(block_from_dict(r["blk"]).time))
+                    else:
+                        if len(times) < BT.MTP_WINDOW:
+                            g = BT.genesis_time(self.node.state)
+                            if g is not None: times = [g] + times
+                        self._ws_anchor_time = BT.median(times[-BT.MTP_WINDOW:]); return
+                    self._ws_anchor_time = int(block_from_dict(row["blk"]).time)
         except Exception:
             pass
 
     def _ws_clock_judge(self, now=None):
-        """V-106: the anchor judged by this node's own clock. Stale when the anchor block's time is more
-        than ws_window_s + MAX_FUTURE before the clock: MAX_FUTURE (two hours) is the clock difference
-        that block-time policy already tolerates (proto.blocktime), so a node whose clock is up to two
-        hours fast is not called stale wrongly, and a block time ahead of the clock counts as fresh.
+        """V-106: the anchor judged by this node's own clock. Stale when the anchor's median time past
+        is more than ws_window_s before the clock. T-1: ws_window_s is the unbonding period LESS a
+        margin (proto.checkpoints.ws_window_seconds), so every uncertainty (block times ahead of the
+        clocks, this node's own clock error) errs on the safe side: the anchor is called stale before
+        any stake that voted at it can be released, never after. A time ahead of the clock is fresh.
         A checkpoint above our height has no known time until its block is applied; until then the
         judgement waits (and "refuse" syncs no further than the checkpoint, _ws_ceiling)."""
         if self._ws_clock != "pending" or self.ws == "stale": return
         if self._ws_anchor_time is None: self._ws_capture()
         t = self._ws_anchor_time
         if t is None: return
-        from .blocktime import MAX_FUTURE
-        if self.node.clock() - t > self.ws_window_s + MAX_FUTURE:
+        if self.node.clock() - t > self.ws_window_s:
             self._ws_clock = "stale"
             self._ws_stale(time.monotonic() if now is None else now, "clock")
         else:
@@ -2230,11 +2373,11 @@ class ConsensusValidator:
                else "syncing anyway (weak_subjectivity: warn)")
         if self._ws_why == "clock":
             age = self.node.clock() - self._ws_anchor_time
-            what = (f"this node's newest trusted block {self._ws_anchor} has time {iso(self._ws_anchor_time)}, "
-                    f"{age / 86400:.1f} days before this computer's clock; the unbonding period is about "
-                    f"{self.ws_window_s / 86400:.1f} days ({self.ws_window_s} s)")
+            what = (f"this node's newest trusted block {self._ws_anchor} has median time {iso(self._ws_anchor_time)}, "
+                    f"{age / 86400:.1f} days before this computer's clock; the trusting period (the unbonding "
+                    f"period less a safety margin) is {self.ws_window_s / 86400:.2f} days ({self.ws_window_s} s)")
         else:
-            what = (f"the network tip {self._ws_tip} is more than {self.ws_window} blocks (the unbonding "
+            what = (f"the network tip {self._ws_tip} is more than {self.ws_window} blocks (inside the unbonding "
                     f"delay) past this node's newest trusted point {self._ws_anchor}")
         print(f"[{self.me[:8]}] WEAK SUBJECTIVITY: {what}. A history signed by keys that have since unbonded "
               f"cannot be told from the real one. {act}. Restart with a recent --checkpoint HEIGHT:BLOCKID "
@@ -2265,6 +2408,63 @@ class ConsensusValidator:
                                        # V-106: the clock check
                                        "window_seconds": self.ws_window_s, "clock": self._ws_clock,
                                        "anchor_time": self._ws_anchor_time, "stale_by": self._ws_why})}
+
+    # ---------- T-4: clock-skew signals ----------
+    CLOCK_SAMPLES = 63           # proposals kept for the offset median
+    CLOCK_SKEW_WARN = 60.0       # s: median offset beyond which the node warns (Bitcoin Core warns at 10 min
+                                 # with 10-minute blocks; with 5-second blocks a minute is already large)
+    CLOCK_SAY_EVERY = 600.0      # s between repeated warnings
+
+    def _note_proposal_time(self, blk):
+        """Remember how far another validator's proposal time is from our clock. A proposer stamps its
+        own clock (or MTP + 1 when its clock is behind), so the median over recent proposals estimates
+        how far this node's clock is from the other validators' (Bitcoin Core's peer time offset, from
+        the blocks themselves: no message format changes)."""
+        t = getattr(blk, "time", 0)
+        if not t or self.node.admission is None or getattr(blk, "proposer", None) == self.me: return
+        k = (blk.height, t, blk.proposer)
+        if k == getattr(self, "_clk_last", None): return
+        self._clk_last = k
+        try: off = float(t) - float(self.node.clock())
+        except Exception: return
+        ring = self.__dict__.setdefault("_clk_off", [])
+        ring.append(off)
+        if len(ring) > self.CLOCK_SAMPLES: del ring[0]
+
+    def clock_status(self) -> dict:
+        """T-4: signals that this node's clock disagrees with the network's, for status reports.
+        prop_future: proposals refused because their time was more than MAX_FUTURE ahead of our clock
+        (our clock slow, or a proposer's fast); future_deferred: finalized blocks we had to wait for (our
+        clock slow); proposal_offset_s: median of (proposal time - our clock) over recent proposals by
+        others (positive: they are ahead of us); clock_minus_block_time_s: our clock minus the newest
+        block's time (normally about one block interval; large and negative means our clock is slow)."""
+        from .blocktime import MAX_FUTURE
+        offs = sorted(self.__dict__.get("_clk_off", ()))
+        med = round(offs[len(offs) // 2], 1) if offs else None
+        bt_ = self.node.block_time() if self.node.admission is not None else None
+        try: behind = round(float(self.node.clock()) - bt_, 1) if bt_ else None
+        except Exception: behind = None
+        warn = None
+        if med is not None and len(offs) >= 5 and abs(med) > self.CLOCK_SKEW_WARN:
+            warn = (f"other validators' proposals are dated {med:+.0f} s from this computer's clock (median of "
+                    f"{len(offs)}); blocks more than {MAX_FUTURE} s ahead are refused. Check that this clock is "
+                    f"synchronized (NTP)")
+        elif self.stats.get("future_deferred", 0) and behind is not None and behind < -self.CLOCK_SKEW_WARN:
+            warn = (f"the newest block is dated {-behind:.0f} s ahead of this computer's clock: this clock may "
+                    f"be slow. Check that it is synchronized (NTP)")
+        return {"prop_future": self.stats.get("prop_future", 0),
+                "future_deferred": self.stats.get("future_deferred", 0),
+                "proposal_offset_s": med, "proposal_samples": len(offs),
+                "clock_minus_block_time_s": behind, "max_future_s": MAX_FUTURE, "warning": warn}
+
+    def _clock_say(self, now):
+        """Log the clock warning (at most every CLOCK_SAY_EVERY seconds)."""
+        if now - getattr(self, "_clk_said", float("-inf")) < self.CLOCK_SAY_EVERY: return
+        w = self.clock_status()["warning"]
+        if w:
+            self._clk_said = now
+            import sys
+            print(f"[{self.me[:8]}] CLOCK: {w}", file=sys.stderr, flush=True)
 
     def _apply_sync_items(self, items, ids=None, certs=None) -> int:
         """Verify every finality certificate and apply the contiguous verified prefix (overridable
@@ -2791,14 +2991,24 @@ class ConsensusValidator:
         finally:
             for t in dialers: t.cancel()
 
+    DIAL_REFUSED_MIN = 2.0       # s: X-1, first wait after a dial refused after TLS (or a link that closed at once)
+    DIAL_REFUSED_MAX = 60.0      # s: ... doubling up to this
+    USEFUL_SESSION_S = 10.0      # s: an admitted link that lasted this long resets the back-off
+
     async def _dial_loop(self, h, p):
+        """X-1: one dialer per bootstrap peer. It waits for the outcome of each attempt (never a second
+        handshake to the same peer while one is pending). Connection failures back off from 0.5 s to
+        DIAL_BACKOFF_MAX; an attempt refused after TLS (wrong identity, full, banned, failed greeting)
+        or a link that closes within USEFUL_SESSION_S backs off from DIAL_REFUSED_MIN to
+        DIAL_REFUSED_MAX. Only a link that stayed up USEFUL_SESSION_S resets the back-off."""
         import random
         a = "%s:%d" % (h, p)
-        backoff = 0.5
+        backoff = 0.5; refused = 0.0
         while self.running:
-            if a in self.peers:
-                backoff = 0.5
+            if a in self.peers or a in self._dialing:
                 await asyncio.sleep(1.0); continue
+            outcome = "fail"
+            self._dialing.add(a)
             try:
                 expected = None
                 if self._open_mode():
@@ -2816,15 +3026,27 @@ class ConsensusValidator:
                     coro = asyncio.open_connection(h, p, **self._src_kw())
                     limit = self.CONNECT_TIMEOUT
                 r, w = await (coro if limit is None else asyncio.wait_for(coro, limit))
-                asyncio.create_task(self._handle(r, w, inbound=False, expected=expected))
-                backoff = 0.5
-                await asyncio.sleep(1.0)                          # let _handle register the peer
+                ev = asyncio.Event(); t0 = time.monotonic()
+                await self._handle(r, w, inbound=False, expected=expected, admitted=ev)   # the whole session
+                outcome = ("useful" if time.monotonic() - t0 >= self.USEFUL_SESSION_S else "short") \
+                    if ev.is_set() else "refused"
             except Exception as e:
                 self.stats["dial_fail"] = self.stats.get("dial_fail", 0) + 1
                 if os.environ.get("CAIRN_DEBUG"):
                     import sys; print(f"[conn-err {h}:{p}] {type(e).__name__}: {e}", file=sys.stderr)
+            finally:
+                self._dialing.discard(a)
+            if not self.running: break
+            if outcome == "useful":                  # X-1: only a useful session resets the back-off
+                refused = 0.0; backoff = 0.5
+                await asyncio.sleep(1.0)
+            elif outcome == "fail":
                 await asyncio.sleep(backoff * (0.5 + random.random()))   # jittered: no reconnect storms
                 backoff = min(backoff * 2, self.DIAL_BACKOFF_MAX)
+            else:
+                self.stats["dial_refused"] = self.stats.get("dial_refused", 0) + 1
+                refused = min(self.DIAL_REFUSED_MAX, max(self.DIAL_REFUSED_MIN, refused * 2))
+                await asyncio.sleep(refused * (1.0 + 0.5 * random.random()))
 
     async def _open_conn(self, h, p):
         from . import transport as T
@@ -2867,8 +3089,13 @@ class ConsensusValidator:
         host, port = self.tls.get("advertise", (self.host, self.port))
         if not PB.addr_ok(host, port, self.tls.get("allow_local_addrs", False)):
             self._my_rec = None; return                    # nothing routable to announce: listen only
-        self._my_rec = PB.make_record(self.reg, SUITE, self.sk, self.pk, self.tls["network"], host, port)
+        self._my_rec = PB.make_record(self.reg, SUITE, self.sk, self.pk, self.tls["network"], host, port,
+                                      cid=self._chain_tag())
         self._my_rec_t = time.time()
+
+    def _chain_tag(self) -> str:
+        from .transport import chain_tag
+        return chain_tag(getattr(self.node, "chain_id", None))
 
     def peer_versions(self) -> dict:
         """{announced software version: number of connected peers}; "" = announced none (pre-RC3.1)."""
@@ -2934,7 +3161,8 @@ class ConsensusValidator:
         if len(self._outd) >= target: return
         outs = [q for (_w, q) in list(self.peers.values()) if not q.inbound]
         groups = {self._group(getattr(q, "addr", q.ip)) for q in outs} | {self._group(a) for a in self._outd}
-        addrs = set(self.peers) | set(self._outd) | {"%s:%d" % (h, p) for (h, p) in self.bootstrap}
+        addrs = ({k for k in self.peers if not str(k).startswith("in/")} | set(self._outd) | self._dialing
+                 | {"%s:%d" % (h, p) for (h, p) in self.bootstrap})
         mono = time.monotonic()
         idents = ({q.ident for (_w, q) in list(self.peers.values())} | set(self._outd.values())
                   | {i for i, t in self._banned.items() if t > mono})
@@ -2958,12 +3186,16 @@ class ConsensusValidator:
 
     async def _dial_once(self, addr, ident):
         h, p = addr.rsplit(":", 1)
+        if addr in self._dialing:                        # X-1: a handshake to it is already in progress
+            self._outd.pop(addr, None); return
+        self._dialing.add(addr)
         try:
             r, w = await self._open_conn(h, int(p))
             await self._handle(r, w, inbound=False, expected=ident)
         except Exception:
             self._bump("disc_dial_fail")
         finally:
+            self._dialing.discard(addr)
             self._outd.pop(addr, None)
 
     def _stale_after(self):
@@ -2993,6 +3225,7 @@ class ConsensusValidator:
             await asyncio.sleep(1.0)
             now = time.monotonic()
             self._check_stale(now)
+            self._clock_say(now)                         # T-4
             if self.book is None: continue
             if self._my_rec is None or time.time() - self._my_rec_t > self.REC_EVERY:
                 old = self._my_rec; self._sign_record()
@@ -3010,7 +3243,8 @@ class ConsensusValidator:
     def _start_discovery(self):
         self.book = PB.AddrBook.load(self.node.path + ".peers", self.reg, SUITE, self.tls["network"], self.ident,
                                      self.tls.get("allow_local_addrs", False),
-                                     split_local=bool(self.tls.get("local_groups", False)))
+                                     split_local=bool(self.tls.get("local_groups", False)),
+                                     cid=self._chain_tag())          # X-8: records bind the chain id
         self._sign_record()
         boot = {"%s:%d" % (h, p) for (h, p) in self.bootstrap}
         for a in PB.take_anchors(self.node.path + ".anchors")[:self.ANCHORS]:
