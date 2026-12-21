@@ -309,15 +309,15 @@ class Chain:
         if held != st.supply() or st.supply() + adm.burned(st) != self.genesis_supply:
             self.fail("SUPPLY", (held, st.supply(), adm.burned(st), self.genesis_supply))
         for r in adm.correlation_records(st):
-            if r[4] > r[2]: self.fail("PENALTY_ABOVE_WEIGHT", r)
-            if not r[5] and adm.unbonding_of(st, r[0]): self.fail("HELD_HAS_QUEUE", r[0])
+            if r[adm.R_BURNED] > r[adm.R_W]: self.fail("PENALTY_ABOVE_WEIGHT", r)
+            if not r[adm.R_SETTLED] and adm.unbonding_of(st, r[adm.R_ADDR]): self.fail("HELD_HAS_QUEUE", r[adm.R_ADDR])
 
 
 # =========================================================================== parameters
 def params(**kw):
     d = dict(epoch=6, delay=2, min_bond=100, max_validators=6, max_candidates=10, unbond_delay=6 + 2 + 6 + 2,
              evidence_max_age=6, commit_every=1, commit_lag=1, live_window=6, min_signed_bps=5000,
-             jail_blocks=3, double_sign_bps=500, corr_mult=3, corr_window=4)
+             jail_blocks=3, double_sign_bps=500, corr_mult=3)
     d.update(kw)
     return AdmissionParams(**d).validate()
 
@@ -605,7 +605,7 @@ class TestFindings(unittest.TestCase):
         and E1 failed). RC8 (owner decision 4): the block that tombstones the last eligible member HALTS
         the chain; no later block is valid, so the tombstoned keys decide nothing more and nobody is
         admitted."""
-        p = params(delay=1, corr_window=2, evidence_max_age=3, unbond_delay=6 + 1 + 3 + 1)
+        p = params(delay=1, evidence_max_age=3, unbond_delay=6 + 1 + 3 + 1)
         g = honest(2, 10**6) + [(addr("cheap"), 10**9, 0)]
         H = [a for a, _b, _s in g[:2]]; cheap = addr("cheap")
         c = Chain(p, g, attacker=[cheap], strict=False)
@@ -1211,7 +1211,6 @@ if HAVE_HYPOTHESIS:
                 double_sign_bps=data.draw(st.sampled_from([0, 500, 10_000]), "ds_bps"),
                 downtime_bps=data.draw(st.sampled_from([0, 0, 1000]), "dt_bps"),
                 corr_mult=data.draw(st.sampled_from([0, 3, 3]), "corr_mult"),
-                corr_window=data.draw(st.integers(0, 6), "corr_window"),
                 unbond_time=(60 * (epoch + delay + ema) + 61) if times else 0,
                 evidence_max_age_time=60 * ema if times else 0,
                 jail_time=30 if times else 0,
@@ -1320,13 +1319,13 @@ def explore(depth=6, verbose=True):
     """Every sequence of `depth` blocks over a small model, each block carrying ONE action from:
     nothing, a newcomer bond (2 sizes), a top-up, an unbond of a third / everything, an unjail, a key
     rotation, one validator offline / all online, a double-sign of one member / of all members.
-    3 genesis validators (stakes 300, 200, 100) + 1 newcomer; epoch 2, delay 1, corr_window 1,
+    3 genesis validators (stakes 300, 200, 100) + 1 newcomer; epoch 2, delay 1,
     evidence_max_age 2. States are deduplicated by (state root, height, offline set, registered-key
     model, pending evidence). Returns (sequences explored, distinct states, violations by code)."""
     import copy
     p = AdmissionParams(epoch=2, delay=1, min_bond=100, max_validators=3, max_candidates=5, unbond_delay=2 + 1 + 2 + 1,
                         evidence_max_age=2, commit_every=1, commit_lag=1, live_window=2, min_signed_bps=5000,
-                        jail_blocks=1, double_sign_bps=500, corr_mult=3, corr_window=1).validate()
+                        jail_blocks=1, double_sign_bps=500, corr_mult=3).validate()
     V = [addr("e0"), addr("e1"), addr("e2")]; N = addr("eN")
     root = Chain(p, [(V[0], 10**6, 300), (V[1], 10**6, 200), (V[2], 10**6, 100), (N, 10**6, 0)],
                  attacker=[N], strict=False)

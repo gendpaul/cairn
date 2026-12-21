@@ -553,7 +553,9 @@ class TestLive(unittest.TestCase):
 
     def test_double_signer(self):
         good, f, tip = self._run(7930, "equivocate"); st = good[0].node.state
-        self.assertEqual(adm.jail_info(st, f)[1], 1); self.assertEqual(adm.burned(st), W * 5 // 100)
+        # 5 % at inclusion; RC8 (S-1): once the record settles (inclusion + evidence_max_age + epoch +
+        # delay blocks, which this run may reach), 3 x S/T = 3 x 1/5 of the weight in total
+        self.assertEqual(adm.jail_info(st, f)[1], 1); self.assertIn(adm.burned(st), (W * 5 // 100, W * 3 // 5))
         self.assertNotIn(f, good[0].node.validators); self.assertGreater(tip, 40)
 
     def test_offline(self):

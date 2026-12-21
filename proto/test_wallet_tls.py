@@ -77,9 +77,13 @@ class TestOptions(unittest.TestCase):
         wallet.CONN.clear(); wallet.CONN.update(self.saved)
 
     def test_parse(self):
-        rest = wallet._take_options(["send", "ks", "db", "--net", "n1", "to", "5", "--node-id=crn1x", "1", "h", "7"])
+        # RC8 (X-5): --node-id must be a valid address; the all-capitals spelling is lowered
+        nid = K[0][0]
+        rest = wallet._take_options(["send", "ks", "db", "--net", "n1", "to", "5", f"--node-id={nid.upper()}", "1", "h", "7"])
         self.assertEqual(rest, ["send", "ks", "db", "to", "5", "1", "h", "7"])
-        self.assertEqual((wallet.CONN["mode"], wallet.CONN["net"], wallet.CONN["node_id"]), ("tls", "n1", "crn1x"))
+        self.assertEqual((wallet.CONN["mode"], wallet.CONN["net"], wallet.CONN["node_id"]), ("tls", "n1", nid))
+        with self.assertRaises(SystemExit):              # a malformed identity is refused when read
+            wallet._take_options(["send", "--node-id=crn1x"])
 
     def test_plain_excludes_identity_checks(self):
         with self.assertRaises(SystemExit):

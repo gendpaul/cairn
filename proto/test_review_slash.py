@@ -384,22 +384,19 @@ class TestHoldingsAndLocks(unittest.TestCase):
 # ---------------------------------------------------------------------------------------- simultaneous slashing
 class TestMassSlashing(unittest.TestCase):
     def test_everyone_double_signs_set_is_kept_with_zero_stake(self):
-        """A shared software defect makes every validator double-sign at one height. Each loses all of
-        its weight (3 x 100 % capped). The chain does not halt: an empty set never replaces a set, so
-        the tombstoned validators keep voting, now with no stake behind their weight, until another
-        candidate bonds; that candidate then takes the whole set at the next boundary (no entry cap)."""
+        """A shared software defect makes every validator double-sign at one height. On RC7 the
+        tombstoned set kept voting with no stake behind it, and the next candidate took the whole set
+        at the next boundary, past the entry cap (S-5 / W-1). RC8 (owner decision 4): the block that
+        removes the last eligible member records a HALT and schedules nothing; no later block is valid
+        (consensus_min.execute_block refuses it), so nobody is admitted."""
         p = AdmissionParams(**{**PM.to_dict(), "max_validators": 4, "max_candidates": 5})
         m = Model(p, [1000, 1000, 1000, 1000, 500]); vs = m.addrs[:4]; out = m.addrs[4]
         self.assertEqual(set(adm.latest_set(m.st)), set(vs))
         m.to(3); m.block(ev=[fev(v, 3) for v in vs])
-        m.to(m.h + p.delay)
-        self.assertEqual(set(adm.set_at(m.st, m.h + 1)), set(vs), "the tombstoned set stays in force")
-        m.settle_all()
-        self.assertEqual([m.st.stake(v) for v in vs], [0] * 4)
-        self.assertEqual(adm.burned(m.st), 4000)
-        nb = -(-(m.h + 1) // p.epoch) * p.epoch
-        m.to(nb + p.delay)
-        self.assertEqual(adm.set_at(m.st, m.h + 1), {out: 500}, "a candidate takes the whole set at once")
+        self.assertIsNotNone(adm.halted(m.st), "the chain halts when no member is eligible")
+        self.assertEqual(adm.halted(m.st)[0], m.h)
+        self.assertEqual(set(adm.latest_set(m.st)), set(vs), "the halting block schedules no new set")
+        self.assertNotIn(out, adm.latest_set(m.st))
 
     def test_two_thirds_removed_at_once_the_rest_continue(self):
         m = Model(PM, [1000] * 9); bad = m.addrs[:6]
