@@ -11,7 +11,7 @@ Votes are signed with the 'vote' domain (binds network/version/suite), and the s
 include height+round+step+block_hash, so votes cannot be confused across heights/rounds/nets.
 """
 from __future__ import annotations
-import asyncio, json, os, random, sqlite3, threading, time, hashlib, zlib
+import asyncio, json, os, random, re, sqlite3, threading, time, hashlib, zlib
 from collections import OrderedDict
 from collections.abc import Mapping
 from . import codec
@@ -150,7 +150,9 @@ def build_blocks_frame(db, a: int, b: int, max_bytes: int, rid=None, lookup=None
 
 class DoubleSignGuard:
     """Persist every signed (height,round,step)->block_hash; refuse to sign a conflicting one
-    even after a crash/restart (prevents a restarted validator from equivocating).
+    even after a crash/restart (prevents a restarted validator from equivocating). Since RC8 (U-11)
+    proposals are recorded too, as step "propose"; older releases read such a line as an unknown step
+    and ignore it, so the file keeps one form across releases.
 
     Two watermarks bound signing safety independently of the (possibly pruned) per-vote map:
       * high_water — the max height ever signed; the engine resumes above it, so any attempt to
@@ -164,11 +166,12 @@ class DoubleSignGuard:
         self.path = path; self.signed = {}; self.high_water = 0; self.floor = 0
         self.pending = set()                     # reserved, not yet durable (V-050)
         if os.path.exists(path):
-            for line in open(path):
-                try:
-                    h, r, s, b = json.loads(line); self.signed[(h, r, s)] = b
-                    if h > self.high_water: self.high_water = h
-                except Exception: pass
+            with open(path) as f:
+                for line in f:
+                    try:
+                        h, r, s, b = json.loads(line); self.signed[(h, r, s)] = b
+                        if h > self.high_water: self.high_water = h
+                    except Exception: pass
     def set_floor(self, h):
         """Re-establish anti-equivocation protection after a restore that dropped the vote log."""
         if h > self.floor: self.floor = h
@@ -202,6 +205,80 @@ class DoubleSignGuard:
         if min_h <= 0: return
         for k in [k for k in self.signed if k[0] < min_h]:
             del self.signed[k]
+
+    def highest_round(self, h) -> int:
+        """The highest round at which anything (vote or proposal) was signed at height h, or -1."""
+        return max((r for (gh, r, _s) in self.signed if gh == h and type(r) is int), default=-1)
+
+
+class LockJournal:
+    """U-2 (RC8): what Tendermint's write-ahead log gives back after a restart, for the one thing the
+    vote log cannot rebuild: the evidence that lets a lock be released.
+
+    A validator that sees more than 2/3 of the stake prevote a block in a round takes that block as
+    its "valid value" (and, if it is still in the prevote step, locks on it and precommits it). Its
+    next proposal must re-propose that block with the signed prevotes as proof (V-022/V-079); peers
+    locked on an older value are released only by such a proof. The vote log (chain.db.votes) keeps
+    the lock (V-065) but not the block or the prevotes, so before RC8 a restart of validators holding
+    more than 1/3 while locked on an unfinalized block halted that height for good.
+
+    The file is chain.db.pol, beside the vote log. Each record is one JSON line {"h", "r", "b", "blk",
+    "pv"}: height, round, block id, the block
+    (or null if we never received it) and the >2/3 signed prevotes for it at that round. It is made
+    durable BEFORE the precommit for that block is signed (ConsensusValidator._emit_vote), so every
+    lock on disk has its proof on disk. Only the current height matters: when a new height starts,
+    a file that holds nothing for it is emptied. A torn last line is ignored. Restored records are
+    checked like any received certificate (signatures, validator set, > 2/3), so a damaged or
+    edited file can cost liveness, never safety: the locking rules themselves are unchanged."""
+    def __init__(self, path):
+        self.path = path
+        self.done = set()                            # (h, r, b) already durable (or restored)
+        self.writer = None                           # a durable.VoteLogWriter while serving
+
+    _H = re.compile(r'\{"h":(\d+),')
+
+    @classmethod
+    def _height(cls, line):
+        """A record's height from the start of its line (records are written with "h" first), without
+        parsing the block it carries; None if unreadable."""
+        m = cls._H.match(line)
+        return int(m.group(1)) if m else None
+
+    def load(self, h) -> list:
+        out = []
+        try:
+            with open(self.path) as f:
+                for line in f:
+                    if self._height(line) != h: continue
+                    try:
+                        rec = json.loads(line)
+                        if isinstance(rec, dict) and rec.get("h") == h: out.append(rec)
+                    except Exception: pass                   # e.g. a torn last line
+        except FileNotFoundError:
+            pass
+        return out
+
+    def reset(self, h):
+        """At the start of height h: empty the file if it holds nothing for h or later. Not forced to
+        disk: a record of a lower height that survives a crash is ignored by load()."""
+        try:
+            if os.path.getsize(self.path) == 0: return
+        except OSError:
+            return
+        with open(self.path) as f:
+            for line in f:
+                lh = self._height(line)
+                if lh is not None and lh >= h: return
+        if self.writer is not None: self.writer.submit_truncate()
+        else: open(self.path, "w").close()
+        self.done = {k for k in self.done if k[0] >= h}
+
+    @staticmethod
+    def line(rec) -> str: return json.dumps(rec, separators=(",", ":")) + "\n"
+
+    def write_sync(self, rec):
+        with open(self.path, "a") as f:
+            f.write(self.line(rec)); f.flush(); os.fsync(f.fileno())
 
 
 class ConsensusValidator:
@@ -261,6 +338,9 @@ class ConsensusValidator:
             raise ValueError("min_fee_per_byte must be a whole number of pebbles, 0 or more")
         self.mempool.min_fee_per_byte = min_fee_per_byte          # node policy (proto.mempool)
         self.guard = DoubleSignGuard(node.path + ".votes")
+        self.lockj = LockJournal(node.path + ".pol")    # U-2: the proof behind a lock (RC8)
+        self.refused = None                              # U-4: the last finalized block this node refused
+        self._refused_said = (None, 0.0)                 # (height, time) of the last such log line
         self._votelog = None                             # V-050 I/O thread, started by serve()
         self._shut = False                               # serve() has ended: sign nothing more
         self._pump_lock = None                           # serializes engine-output handling (V-050)
@@ -770,11 +850,110 @@ class ConsensusValidator:
         if lk is not None:
             self.engine.locked_round, self.engine.locked_value = lk
             self.stats["lock_restored"] = self.stats.get("lock_restored", 0) + 1
-        self.engine.start_round(0)
+        # U-2: and the valid value with its proof (the >2/3 prevotes) and its block, from the lock journal
+        self._restore_valid(h)
+        # U-11: resume after the highest round we signed anything in at this height (vote or proposal),
+        # so a restarted proposer never signs a second, different proposal for a round. Skipping rounds
+        # is always safe (Tendermint's round-skip does the same); the lock is kept.
+        r0 = self.guard.highest_round(h) + 1
+        if r0 > 0: self.stats["round_resumed"] = r0
+        self.engine.start_round(r0)
         self._t_round_start[h] = time.perf_counter()
-        self.round_deadline = time.monotonic() + self.round_timeout + self.block_interval
-        self._propose_if_proposer()                      # proposer for round 0 proposes
-        self._last_round = (h, 0)
+        self.round_deadline = time.monotonic() + self.round_timeout + (self.block_interval if r0 == 0 else 0)
+        self._propose_if_proposer()                      # proposer for this round proposes
+        self._last_round = (h, r0)
+
+    def _pol_votes(self, h, r, bid, votes):
+        """The votes in `votes` that form a valid prevote certificate for `bid` at (h, r) under our
+        current validator set and keys, or None. Used for what we read back from the lock journal."""
+        ok = {}
+        for m in votes if isinstance(votes, list) else ():
+            try:
+                if not (wire_vote_ok(m) and m["h"] == h and m["r"] == r and m["s"] == PREVOTE
+                        and m["b"] == bid and m["v"] in self.stakes and m["v"] not in ok
+                        and self._verify_vote(m)):
+                    continue
+            except Exception:
+                continue
+            ok[m["v"]] = strict_vote(m)
+        if sum(self.stakes[v] for v in ok) * 3 <= sum(self.stakes.values()) * 2: return None
+        return ok
+
+    def _restore_valid(self, h):
+        """U-2: rebuild the valid value, its round, its prevote certificate and its block from the lock
+        journal. Without them a validator locked on an unfinalized block could never get the others to
+        prevote it again (they need the proof), nor prevote anything else (it is locked)."""
+        e = self.engine
+        self.lockj.reset(h)
+        for rec in sorted(self.lockj.load(h), key=lambda x: x["r"] if type(x.get("r")) is int else -1):
+            r, bid = rec.get("r"), rec.get("b")
+            if type(r) is not int or r < 0 or not isinstance(bid, str) or not bid: continue
+            blk = None
+            if rec.get("blk") is not None:
+                try:
+                    blk = block_from_dict(rec["blk"])
+                    if blk.height != h or blk.new_root or block_id(blk) != bid: blk = None
+                except Exception:
+                    blk = None
+            if blk is not None: self.blocks[bid] = blk
+            pol = self._pol_votes(h, r, bid, rec.get("pv"))
+            if pol is None:
+                self.stats["lock_journal_bad"] = self.stats.get("lock_journal_bad", 0) + 1; continue
+            for v, m in pol.items():
+                e.prevotes.setdefault(r, {}).setdefault(v, bid)
+                self.signed_pv.setdefault((r, v, bid), m)
+            if r > e.valid_round: e.valid_value, e.valid_round = bid, r
+            self.lockj.done.add((h, r, bid))
+        if e.valid_round >= 0: self.stats["valid_restored"] = self.stats.get("valid_restored", 0) + 1
+        lb = self.blocks.get(e.locked_value) if e.locked_value is not NIL else None
+        if lb is not None and not self._proposal_valid(e.locked_value, lb):
+            # U-3: locked on a block this software refuses (a rule switched at this very height, or a
+            # rollback). If validators holding more than 1/3 are in the same state, this height can never
+            # be finalized: the lock may not be released without a newer certificate. Say so loudly.
+            self.stats["locked_block_refused"] = self.stats.get("locked_block_refused", 0) + 1
+            import sys
+            print(f"[{self.me[:8]}] WARNING: locked at height {h} (round {e.locked_round}) on block "
+                  f"{e.locked_value[:16]}, which this software refuses. If validators holding more than a third "
+                  "of the stake are locked on it, this height cannot be finalized: a rule change must take effect "
+                  "above the highest height any validator signed (docs/UPGRADES.md, 'If an upgrade fails').",
+                  file=sys.stderr, flush=True)
+
+    def _pol_record(self, h, r, bid):
+        """The lock-journal record for a prevote quorum on `bid` at (h, r): the block (if we hold it) and
+        the signed prevotes that formed the quorum. None if already durable or not buildable."""
+        e = self.engine
+        if (h, r, bid) in self.lockj.done or e is None or e.height != h: return None
+        mine = e.prevotes.get(r, {})
+        pv = [m for (rr, v, b), m in sorted(self.signed_pv.items(), key=lambda kv: kv[0][1])
+              if rr == r and b == bid and mine.get(v) == bid]
+        if sum(self.stakes.get(m["v"], 0) for m in pv) * 3 <= sum(self.stakes.values()) * 2:
+            return None                                  # (our own prevote was refused): no proof to keep
+        blk = self.blocks.get(bid)
+        return {"h": h, "r": r, "b": bid, "blk": block_to_dict(blk) if blk is not None and blk.height == h else None,
+                "pv": pv}
+
+    async def _write_pol(self, rec) -> bool:
+        """Make a lock-journal record durable. False (and a storage halt) if it could not be."""
+        try:
+            if self.lockj.writer is None: self.lockj.write_sync(rec)
+            else: await asyncio.wrap_future(self.lockj.writer.submit(self.lockj.line(rec)))
+        except Exception as ex:
+            if not self.running: return False
+            self._storage_halt("lock_journal_write_failed", ex); return False
+        self.lockj.done.add((rec["h"], rec["r"], rec["b"]))
+        self.stats["pol_saved"] = self.stats.get("pol_saved", 0) + 1
+        return True
+
+    async def _save_valid(self):
+        """U-2: a valid value learned without locking (the quorum arrived after our prevote timeout)
+        is kept in the lock journal too, so it can still be proposed after a restart."""
+        e = self.engine
+        if e is None or e.valid_value is NIL or e.valid_round < 0 or self.halted or self._shut: return
+        key = (e.height, e.valid_round, e.valid_value, len(self.signed_pv))
+        if key[:3] in self.lockj.done or key == getattr(self, "_pol_tried", None): return
+        self._pol_tried = key                            # not buildable yet: retry only when votes change
+        rec = self._pol_record(e.height, e.valid_round, e.valid_value)
+        if rec is not None: await self._write_pol(rec)
 
     def _on_round_change(self):
         """Central round-change handling. The engine can change round from several paths
@@ -825,7 +1004,7 @@ class ConsensusValidator:
             self._evpool.clear(); self._save_evidence()
             blk = mk(self._select_txs(), []); bid = block_id(blk)
         self.blocks[bid] = blk
-        e.propose(bid)
+        e.propose(bid, have=lambda b: b in self.blocks and self.blocks[b].height == e.height)
 
     COMMIT_GRACE = 0.5      # seconds after the target height committed (capped at a quarter round)
 
@@ -874,6 +1053,7 @@ class ConsensusValidator:
                 self._on_round_change()
                 msgs = list(self.engine.outbox); self.engine.outbox.clear()
                 await self._emit_all(msgs)
+                if self.engine is not None and self.engine.valid_round >= 0: await self._save_valid()
                 if self.engine.decision and not self.halted and self.node.height() + 1 == self.engine.height:
                     h0 = self.node.height()
                     await self._commit(self.engine.decision, pump=False)
@@ -887,6 +1067,7 @@ class ConsensusValidator:
             if isinstance(m, Proposal):
                 blk = self.blocks.get(m.block_hash)
                 if blk is not None and self._can_sign(blk.height):
+                    if not await self._journal_proposal(blk.height, m.round, m.block_hash): continue
                     self.stats["proposals"] += 1
                     msg = {"t": "prop", "r": m.round, "bid": m.block_hash,
                            "blk": block_to_dict(blk), "v": self.me, "vr": m.valid_round,
@@ -907,6 +1088,28 @@ class ConsensusValidator:
             else:  # Vote
                 await self._emit_vote(m)
 
+    async def _journal_proposal(self, h, r, bid) -> bool:
+        """U-11: record a proposal in the vote log before signing it, as votes are. A validator then
+        never signs two different proposals for one (height, round), even across a restart (a restart
+        also resumes after the highest round signed; this is the backstop). The same proposal again
+        is allowed. False: do not sign it."""
+        if self.halted or self._shut: return False
+        if not self.guard.can_sign(h, r, PROPOSE, bid):
+            self.stats["prop_refused_signed"] = self.stats.get("prop_refused_signed", 0) + 1; return False
+        if (h, r, PROPOSE) in self.guard.signed and (h, r, PROPOSE) not in self.guard.pending:
+            return True                                  # already durable (a resend of the same one)
+        try:
+            if self._votelog is None:
+                self.guard.record(h, r, PROPOSE, bid)
+            else:
+                self.guard.reserve(h, r, PROPOSE, bid)
+                await asyncio.wrap_future(self._votelog.submit(self.guard.line(h, r, PROPOSE, bid)))
+                self.guard.durable(h, r, PROPOSE)
+        except Exception as ex:
+            if not self.running: return False
+            self._storage_halt("vote_log_write_failed", ex); return False
+        return not (self.halted or self._shut)
+
     async def _emit_vote(self, v: Vote):
         bh = v.block_hash
         if self.halted or self._shut:
@@ -919,14 +1122,20 @@ class ConsensusValidator:
         h = v.height                                       # V-050: never "the current height" after a wait
         if not self.guard.can_sign(h, v.round, v.step, bh or ""):
             return                                         # refuse to equivocate (restart-safe)
+        # U-2: a precommit for a block is a lock; its proof (the block and the >2/3 prevotes) goes to the
+        # lock journal first, so after a restart the lock can be proved and the block proposed again
+        pol = self._pol_record(h, v.round, bh) if v.step == PRECOMMIT and bh else None
         try:
             if self._votelog is None:
+                if pol is not None and not await self._write_pol(pol): return
                 self.guard.record(h, v.round, v.step, bh or "")
             else:
                 # V-050: reserve in memory now, make durable on the I/O thread, sign and send only
                 # after the fsync. The loop serves everything else meanwhile.
                 self.guard.reserve(h, v.round, v.step, bh or "")
                 t0 = time.perf_counter()
+                # the proof first, then the vote record: a lock on disk always has its proof on disk
+                if pol is not None and not await self._write_pol(pol): return
                 await asyncio.wrap_future(self._votelog.submit(self.guard.line(h, v.round, v.step, bh or "")))
                 self.stats["vote_fsync_s"] = self.stats.get("vote_fsync_s", 0.0) + time.perf_counter() - t0
                 self.guard.durable(h, v.round, v.step)
@@ -1090,13 +1299,40 @@ class ConsensusValidator:
                 # state. Stop; on restart the node reloads from the durable ledger and re-syncs.
                 self._storage_halt("ledger_write_failed", e); return
             # a finalized block that cannot be applied is a halt condition, not a no-op:
-            # surface it instead of silently stalling at this height.
+            # surface it instead of silently stalling at this height (U-4: log and status too).
             self.stats["apply_fail"] = self.stats.get("apply_fail", 0) + 1
-            if os.environ.get("CAIRN_DEBUG"):
-                print(f"[{self.me[:8]}] COMMIT APPLY FAILED h={self.engine.height}: {e!r}", flush=True)
+            self._note_refused(self.engine.height, e, "consensus")
             return
         self._start_height()                               # advance
         if pump: await self._pump_engine()
+
+    REFUSED_SAY_EVERY = 600.0    # s: a refusal at the same height is logged again at most this often
+
+    def _certified(self, it) -> bool:
+        """Does a synced item carry a valid finality certificate for its block (> 2/3 of the set at its
+        height)? Only such a block is reported as refused: anything else is a bad peer, not a rule."""
+        try:
+            from .finality import canonical_cert
+            blk = block_from_dict(it["blk"]); h = blk.height
+            return canonical_cert(h, block_id(blk), it["cert"], self.node.validator_set_at(h), self.reg,
+                                  self.node.chain_id, getattr(self.node, "consensus_keys_at", lambda _h: {})(h)) is not None
+        except Exception:
+            return False
+
+    def _note_refused(self, h, ex, where):
+        """U-4: a block that more than 2/3 of the stake finalized does not pass this node's checks. The
+        node stays at its height without a fork or a ban (correct: it may be the one running other
+        rules), but it must say so. Logged once per height (again every REFUSED_SAY_EVERY s), and kept
+        for `cairn_node status` (`refused_block`)."""
+        why = f"{type(ex).__name__}: {ex}"[:300]
+        self.refused = {"height": h, "reason": why, "via": where, "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        said_h, said_t = self._refused_said; now = time.monotonic()
+        if said_h != h or now - said_t >= self.REFUSED_SAY_EVERY or os.environ.get("CAIRN_DEBUG"):
+            self._refused_said = (h, now)
+            import sys
+            print(f"[{self.me[:8]}] REFUSED finalized block {h} ({where}): {why}. This node stays at height "
+                  f"{self.node.height()}. The network may be running other rules: check for a release "
+                  "(docs/UPGRADES.md). Do not delete chain.db.votes.", file=sys.stderr, flush=True)
 
     FUTURE_RETRY_MAX = 30.0      # s: longest wait before a deferred future block is tried again
 
@@ -1737,6 +1973,9 @@ class ConsensusValidator:
             # a certified block that does not execute (e.g. state-root mismatch): count it and
             # keep the connection; the previous behaviour dropped the peer without a trace.
             self.stats["sync_apply_fail"] = self.stats.get("sync_apply_fail", 0) + 1
+            i = self.node.height() - h0                  # the item that failed
+            if 0 <= i < len(items) and self._certified(items[i]):
+                self._note_refused(self.node.height() + 1, ex, "sync")   # U-4 (junk from a peer: not this)
             if req is not None and req["addr"]: self._peer_busy[req["addr"]] = time.monotonic() + 30.0
             if req is not None: self._requeue(int(items[0]["height"]), int(items[-1]["height"]))
             return False
@@ -2706,6 +2945,7 @@ class ConsensusValidator:
         self._scan_holes()                                  # V-051: refill what a crash left out
         from .durable import VoteLogWriter
         self._votelog = VoteLogWriter(self.guard.path)      # V-050: vote-log fsync off the event loop
+        self.lockj.writer = VoteLogWriter(self.lockj.path)  # U-2: the lock journal, likewise
         if self._discovery_on(): self._start_discovery()    # V-014: address table, own record, anchors
         await asyncio.sleep(self.warmup)                    # let peers connect (longer for TLS)
         self._start_height(); await self._pump_engine()
@@ -2728,6 +2968,8 @@ class ConsensusValidator:
             self._votelog.close()
             self.stats["votelog_batches"] = self._votelog.batches; self.stats["votelog_records"] = self._votelog.records
             self._votelog = None
+        if self.lockj.writer is not None:
+            self.lockj.writer.close(); self.lockj.writer = None
         for (w, q) in list(self.peers.values()):
             try: w.close()
             except Exception: pass

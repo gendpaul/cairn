@@ -15,6 +15,7 @@ from .consensus_min import Block, execute_block, proposer_for, FinalityTracker, 
 from . import monetary
 from . import admission as adm
 from . import blocktime as bt
+from . import rules
 
 # V-081: library defaults for Node.genesis when a test or local tool gives no network name or genesis
 # message. A public network never uses them: proto.cairn_node requires both in the network file.
@@ -45,6 +46,7 @@ class Node:
             self.db.execute(f"CREATE TABLE IF NOT EXISTS {t}(eff INTEGER PRIMARY KEY, v BLOB NOT NULL)")
         self.db.commit()
         self._migrate_history()
+        rules.open_db(self)                                # U-7: database format (convert older, refuse newer)
         self.state = State()
         self._batch = 0                                    # > 0 inside batch(): see there
         self.checkpoints = {}                              # V-080: {height: block id}, node policy
@@ -497,7 +499,7 @@ class Node:
         p = adm.stored_params(n.state)
         if p is not None:                                # admission chain: rules, chain id and sets
             n.admission = p; n.chain_id = adm.chain_id(n.state)          # all come from the state
-            n._refuse_legacy_state()
+            n._refuse_legacy_state(adm._get(n.state, adm.K_PARAMS, None))  # U-7: the stored fields, as Node does
             n._set_meta("admission", p.to_dict())
             n._set_meta("vset_transitions", [[e[0], dict(e[1])] for e in adm.schedule(n.state)])
             n._set_meta("vkey_transitions", [[e[0], dict(e[1])] for e in adm.key_schedule(n.state)])

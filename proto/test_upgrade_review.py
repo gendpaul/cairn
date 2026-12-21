@@ -15,17 +15,22 @@ What docs/UPGRADES.md promises about chain-rule upgrades, checked against the co
       blocks that need the new rule fail.
 - TestStateOnlyRule: a rule that changes only how a block executes (rewards, penalties) lets the
   first such block be finalized by everyone; the two groups part at the NEXT block (parent root).
-- TestOldNodeStalls: a node that refuses a finalized block stalls without a ban, a fork, a log line
-  or a status field saying why (U-4).
-- TestRestartLockLiveness: V-065 restores a validator's lock after a restart but not the evidence
-  that would let the lock be released (valid value, its prevote certificate, the block). If
-  validators holding more than 1/3 of the stake are locked on a block that was not finalized and
-  they restart (the emergency procedure: stop, upgrade, restart), no block can be finalized at that
-  height again (U-2). Marked expectedFailure: the test states the intended property.
+- TestOldNodeStalls: a node that refuses a finalized block stalls without a ban or a fork (U-4).
+  RC8: it now says so, in its log and in status (the RC7 review found it silent).
+- TestRestartLockLiveness: V-065 restores a validator's lock after a restart but, in RC7, not the
+  evidence that would let the lock be released (valid value, its prevote certificate, the block).
+  If validators holding more than 1/3 of the stake are locked on a block that was not finalized and
+  they restart (the emergency procedure: stop, upgrade, restart), no block could be finalized at
+  that height again (U-2). RC8 keeps that evidence in the lock journal (chain.db.pol, written
+  before the precommit leaves), and the height is finalized after the restart.
 - TestRuleSwitchAtRestart: the same lock, when the restarted software considers the locked block
   invalid (an emergency fix applied "from the next block after the restart", or a rollback after a
-  failed upgrade), also halts the height for good (U-3).
-- TestNoActivationMechanism: there is no height/time switch between two rule sets in the code (U-1).
+  failed upgrade), also halts the height for good (U-3). Still expectedFailure in RC8: no safe
+  engine change can release a lock held by more than 1/3 on a block nobody will prevote; a rule
+  change must take effect above the highest signed height (docs/UPGRADES.md, proto.rules;
+  proto.test_restart_lock.TestRuleSwitch shows both sides).
+- TestActivationMechanism: RC7 had no height/time switch between two rule sets (U-1). RC8 has one
+  (proto.rules), with an empty table; no other module selects a rule by height or time.
 """
 import asyncio, contextlib, copy, io, os, tempfile, unittest
 from unittest import mock
@@ -195,15 +200,34 @@ class _GuardCopy:
     def reserve(self, h, r, s, b): self.g.signed[(h, r, s)] = b; self.g.high_water = max(self.g.high_water, h)
 
 
-def _restarted_validators(d, locked, journal):
+def _before_restart(n, k, journal_i):
+    """RC8: what the node made durable when it precommitted a block, through the real path
+    (ConsensusValidator._emit_vote): the lock journal record (the block's >2/3 signed prevotes) and the
+    vote. Here the prevotes it had seen are those the journals of all validators show for that round."""
+    from .test_slashing import _vote
+    from .evidence import strict_vote
+    cv = ConsensusValidator(n, *k, n.validator_set_at(1), "127.0.0.1", 0, [], reg)
+    cv._propose_if_proposer = lambda: None
+    cv._start_height()
+    for r, s, b in journal_i:
+        if s != PRECOMMIT or not b: continue
+        for w in K:
+            cv.signed_pv[(r, w[0], b)] = strict_vote(_vote(w, 1, r, PREVOTE, b, n.chain_id))
+            cv.engine.prevotes.setdefault(r, {})[w[0]] = b
+        asyncio.run(cv._emit_vote(Vote(1, r, PRECOMMIT, b, k[0])))
+
+
+def _restarted_validators(d, locked, journal, lockj=True):
     """Four validators (K, equal stake). `journal[i]`: the votes validator i signed at height 1 before
     the restart, [(round, step, block id), ...]. Returns their ConsensusValidators after a restart,
-    each with its engine built by the real _start_height (V-065 lock restore)."""
+    each with its engine built by the real _start_height (V-065 lock restore; RC8: also the lock
+    journal, U-2). `lockj=False`: without the lock journal (RC7's durable state, or the file lost)."""
     cvs = {}
     for i, k in enumerate(K):
         n = _node(d, f"v{i}.db")
         g = bft_net.DoubleSignGuard(n.path + ".votes")
         for r, s, b in journal[i]: g.record(1, r, s, b)
+        if lockj: _before_restart(n, k, journal[i])
         cv = ConsensusValidator(n, *k, n.validator_set_at(1), "127.0.0.1", 0, [], reg)
         cv._propose_if_proposer = lambda: None           # the Sim proposes (block ids are names here)
         cv._start_height()
@@ -236,14 +260,20 @@ class TestRestartLockLiveness(unittest.TestCase):
 
     def test_lock_is_restored(self):
         with tempfile.TemporaryDirectory() as d:
-            cvs = _restarted_validators(d, None, self._journal())
+            cvs = _restarted_validators(d, None, self._journal(), lockj=False)
             locked = [cv.engine.locked_value for cv in cvs.values()]
             self.assertEqual(locked, ["B", "B", NIL, NIL])
             self.assertEqual([cv.engine.valid_value for cv in cvs.values()], [NIL] * 4,
-                             "the valid value (and its prevote certificate) are not restored")
+                             "without the lock journal the valid value (and its certificate) cannot be restored")
+        with tempfile.TemporaryDirectory() as d:             # RC8 (U-2): with it, both are
+            cvs = _restarted_validators(d, None, self._journal())
+            self.assertEqual([cv.engine.locked_value for cv in cvs.values()], ["B", "B", NIL, NIL])
+            self.assertEqual([(cv.engine.valid_value, cv.engine.valid_round) for cv in cvs.values()],
+                             [("B", 0), ("B", 0), (NIL, -1), (NIL, -1)])
+            for cv in list(cvs.values())[:2]:
+                self.assertIsNotNone(cv.engine.build_qc(0, "B"), "the certificate is rebuilt from signed prevotes")
 
-    @unittest.expectedFailure                                  # U-2: demonstrates the bug
-    def test_height_can_still_be_finalized_after_restart(self):
+    def test_height_can_still_be_finalized_after_restart(self):     # U-2 (failed in RC7)
         with tempfile.TemporaryDirectory() as d:
             cvs = _restarted_validators(d, None, self._journal())
             dec = self._sim(cvs).run(rounds=16)
@@ -251,11 +281,12 @@ class TestRestartLockLiveness(unittest.TestCase):
                                  "prevotes nil on every fresh block and nobody can re-propose B with its proof")
 
     def test_halt_confirmed_and_remedy(self):
-        """The same, stated as what happens today, and with the remedy (restore the valid value and its
+        """The same, stated as what happened in RC7 (no lock journal: the durable state RC7 left, or an
+        RC8 node whose chain.db.pol was lost), and with the remedy (restore the valid value and its
         prevote certificate, as a write-ahead log would): B is re-proposed with its proof and finalized."""
         with tempfile.TemporaryDirectory() as d:
-            cvs = _restarted_validators(d, None, self._journal())
-            self.assertEqual(self._sim(cvs).run(rounds=16), {}, "today: no decision in 16 rounds")
+            cvs = _restarted_validators(d, None, self._journal(), lockj=False)
+            self.assertEqual(self._sim(cvs).run(rounds=16), {}, "without it: no decision in 16 rounds")
         with tempfile.TemporaryDirectory() as d:
             cvs = _restarted_validators(d, None, self._journal())
             dec = self._sim(cvs, wal=True).run(rounds=16)
@@ -265,9 +296,13 @@ class TestRestartLockLiveness(unittest.TestCase):
 class TestRuleSwitchAtRestart(unittest.TestCase):
     """U-3. As above, but the restarted software (an emergency fix applied from the next block, or a
     rollback to the old release after a failed upgrade) holds B invalid. Even a write-ahead log does not
-    help: the locked validators prevote nil on everything but B, and nobody prevotes B."""
+    help: the locked validators prevote nil on everything but B, and nobody prevotes B.
+    RC8: still expected to fail, by design. Releasing a lock without a newer prevote certificate is what
+    Tendermint's safety forbids, and with more than 1/3 locked no such certificate can form. The remedy is
+    procedural, now with a mechanism: the rule takes effect above the stalled height (proto.rules,
+    docs/UPGRADES.md "If an upgrade fails"); proto.test_restart_lock.TestRuleSwitch tests both sides."""
 
-    @unittest.expectedFailure                                  # U-3: demonstrates the hazard
+    @unittest.expectedFailure                                  # U-3: inherent; prevented by the procedure
     def test_height_can_be_finalized_when_locked_block_becomes_invalid(self):
         with tempfile.TemporaryDirectory() as d:
             cvs = _restarted_validators(d, None, TestRestartLockLiveness()._journal())
@@ -277,9 +312,10 @@ class TestRuleSwitchAtRestart(unittest.TestCase):
 
 
 class TestOldNodeStalls(unittest.TestCase):
-    """U-4: a node that refuses a finalized block (it runs other rules) stalls silently."""
+    """U-4: a node that refuses a finalized block (it runs other rules) stalls: no fork, no ban. RC7 did
+    so silently; RC8 logs it (once per height) and shows it in status."""
 
-    def test_commit_refused_silently(self):
+    def test_commit_refused_is_reported(self):
         async def go():
             with tempfile.TemporaryDirectory() as d:
                 n = _node(d)
@@ -297,7 +333,18 @@ class TestOldNodeStalls(unittest.TestCase):
                 self.assertEqual(n.height(), 0, "not applied: the node stays at its height (no local fork)")
                 self.assertEqual(cv.stats.get("apply_fail"), 1)
                 self.assertIsNone(cv.halted, "not a halt: the node keeps running")
-                self.assertEqual(out.getvalue() + err.getvalue(), "", "nothing in the log says why")
+                log = out.getvalue() + err.getvalue()
+                self.assertIn("REFUSED finalized block 1", log, "RC8: the log says why (RC7: nothing)")
+                self.assertIn("rule of another version", log)
+                self.assertIn("other rules", log)
+                self.assertEqual(cv.refused["height"], 1)
+                err.truncate(0); err.seek(0)
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(n, "check_block", side_effect=ValueError("rule of another version")), \
+                        contextlib.redirect_stderr(err):
+                    await cv._commit(bid, pump=False)
+                self.assertEqual(cv.stats.get("apply_fail"), 2)
+                self.assertEqual(err.getvalue(), "", "once per height, not once per attempt")
         asyncio.run(go())
 
     def test_sync_refused_without_ban(self):
@@ -313,17 +360,23 @@ class TestOldNodeStalls(unittest.TestCase):
                 self.assertEqual(cv.stats.get("sync_apply_fail"), 1)
                 self.assertNotIn("peer", cv._banned, "the peer is not banned")
                 self.assertIn(("203.0.113.5", 7200), cv._peer_busy, "only skipped for 30 s, then asked again")
+                self.assertIsNone(cv.refused, "RC8: junk without a certificate is a bad peer, not a refused block "
+                                              "(test_restart_lock.TestRefusedSync covers a certified one)")
         asyncio.run(go())
 
-    def test_status_does_not_report_refused_blocks(self):
+    def test_status_reports_refused_blocks(self):
         from .cairn_node import _status
         with tempfile.TemporaryDirectory() as d:
             n = _node(d)
             cv = ConsensusValidator(n, *K[0], n.validator_set_at(1), "127.0.0.1", 0, [], reg)
             cv.stats["apply_fail"] = 3; cv.stats["sync_apply_fail"] = 7; cv.stats["hs_wrong_version"] = 2
+            cv.refused = {"height": 5, "reason": "ValueError: x", "via": "sync", "utc": "2026-12-21T00:00:00Z"}
             st = _status(cv, n, K[0][0], {"network": "x"}, 0.0)
-            for k in ("apply_fail", "sync_apply_fail", "hs_wrong_version", "prop_invalid", "peer_versions"):
-                self.assertNotIn(k, st, f"{k} is counted but not shown to the operator")
+            for k in ("apply_fail", "sync_apply_fail", "hs_wrong_version", "prop_invalid", "peer_versions",
+                      "refused_block", "signed_height", "lock"):
+                self.assertIn(k, st, f"RC8 (U-4): {k} is shown to the operator (RC7: counted, not shown)")
+            self.assertEqual((st["apply_fail"], st["sync_apply_fail"], st["hs_wrong_version"]), (3, 7, 2))
+            self.assertEqual(st["refused_block"]["height"], 5)
 
 
 class TestVersionsAndTransport(unittest.TestCase):
@@ -343,12 +396,21 @@ class TestVersionsAndTransport(unittest.TestCase):
         self.assertTrue(uses)
         self.assertEqual(SOFTWARE_VERSION, "cairn-rc7")
         with open(os.path.join(os.path.dirname(bft_net.__file__), "cairn_node.py")) as f:
-            self.assertNotIn("peer_versions", f.read(), "status does not show peers' versions (docs/UPGRADES.md says so)")
+            # RC8: status shows peers' announced versions (counted per connection, not by stake, and
+            # self-reported: an operator's view of an upgrade, never an input to a decision)
+            self.assertIn("peer_versions", f.read())
 
 
-class TestNoActivationMechanism(unittest.TestCase):
-    """U-1: no rule in proto/ is selected by height or median time past; every rule applies to every
-    height. A release for a live chain would have to add that switch (docs/UPGRADES.md step 3)."""
+class TestActivationMechanism(unittest.TestCase):
+    """U-1: in RC7 no rule in proto/ was selected by height or median time past. RC8 adds the switch in
+    one place, proto.rules (rule_active, begin_block), with an empty table: every rule still applies to
+    every height. No other consensus module may select a rule by height or time on its own."""
+
+    def test_rc8_table_is_empty_and_wired_in(self):
+        from . import rules, consensus_min
+        self.assertEqual(rules.RULES, {}, "RC8 activates nothing")
+        with open(consensus_min.__file__) as f:
+            self.assertIn("rules.begin_block(state, blk.height)", f.read(), "execute_block runs activations")
 
     def test_no_activation_switch_in_consensus_code(self):
         import re
@@ -361,7 +423,7 @@ class TestNoActivationMechanism(unittest.TestCase):
                 code = line.split("#", 1)[0]
                 if re.search(r"activation_(time|height|mtp)|ACTIVATION|fork_(height|time)|flag_day", code):
                     hits.append(f"{f}:{i}")
-        self.assertEqual(hits, [], "an activation switch exists: re-check finding U-1")
+        self.assertEqual(hits, [], "a rule switch outside proto.rules: route it through rules.rule_active")
 
 
 if __name__ == "__main__":

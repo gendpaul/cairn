@@ -66,8 +66,9 @@ Whether the chain stops depends on the kind of change:
   more than two thirds run it; until then the chain continues without them.
 
 Nothing that was finalized is lost. A node that refuses a finalized block does not fork and does
-not ban the peer that sent it: it stays at its height and keeps asking. **It does not yet say
-why**: `status` shows `height` falling behind `best_peer_height`, and the log says nothing.
+not ban the peer that sent it: it stays at its height and keeps asking. It says so: its log shows
+`REFUSED finalized block H` with the reason (once per height, then every 10 minutes), and
+`status` shows the block in `refused_block`, with `height` staying behind `best_peer_height`.
 
 ## How a chain-rule upgrade is done
 
@@ -84,14 +85,21 @@ value; from then on:
    [Block times](NODE.md#block-times)) is at or after that time. MTP is part of the chain state,
    so every node switches at exactly the same block. This is a "flag day", as Bitcoin used for
    P2SH (BIP 16); Bitcoin's later methods judge their dates by MTP too. The release is published
-   at least **two weeks** before activation. **Not built yet:** the code has no such switch; every
-   rule applies to every height. The first release that changes a rule of a running chain must
-   add it, keep the old rule for the blocks before the switch (or new nodes could not check the
-   history), and be tested by syncing the chain from its first block.
+   at least **two weeks** before activation. The switch is `proto/rules.py`: a changed rule is
+   written as "if `rule_active(name, parent state, height)` then the new rule, else the old one",
+   and the release adds the rule to the table there, with its activation time (judged by the
+   parent's MTP) or, for an emergency fix, a height. The first block where the rule applies
+   records that height in the state, so the switch is part of the state root. RC8's table is
+   empty: every rule applies to every height. The release must keep the old rule for the blocks
+   before the switch (or new nodes could not check the history), and be tested by syncing the
+   chain from its first block across the switch, and by restarting a node at the activation
+   block. This has been tested with a test rule, not yet with a real rule change.
 4. **Readiness.** Validators install the release before the activation time and say so. Each node
-   announces its software version when it connects, but `status` does not show peers' versions
-   yet, so readiness is reported by operators, not measured. If it is clear that validators holding more than two thirds of the stake will not
-   be ready, a new release moves the activation time later.
+   announces its software version when it connects, and `status` shows the versions of its peers
+   (`peer_versions`). That count is per connection, not per stake, and each peer states its own
+   version, so readiness is still reported by operators, not measured. If it is clear that
+   validators holding more than two thirds of the stake will not be ready, a new release moves the
+   activation time later.
 5. **Activation.** From the activation block on, the new rule applies. If fewer than two thirds
    of the stake upgraded, the chain usually stops there and resumes when enough validators have
    upgraded; a stricter or looser rule behaves as described
@@ -107,8 +115,13 @@ therefore accept both the old and the new version, and a later release drops the
 **Changes to the state.** Each release candidate so far refuses chain databases made by the one
 before, and test networks start again. A main network cannot. A change that needs new entries in
 the state must make them in the activation block itself, as part of the chain rules, so that
-every node makes them at the same block; and the new release must open the old database. **Not
-built yet.**
+every node makes them at the same block. A rule in `proto/rules.py` can carry such a change
+(`migrate`): it runs in the block where the rule first applies, before that block's
+transactions. The new release must also open the old database: the node database has a format
+number (`db_format`), a release that changes the layout adds a conversion from the previous
+format, and a node refuses a database of a newer format than it knows (so going back to an
+older release after such a conversion fails safely instead of misreading the data). RC8 has no
+conversion and no state change; the mechanism is tested with test entries only.
 
 **Not built yet:** an on-chain readiness signal (Bitcoin's BIP 9 lets miners signal readiness in
 blocks, and activation waits for enough of them). Cairn relies on operators reporting readiness.
@@ -117,21 +130,32 @@ blocks, and activation waits for enough of them). Cairn relies on operators repo
 
 - **Before any block under the new rule is finalized** (for example, the chain stopped at the
   activation block), validators can go back to the previous release. Keep `chain.db.votes`: it
-  has the same form in every release and stops a validator signing twice. Never delete it.
+  stops a validator signing twice, and every release reads it (older releases ignore the
+  proposal records RC8 adds). Never delete it. Keep `chain.db.pol` too (below).
 - **After a block under the new rule is finalized**, going back is not possible: the old
   release refuses that block and stops. The repair is a further release.
 - **Locked validators.** A validator that precommitted a block at the height where the chain
-  stopped is locked on it, and stays locked after a restart. If the software it restarts with
-  refuses that block, and validators holding more than a third of the stake are locked on it,
-  that height can never be finalized. So a new rule, or a return to the old release, must take
-  effect only above the highest height at which any validator has signed. The height where the
-  chain stopped is completed under the rules it started with.
+  stopped is locked on it, and stays locked after a restart. It also keeps the proof that more
+  than two thirds prevoted that block, and the block itself, in `chain.db.pol` (since RC8), so
+  after a restart it can propose the block again with that proof and the height can be finished.
+  But if the software it restarts with refuses that block, and validators holding more than a
+  third of the stake are locked on it, that height can never be finalized: the locked validators
+  may vote only for that block, and nobody else will. No software change can safely release them
+  (releasing a lock without a newer proof is exactly what lets two blocks be finalized). With
+  less than a third locked, the others finish the height. So a new rule, or a return to the old
+  release, must take effect only above the highest height at which any validator has signed:
+  each validator's `status` shows it (`signed_height`) and its lock (`lock`), and a validator
+  that restarts locked on a block its software refuses says so in its log. The height where
+  the chain stopped is completed under the rules it started with. If that block is itself the
+  exploit, this cannot be avoided; it is a decision to make before a main network launches, not
+  during an emergency.
 
 ## What is enforced, and by what
 
 | Promise | Enforced by |
 |---|---|
 | Two different blocks are never both finalized at one height while less than a third of the stake signs twice | The consensus code, on every node |
+| A validator restarted during an unfinished height can still finish it | The node: it keeps its lock and the proof for it (`chain.db.votes`, `chain.db.pol`), if the operator keeps both files |
 | A node never follows blocks made under rules it does not run | The node's own checks: it refuses and stops |
 | No key can stop the chain, freeze an account or change a balance | The code: no such key exists in it |
 | Fewer than two thirds of the stake cannot finalize anything; a third or more can halt the chain by stopping | The consensus code (a quorum is more than two thirds) |
@@ -165,19 +189,19 @@ exploit publicly.
    transactions cannot be finalized either. Blocks already final stay final. This "halt" needs no
    special key; it is just validators switching off.
 3. **Fix it privately.** Write the fix and run the full test suite. If the fix changes a chain
-   rule, it gets an activation height above the height where the chain stopped (see
+   rule, it gets an activation height (`proto/rules.py`) above the highest `signed_height` any
+   validator reports, normally the height where the chain stopped plus one (see
    [If an upgrade fails](#if-an-upgrade-fails)), written into the release.
 4. **Release and restart.** Publish the release, with a short notice that does not yet explain the
    exploit. Validators upgrade and restart; they continue from the last finalized block on their
    own. Nodes that were offline for a long time use a recent checkpoint, published by at least two
    sources that agree (see [Checkpoints](NODE.md#checkpoints-and-the-weak-subjectivity-period)).
    There is no channel yet for publishing checkpoints, and none for reaching validators privately.
-   **Known problem:** a restarted validator remembers that it is locked on a block, but not the
-   block or the votes that would let it be proposed again. If validators holding more than a
-   third of the stake were locked on a block that was not finalized when they stopped, no block
-   can be finalized at that height after the restart. A halt that stops every validator can
-   therefore leave the chain stuck. Restarting validators one at a time, with the others running,
-   avoids it. This must be fixed before a main network launches.
+   A validator that was locked on an unfinished block when it stopped keeps the lock and its
+   proof (`chain.db.pol`) and resumes in a later round than any it signed in, so the stopped
+   height can be finished after every validator has restarted. (RC7 lost the proof, and the
+   height could stay stuck; RC8 tests this with four validators, half of them locked, all
+   restarting.) Keep `chain.db.votes` and `chain.db.pol`.
 5. **Disclose.** Once most nodes have upgraded, publish what happened, the fix, and credit for
    the person who reported it. Bitcoin Core handles serious bugs the same way.
 

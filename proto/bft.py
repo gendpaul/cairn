@@ -137,17 +137,17 @@ class Engine:
         if sig_ok is not None and not all(sig_ok(v) for v in voters): return False
         return self._two_thirds(self._stake(voters))       # STRICTLY > 2/3
 
-    def propose(self, block_hash: str):
+    def propose(self, block_hash: str, have=None):
+        """`have(bh)`: the driver holds block `bh` and can send it (None: any). A valid value whose block
+        the driver does not hold cannot be proposed again; `block_hash` is proposed instead."""
         if self.proposer(self.round) != self.me or self.step != PROPOSE:
             return
         # Tendermint: re-propose the valid_value (with its valid_round + QC evidence) if we have one.
-        if self.valid_value is not NIL and self.valid_round >= 0:
-            vr = self.valid_round; bh = self.valid_value
-            qc = self.build_qc(vr, bh)
-            if qc is None:                                 # cannot back the claim -> propose fresh
-                vr = -1; bh = block_hash
-        else:
-            vr = -1; bh = block_hash; qc = None
+        vr = -1; bh = block_hash; qc = None
+        if self.valid_value is not NIL and self.valid_round >= 0 and (have is None or have(self.valid_value)):
+            qc = self.build_qc(self.valid_round, self.valid_value)
+            if qc is not None:                             # else: cannot back the claim -> propose fresh
+                vr = self.valid_round; bh = self.valid_value
         p = Proposal(self.height, self.round, bh, self.me, vr, qc)
         self.proposals[self.round] = p
         self.outbox.append(p)
@@ -241,9 +241,15 @@ class Engine:
         by_val = {}
         for val, voters in self._group(pv).items(): by_val[val] = voters
         for val, voters in by_val.items():
-            if val is not NIL and self._two_thirds(self._stake(voters)) and self.step == PREVOTE:
-                self.locked_value = val; self.locked_round = self.round
+            if val is NIL or not self._two_thirds(self._stake(voters)):
+                continue
+            # Tendermint sets the valid value on a prevote quorum in ANY step from prevote on (U-2): a
+            # validator that timed into precommit before the quorum reached it still learns the value
+            # (and its certificate) to propose next, which is what releases validators locked on it.
+            if self.step in (PREVOTE, PRECOMMIT) and self.round > self.valid_round:
                 self.valid_value = val; self.valid_round = self.round
+            if self.step == PREVOTE:
+                self.locked_value = val; self.locked_round = self.round
                 self.step = PRECOMMIT; self._broadcast_vote(PRECOMMIT, val)
         # 2/3 prevotes for NIL -> precommit NIL
         nil_voters = [v for v, h in pv.items() if h is NIL]
@@ -277,9 +283,10 @@ class Engine:
     # ---- persistence (restart safety): serialize vote state ----
     def snapshot(self):
         return {"round": self.round, "step": self.step, "locked": self.locked_value,
-                "locked_round": self.locked_round, "decision": self.decision,
-                "prevotes": self.prevotes, "precommits": self.precommits}
+                "locked_round": self.locked_round, "valid": self.valid_value, "valid_round": self.valid_round,
+                "decision": self.decision, "prevotes": self.prevotes, "precommits": self.precommits}
     def restore(self, s):
         self.round = s["round"]; self.step = s["step"]; self.locked_value = s["locked"]
         self.locked_round = s["locked_round"]; self.decision = s["decision"]
+        self.valid_value = s.get("valid", NIL); self.valid_round = s.get("valid_round", -1)
         self.prevotes = s["prevotes"]; self.precommits = s["precommits"]

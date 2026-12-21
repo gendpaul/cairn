@@ -20,6 +20,7 @@ from .crypto_core import SuiteRegistry, address, is_address, is_consensus_suite,
 from .txmodel import State
 from . import admission as adm
 from . import blocktime as bt
+from . import rules
 from .evidence import block_id
 
 
@@ -150,6 +151,9 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
         # 0) the block time must be after the median time past of the last 11 blocks (Bitcoin's rule,
         #    proto.blocktime). The two-hour future limit is node policy: Node.check_block.
         bt.check_mtp(state, blk.height, blk.time)
+    # 0b) rules that apply from this block on (proto.rules, U-1): recorded, with any state migration.
+    #     Nothing while proto.rules.RULES is empty (RC8)
+    rules.begin_block(state, blk.height)
     # 1) issuance: compute permitted reward from consensus rules; reject mismatch
     if policy is not None:
         expected = policy.permitted_reward(blk.height)

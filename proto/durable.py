@@ -1,5 +1,6 @@
 """
-proto.durable — the validator's vote log, written on its own I/O thread (V-050).
+proto.durable — the validator's vote log, written on its own I/O thread (V-050). The lock journal
+(proto.bft_net.LockJournal, RC8) uses a second writer of the same kind.
 
 A validator must make each vote durable BEFORE the vote leaves the node: after a crash, the log is
 what stops it from signing a conflicting vote (the double-sign guard). That fsync used to run on the
@@ -38,6 +39,11 @@ class VoteLogWriter:
             self._q.put((line, f))
         return f
 
+    def submit_truncate(self) -> "concurrent.futures.Future":
+        """Empty the file, in order with the records (the lock journal, bft_net.LockJournal, keeps one
+        height at a time). Records submitted after it are written to the emptied file."""
+        return self.submit(None)
+
     def close(self, timeout=5.0):
         with self._lock:
             if self._closed: return
@@ -58,7 +64,9 @@ class VoteLogWriter:
             if self.failed is None:
                 try:
                     if fh is None: fh = open(self.path, "a")
-                    for line, _f in batch: fh.write(line)
+                    for line, _f in batch:
+                        if line is None: fh.flush(); fh.truncate(0)
+                        else: fh.write(line)
                     fh.flush(); self._fsync(fh.fileno())
                     self.batches += 1; self.records += len(batch)
                 except BaseException as e:               # fail-stop: this and everything after

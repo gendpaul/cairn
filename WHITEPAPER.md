@@ -247,11 +247,19 @@ reward and fees go to the validator that actually proposed it.
 
 ### 6.5 Protection against accidental double signing
 
-A validator writes every vote it is about to sign (height, round, step and block) to disk, and
-forces it to disk, before it sends the vote. After a crash and restart it refuses to sign a
-conflicting vote. This protects against a common cause of slashing in practice: a restarted
+A validator writes every vote and proposal it is about to sign (height, round, step and block)
+to disk, and forces it to disk, before it sends it. After a crash and restart it refuses to sign
+a conflicting vote, and it continues in a later round than any it signed in, so it never proposes
+twice in one round. This protects against a common cause of slashing in practice: a restarted
 validator signing twice. It does not protect against two copies of the same validator running at
 once; operators must never do that.
+
+Before it precommits a block, which locks it on that block, a validator also writes the block and
+the signed prevotes of more than two thirds for it to disk. Tendermint keeps the same in its
+write-ahead log. After a restart the validator still holds its lock and can propose the block
+again with that proof, which is what lets validators locked on it vote again. Without the proof,
+validators holding more than a third of the stake that restarted while locked on an unfinished
+block could never finish that height.
 
 ### 6.6 Block times
 
@@ -796,7 +804,7 @@ the change. If every block differs between the two rule sets, the chain stops un
 holds more than two thirds; that group continues and the other group's nodes stop. A stricter
 rule is in force once more than a third runs it, and the chain does not stop. A looser rule
 takes effect only with more than two thirds, and the chain continues without it until then. A
-node that refuses a finalized block stays at its height; it does not yet say why.
+node that refuses a finalized block stays at its height, and says so in its log and its status.
 
 ### 14.3 How a chain-rule upgrade is done
 
@@ -811,8 +819,11 @@ is:
    activation time: the first block whose parent's median time past is at or after that time.
    The median time past is part of the chain state, so every node switches at exactly the same
    block. This is a "flag day", as Bitcoin used for P2SH (BIP 16). The release is published at
-   least two weeks before activation. Not built yet: the code has no such switch, and every rule
-   applies to every height; the first change to a running chain must add it.
+   least two weeks before activation. The switch is one table in the code: each changed rule is
+   written as "if the rule is active at this block, the new rule, else the old one", activated
+   by the parent's median time past or, for an emergency fix, by a height, and the first block
+   where it applies records that in the state. The table is empty so far: every rule applies to
+   every height. It has been tested with test rules, not yet with a real change.
 4. **Readiness.** Validators install the release before the activation time and say so. If it is
    clear that validators holding more than two thirds of the stake will not be ready, a new
    release moves the activation time later.
@@ -824,10 +835,15 @@ A change of the network greeting must be released so that it accepts both versio
 today a node accepts exactly one, so installing such a release early would split the network at
 once. A change that needs new state entries must make them in the activation block, under the
 chain rules; each test release so far instead refused the previous release's database, which a
-main network cannot do. Neither is built yet. If an upgrade fails before a block under the new
+main network cannot do. The activation table can carry such a change, and the node database has
+a format number with a conversion step, so a release can open the previous release's database;
+neither has been used for a real change yet. If an upgrade fails before a block under the new
 rule is finalized, validators can return to the previous release, keeping their vote log. A
-validator locked on a block at the height where the chain stopped stays locked after a restart,
-so a new rule (or a return to the old one) must take effect only above that height.
+validator locked on a block at the height where the chain stopped stays locked after a restart.
+If the software it restarts with refuses that block and validators holding more than a third of
+the stake are locked on it, that height can never be finalized: no safe rule releases a lock
+without a newer proof. So a new rule (or a return to the old one) must take effect only above
+the highest height at which any validator has signed, which each validator's status shows.
 
 Not built yet: an on-chain readiness signal. Bitcoin's BIP 9 lets miners signal readiness in
 blocks, and activation waits for enough of them; Cairn relies on operators reporting readiness.
@@ -843,13 +859,13 @@ and a critical problem is handled in five steps:
    transactions cannot be finalized either, and blocks already final stay final. This halt needs
    no special key; it is validators switching off.
 3. **Fix** it privately and run the full test suite. A fix that changes a chain rule gets an
-   activation height above the height where the chain stopped.
+   activation height above the highest height at which any validator has signed (normally the
+   height where the chain stopped).
 4. **Release and restart.** Validators upgrade and continue from the last finalized block. Nodes
    that were offline for long use a recent checkpoint published by at least two sources that
-   agree. Known problem: a restarted validator remembers its lock but not the block or votes that
-   would let that block be proposed again, so if validators holding more than a third were locked
-   on an unfinalized block when every validator stopped, that height cannot be finalized after
-   the restart. It must be fixed before a main network launches.
+   agree. A validator that was locked on an unfinalized block when it stopped keeps its lock and
+   the proof for it (Section 6.5), so the stopped height can be finished after every validator
+   has restarted.
 5. **Disclose** what happened, the fix and credit to the reporter, once most nodes have upgraded.
    Bitcoin Core handles serious bugs the same way.
 
@@ -916,9 +932,9 @@ that anyone can check byte for byte.
   validator count directly sets the cost of storage and bandwidth. The proposed limit is 100.
 - **Throughput has not been measured on a real network.** No figure is claimed.
 - **Upgrades depend on people.** There is no on-chain readiness signal, releases are not yet
-  signed with a published key, and builds are not yet reproducible. The code cannot yet switch
-  from one rule to another at an agreed block, or carry its state across such a switch: every
-  change so far has started a new test network.
+  signed with a published key, and builds are not yet reproducible. The code can now switch from
+  one rule to another at an agreed block and change the state in that block, but this has been
+  tested only with test rules: every change so far has started a new test network.
 - **No privacy.** Transactions and balances are public.
 
 ## 16. Proposed main-network parameters

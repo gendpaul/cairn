@@ -111,6 +111,19 @@ finalized block it holds, as `HEIGHT:BLOCKID`), the checkpoints in force, the ne
 node has passed, and the weak-subjectivity check (below). The node updates `status.json` in its
 folder every 5 seconds.
 
+For upgrades and emergencies ([Upgrades and emergencies](UPGRADES.md)) it also shows:
+
+- `REFUSED` (`refused_block` in `status.json`): the last block the network finalized that this
+  node refused, with the reason. The node then stays at its height: it probably runs other rules
+  than the network. Check for a release. The counters `apply_fail`, `sync_apply_fail`,
+  `prop_invalid` and `hs_wrong_version` (peers refused for a different greeting version) are
+  shown when not zero.
+- `peer_versions`: the software versions its peers announced, with how many connections each.
+  Peers state their own version; the count is per connection, not per stake.
+- `signed_height`: the highest height at which this validator has signed, and `lock`: the block
+  it is locked on at the current height, if any. An emergency rule change must take effect
+  above every validator's `signed_height`.
+
 ## Block times
 
 Every block carries a time: whole seconds since 1970 (Unix time, UTC), set by its proposer
@@ -178,7 +191,7 @@ like the checkpoints Bitcoin releases carry. The node:
   has: it was given a false history below the checkpoint. It then refuses to start on that
   chain. Delete `chain.db` and `chain.db.certs` and start again. A validator keeps
   `chain.db.votes`: it stops the validator signing twice, and only makes it wait until it has
-  synced past the heights it signed. (The node's own message also names `chain.db.votes`.);
+  synced past the heights it signed. The node's own message says the same;
 - refuses to start if its stored chain has a different block at a checkpoint height.
 
 Checkpoints come from three places, used together: the network file's `checkpoints`
@@ -357,9 +370,16 @@ Read the release notes first: a change to the chain rules or the network protoco
 installed by every validator together, by a set time. See [Upgrades and emergencies](UPGRADES.md).
 
 Never delete `chain.db.votes` when you update, or when you go back to an earlier release: it is
-what stops a validator signing twice. A node that refuses blocks the rest of the network has
-finalized (it runs other rules) stays at its height and keeps asking for them: `status` then
-shows `height` staying behind `best_peer_height`. It does not yet say why in the log.
+what stops a validator signing twice. Keep `chain.db.pol` too: it holds the proof for the block
+the validator is locked on, if any, so that after a restart that block can be proposed again
+and the height finished (without it, a restart while validators holding more than a third of
+the stake are locked can stop the chain at that height). It holds only the current height (one
+block and its votes).
+
+A node that refuses blocks the rest of the network has finalized (it runs other rules) stays at
+its height and keeps asking for them. It logs `REFUSED finalized block H (...)` with the reason,
+once per height and then every 10 minutes, and `status` shows it (`REFUSED`), with `height`
+staying behind `best_peer_height`.
 
 ## Backups and moving
 
@@ -420,6 +440,36 @@ one replaces it if its fee is at least as high, at most three times.
 
 A validator fills its blocks by fee, highest first, then in order of arrival. One account gets at
 most an eighth of a block (25 transactions), so a few accounts cannot fill every block.
+
+## Upgrading: restart safety and rule activation
+
+RC8 changes how a validator restarts, and adds the switch a later release needs to change a
+chain rule on a running network. None of this changes a chain rule, a block, a vote, a message or
+the chain ID. Nodes with and without it work together, so each node can update on its own
+(RC8 as a whole still relaunches networks, for its other changes).
+
+- **Lock journal.** Before a validator precommits a block (and so locks on it), it writes the
+  block and the signed prevotes of more than two thirds for it to a new file, `chain.db.pol`, and
+  forces it to disk. After a restart it reads them back, checks the signatures, and can propose
+  the block again with that proof, which is what releases the validators locked on it. Before,
+  a restart kept the lock (from `chain.db.votes`) but lost the proof: if validators holding more
+  than a third of the stake were locked on an unfinished block and restarted, as in an emergency
+  stop, that height could never be finalized. The file holds one height. Keep it with
+  `chain.db.votes`.
+- **Proposals in the vote log.** A validator records each proposal in `chain.db.votes` before it
+  signs it, and after a restart it continues in the round after the last one it signed in. A
+  restarted proposer therefore never signs two different proposals for one round. Older
+  releases ignore these records.
+- **Valid value.** A validator that sees more than two thirds prevote a block after its own
+  prevote timed out now remembers that block for its next proposal, as Tendermint specifies.
+- **Rule activation.** `proto/rules.py` holds the table of rules that switch at a height or at
+  a time judged by the median time past, and the format number of the node database
+  (`db_format`, written on first start; a database of a newer format is refused). The table is
+  empty: every rule applies at every height, as before. See
+  [Upgrades and emergencies](UPGRADES.md#how-a-chain-rule-upgrade-is-done).
+- **Status and log.** Refused finalized blocks are logged and shown in `status`, with peers'
+  versions, `signed_height` and `lock` ([Check on it](#4-check-on-it)). The node's checkpoint
+  messages no longer say to delete `chain.db.votes`.
 
 ## Upgrading: re-proposals and block proposers
 

@@ -168,9 +168,11 @@ class TestFinalityInBlockTransaction(unittest.TestCase):
             for cv in cvs:
                 self.assertEqual(cv.node.finalized_height(), cv.node.height())
                 # every vote sent went through the durable log (a record may be durable and then not
-                # sent, if shutdown came during its fsync; never the other way round)
-                self.assertGreaterEqual(cv.stats["votelog_records"], cv.stats["prevotes"] + cv.stats["precommits"])
-                self.assertLessEqual(cv.stats["votelog_records"], cv.stats["prevotes"] + cv.stats["precommits"] + 1)
+                # sent, if shutdown came during its fsync; never the other way round). RC8 (U-11): so
+                # does every proposal
+                signed = cv.stats["prevotes"] + cv.stats["precommits"] + cv.stats["proposals"]
+                self.assertGreaterEqual(cv.stats["votelog_records"], signed)
+                self.assertLessEqual(cv.stats["votelog_records"], signed + 1)
                 self.assertNotIn("storage_halt", cv.stats)
                 g = DoubleSignGuard(cv.guard.path)            # every sent vote is in the durable log
                 self.assertGreaterEqual(len(g.signed), cv.stats["prevotes"] + cv.stats["precommits"])

@@ -376,9 +376,10 @@ def checkpoint_startup_check(nd: Node, cps: dict, certs_path) -> list:
     mark = nd.checkpoint_conflict_mark()
     if mark and cps.get(mark[0]) == mark[1]:
         raise NodeError(f"this node's chain conflicts with checkpoint {mark[0]}:{mark[1][:16]}… (found while "
-                        "syncing: a peer served a false history). Delete chain.db, chain.db.certs and "
-                        "chain.db.votes from the node directory and start again to sync from scratch. If the "
-                        "checkpoint itself is wrong, remove it instead")
+                        "syncing: a peer served a false history). Delete chain.db and chain.db.certs from the "
+                        "node directory and start again to sync from scratch. Never delete chain.db.votes on a "
+                        "validator: it stops it signing twice (it only waits until it has synced past the heights "
+                        "it signed). If the checkpoint itself is wrong, remove it instead")
     if mark:
         print(f"NOTE: this chain was found to conflict with checkpoint {mark[0]}:{mark[1][:16]}…, which is "
               "no longer configured. Starting because you removed it")
@@ -394,8 +395,8 @@ def checkpoint_startup_check(nd: Node, cps: dict, certs_path) -> list:
         h, want, have = conflicts[0]
         raise NodeError(f"this node's block {h} is {have[:16]}…, but checkpoint {h} is {want[:16]}…: the "
                         "stored chain is not the one the checkpoint names. Check the checkpoint with its "
-                        "source; if it is right, delete chain.db, chain.db.certs and chain.db.votes and "
-                        "start again to sync from scratch")
+                        "source; if it is right, delete chain.db and chain.db.certs (never chain.db.votes on a "
+                        "validator: it stops it signing twice) and start again to sync from scratch")
     return unconfirmed
 
 
@@ -474,7 +475,25 @@ def _status(cv, nd, me, net, t0) -> dict:
             "halted": cv.halted, "uptime_s": int(time.monotonic() - t0),
             "min_fee_per_byte": cv.mempool.min_fee_per_byte, "latest_block": _latest_block(cv),
             "history": "archive" if not cv.cert_retain else f"pruned {cv.cert_retain}",
-            **cv.ws_status(), **key_status(cv, nd)}
+            **cv.ws_status(), **key_status(cv, nd), **upgrade_status(cv)}
+
+
+def upgrade_status(cv) -> dict:
+    """U-4 / U-12: what an operator needs during an upgrade or an emergency. `refused_block`: the last
+    finalized block this node refused (it then stays at its height: it may run other rules than the
+    network); the refusal counters; peers' announced software versions (self-reported, counted per
+    connection, not weighted by stake); and, for a validator, its lock and the highest height it has
+    signed at (an emergency rule change must take effect above the highest such height of every
+    validator: docs/UPGRADES.md)."""
+    e = cv.engine; st = cv.stats
+    lock = None
+    if e is not None and e.locked_value is not None:
+        lock = {"height": e.height, "round": e.locked_round, "block": e.locked_value,
+                "valid_round": e.valid_round}
+    return {"refused_block": cv.refused, "apply_fail": st.get("apply_fail", 0),
+            "sync_apply_fail": st.get("sync_apply_fail", 0), "prop_invalid": st.get("prop_invalid", 0),
+            "hs_wrong_version": st.get("hs_wrong_version", 0), "peer_versions": cv.peer_versions(),
+            "signed_height": cv.guard.high_water or None, "lock": lock}
 
 
 def _latest_block(cv):
@@ -504,7 +523,7 @@ def cmd_run(datadir, checkpoints=None):
     if not is_address(me):
         raise NodeError('config.json: "validator" must be the validator account\'s address')
     db = os.path.join(datadir, DB)
-    guard = DG.DiskGuard({"data": datadir}, footprint=[db, db + ".certs", db + ".votes"],
+    guard = DG.DiskGuard({"data": datadir}, footprint=[db, db + ".certs", db + ".votes", db + ".pol"],
                          warn_free=int(cfg.get("disk_warn_gb", 10) * GB),
                          critical_free=int(cfg.get("disk_critical_gb", 2) * GB))
     try:
@@ -616,8 +635,15 @@ def cmd_status(datadir):
               "finalized", "best_peer_height", "syncing",
               "peers", "inbound", "validator", "validators", "jailed_until", "halted", "latest_block", "history",
               "checkpoints", "checkpoint_passed", "checkpoint_next",
-              "validator_account", "registered_key", "key_in_force", "key_matches"):
+              "validator_account", "registered_key", "key_in_force", "key_matches", "signed_height", "lock",
+              "peer_versions"):
         print(f"{k:<15}: {st.get(k)}")
+    rb = st.get("refused_block")
+    if rb:                                                       # U-4: a stalled node says why
+        print(f"{'REFUSED':<15}: finalized block {rb.get('height')} ({rb.get('via')}, {rb.get('utc')}): "
+              f"{rb.get('reason')} -- the network may run other rules; check for a release (docs/UPGRADES.md)")
+    fails = {k: st.get(k) for k in ("apply_fail", "sync_apply_fail", "prop_invalid", "hs_wrong_version") if st.get(k)}
+    if fails: print(f"{'refusals':<15}: {fails}")
     ws = st.get("weak_subjectivity")
     if ws:
         note = ""
