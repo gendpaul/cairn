@@ -100,14 +100,15 @@ class TestDoubleSign(unittest.TestCase):
             for t in (_tx(bad, "bond", 100, 1), _tx(bad, "unjail", 0, 1)):
                 self.assertIn("tombstoned", n.block_error(c.block([t])))
             # Changed with V-107: the rest of the stake is held until the correlated penalty is settled
-            # (it used to be withdrawable at once). Settled at the first height where evidence of an
-            # infraction at 3 + corr_window can no longer be included: 3 + 100 + 8 + 1 = 112. Alone,
-            # this validator holds 1/4 of the stake, so its total penalty is 3 * 1/4 = 75 % of its weight.
+            # (it used to be withdrawable at once). Changed with RC8 (review S-1): settled once no later
+            # inclusion can be correlated with this one, in block x + X + 1, X = evidence_max_age + epoch
+            # + delay: 4 + 20 + 1 = 25 (RC7: 3 + corr_window + evidence_max_age + 1 = 112). Alone, this
+            # validator holds 1/4 of the stake, so its total penalty is 3 * 1/4 = 75 % of its weight.
             self.assertIn("held until the correlated double-sign penalty",
                           n.block_error(c.block([_tx(bad, "unbond", W - W * 5 // 100, 1)])))
-            c.to(111)
+            c.to(24)
             self.assertEqual(n.state.stake(bad[0]), W - W * 5 // 100, "nothing more before the window closes")
-            c.to(112)
+            c.to(25)
             self.assertEqual(n.state.stake(bad[0]), W - W * 3 // 4)
             self.assertEqual(adm.burned(n.state), W * 3 // 4)
             self.assertEqual(_held(n), n.state.supply())
@@ -139,10 +140,10 @@ class TestDoubleSign(unittest.TestCase):
             self.assertEqual(n.state.stake(bad[0]), W - W * 5 // 100)
             self.assertEqual(_held(n), n.state.supply())
             bal = n.state.balance(bad[0])
-            c.up = [k[0] for k in K[:3]]; c.to(30)
+            c.up = [k[0] for k in K[:3]]; c.to(25)                          # RC8: settles at 5 + 20 + 1 = 26
             self.assertEqual(n.state.balance(bad[0]), bal, "nothing released at 24")
             self.assertIn("held", n.block_error(c.block([_tx(bad, "unbond", W - W * 5 // 100, 2)])))
-            c.to(112)
+            c.to(26)
             self.assertEqual(n.state.stake(bad[0]), W - W * 3 // 4, "the delayed part reached it")
             self.assertEqual(_held(n), n.state.supply())
 

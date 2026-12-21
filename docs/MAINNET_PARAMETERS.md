@@ -33,8 +33,7 @@ bond of 1,000 CRN is already the owner's decision.
     "unbond_time": 1814400,
     "evidence_max_age_time": 1810800,
     "jail_time": 3600,
-    "corr_mult": 3,
-    "corr_window": 17280
+    "corr_mult": 3
   }
 }
 ```
@@ -54,7 +53,7 @@ refuses (below) with them.
 | `unbond_delay` | 362,880 blocks | 21 days | The weak-subjectivity window: unbonded stake stays slashable this long. Long enough that a checkpoint a week or two old still protects a new node. |
 | `max_unbonding` | 7 | | Pending withdrawals per account; bounds per-account state. |
 | `evidence_max_age` | 362,158 blocks | 21 days less 722 blocks | As long as the rule `unbond_delay ≥ epoch + delay + evidence_max_age` allows: a double-sign can be punished for as long as the stake that signed it is still held. |
-| `double_sign_bps` | 500 | 5 % | Burned from the offender's weight at the infraction; the key is also tombstoned for good. |
+| `double_sign_bps` | 500 | 5 % | Burned from the offender's largest voting weight in the evidence window when its evidence is included; the key is also tombstoned for good. |
 | `commit_every` / `commit_lag` | 10 / 2 | every 50 s | One block in ten records who signed the block two heights earlier. |
 | `live_window` | 720 records | 7,200 blocks, 10 hours | The liveness window. Long enough that a restart, an upgrade or a short outage is never punished. |
 | `min_signed_bps` | 5,000 | 50 % | A validator missing more than half the window (about 5 hours down) is jailed. That frees its weight before dead validators approach the third that would stop the chain. |
@@ -63,8 +62,7 @@ refuses (below) with them.
 | `unbond_time` | 1,814,400 s | 21 days | The unbonding delay in time. Stake comes back when both 362,880 blocks and 21 days of median time past have passed, so faster blocks cannot shorten it. The days count from the set change that stops the stake voting, so at 5 s blocks the release comes up to an hour after the block count. |
 | `evidence_max_age_time` | 1,810,800 s | 21 days less 1 hour | Evidence is refused only when both its blocks and this time have passed. The rule is `unbond_time > evidence_max_age_time` (the release clock starts after the stake stopped voting, so no epoch margin is needed); the hour mirrors the one-epoch margin of the block values. |
 | `jail_time` | 3,600 s | 1 hour | `unjail` needs both `jail_blocks` and this. |
-| `corr_mult` | 3 | | Correlated double-sign penalty: 3 times the share of the stake punished within the window, at least the 5 % base, at most all. Ethereum's `PROPORTIONAL_SLASHING_MULTIPLIER` is 3. A third of the stake double-signing together loses everything. |
-| `corr_window` | 17,280 blocks | 1 day | Double signs this close count together. A safety attack needs more than a third of the stake to sign two blocks at one height, so its signatures fall inside one window. The correlated part is settled once evidence for the window can no longer arrive: about 22 days after the infraction. Until then the offender's stake is held. |
+| `corr_mult` | 3 | | Correlated double-sign penalty: 3 times the share of the voting weight punished with evidence included within the correlation window, at least the 5 % base, at most all. Ethereum's `PROPORTIONAL_SLASHING_MULTIPLIER` is 3. The window is not a parameter: it is `evidence_max_age + epoch + delay` blocks (362,880, 21 days) or `evidence_max_age_time` seconds, whichever is longer, counted between inclusions. Every double sign at one height falls in one window, whichever evidence of it is included, so validators that held a third of the weight at that height lose all of it (see [Becoming a validator](VALIDATOR.md#penalties) for the exact rule and its limits). The correlated part is settled about 21 days after the inclusion; until then the offender's stake is held. |
 
 ### Block time rules
 
@@ -90,7 +88,7 @@ epoch stays in blocks: it is how often the set may change, not a protection peri
 | Block time | 5 s | about 6 s | 12 s slots | 10 minutes |
 | Unbonding | 21 days | 21 days | exit queue, then about 27 hours; longer after a slashing | none |
 | Evidence age | 21 days less one epoch | equal to the unbonding period | until the validator has withdrawn | none |
-| Double-sign penalty | 5 % burned at once and tombstoned; about 22 days later raised to 3 × the share slashed within a day of it, up to 100 % | 5 %, tombstoned | at least 1/4096 of the stake at once, ejected; about 18 days later a correlation penalty of 3 × the share slashed in the surrounding 36 days, up to 100 % | none |
+| Double-sign penalty | 5 % burned at once and tombstoned; about 21 days later raised to 3 × the share whose evidence was included within 21 days of its own, up to 100 % | 5 %, tombstoned | at least 1/4096 of the stake at once, ejected; about 18 days later a correlation penalty of 3 × the share slashed in the surrounding 36 days, up to 100 % | none |
 | Security periods | blocks and time, the longer applies | time (unbonding 21 days) | epochs (fixed 12 s slots) | blocks (coinbase maturity), time for time locks (BIP68/113) |
 | Downtime | jailed, no burn | jailed, 0.01 % | small penalties, larger while finality stalls | none |
 | Set size | 100 | about 200 (set by governance) | no fixed limit (signatures are aggregated) | none |

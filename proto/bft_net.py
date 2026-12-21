@@ -273,9 +273,11 @@ class ConsensusValidator:
         self.slashable = []
         # V-030 accountability. `_votes`: every distinct vote of the last VOTE_KEEP heights (late votes
         # included), for commit records and double-sign detection. `_evpool`: offender -> evidence not
-        # yet in a block (one per offender: the first one tombstones the key), persisted across restarts.
+        # yet in a block (one per offender: the first one included tombstones the key; RC8 S-2: the
+        # one that stays includable longest), persisted across restarts. `_evseen`: height -> {offender:
+        # evidence} built from the retained votes, kept as long as they are, to rebuild the pool.
         self.chain = getattr(node, "chain_id", None)
-        self._votes = {}; self._vsets = {}; self._vkeys = {}; self._vids = set()
+        self._votes = {}; self._vsets = {}; self._vkeys = {}; self._vids = set(); self._evseen = {}
         lag = node.admission.commit_lag if node.admission is not None else 0
         self.VOTE_KEEP = 8 + lag     # heights of votes retained for evidence and commit records
         self._lag_window = (0.0, 0)  # V-074: (start, lag serves) of the current one-second window
@@ -634,14 +636,34 @@ class ConsensusValidator:
             if sum(1 for x in d if x[0] == m["v"]) < self.VOTES_PER_VALIDATOR: d[k] = m
             return None
         if old["b"] == m["b"]: return None
-        return make_evidence(old, m)
+        ev = make_evidence(old, m)
+        self._evseen.setdefault(h, {}).setdefault(m["v"], ev)        # S-2: to rebuild the pool from
+        return ev
+
+    # RC8 (S-2): a pooled item gives way to evidence of the same validator whose infraction height is at
+    # least evidence_max_age / EVID_NEWER later. Evidence is accepted for a suffix of infraction heights,
+    # so the later one stays includable at least as long. The step bounds how often one validator's
+    # items can replace each other (and be relayed): at most EVID_NEWER times per evidence window,
+    # and only until one of them is included and tombstones the key.
+    EVID_NEWER = 8
+    EVID_REANNOUNCE = 10         # S-8: heights between re-announcements of pooled evidence to every peer
+
+    def _ev_newer(self, ev, old) -> bool:
+        try: h, oh = ev["a"]["h"], old["a"]["h"]
+        except Exception: return False
+        step = max(1, self.node.admission.evidence_max_age // self.EVID_NEWER)
+        return type(h) is int and type(oh) is int and h >= oh + step
 
     def _pool_evidence(self, ev, q=None) -> bool:
-        """Validate evidence against our state and keep it. True if it is new to us (so: relay it)."""
+        """Validate evidence against our state and keep it. True if it is new to us (so: relay it):
+        nothing pooled yet for its validator, or it is newer than what is (_ev_newer). An older or
+        equal item never displaces a pooled one (review S-2: an expiring decoy used to hold the only
+        slot, and the real evidence was dropped)."""
         if self.node.admission is None: return False
         try: v, h = ev["a"]["v"], ev["a"]["h"]
         except Exception: v = h = None
-        if v in self._evpool: return False
+        old = self._evpool.get(v) if isinstance(v, str) else None
+        if old is not None and not self._ev_newer(ev, old): return False
         at = max(self.node.height(), h if isinstance(h, int) and h <= self.node.height() + 1 else 0) + 1
         err = adm.evidence_error(self.reg, self.node.state, ev, at, self.node.admission)
         if err:
@@ -650,7 +672,40 @@ class ConsensusValidator:
             return False
         self._evpool[v] = ev; self._save_evidence()
         self.stats["ev_pooled"] = self.stats.get("ev_pooled", 0) + 1
+        if old is not None: self.stats["ev_replaced"] = self.stats.get("ev_replaced", 0) + 1
         return True
+
+    def _rebuild_evidence(self) -> int:
+        """S-2: re-pool evidence built from the retained votes for any validator that has nothing in
+        the pool (after a prune, a restart or a dropped item), newest infraction first."""
+        n = 0
+        for h in sorted(self._evseen, reverse=True):
+            for v, ev in sorted(self._evseen[h].items()):
+                if v not in self._evpool and not adm.jail_info(self.node.state, v)[1] and self._pool_evidence(ev):
+                    n += 1
+        if n: self.stats["ev_rebuilt"] = self.stats.get("ev_rebuilt", 0) + n
+        return n
+
+    def _announce_evidence(self, h, everyone=False):
+        """S-8: send pooled evidence to peers that may lack it: to every peer every EVID_REANNOUNCE
+        heights (or when `everyone`), else only to connections that have not had it yet. The message
+        carries the height ("at"), so its bytes are new and a peer whose pool lost the item takes it
+        again; a peer that holds it already drops it without relaying it (_pool_evidence)."""
+        if not self._evpool or not self.peers: return
+        everyone = everyone or h % self.EVID_REANNOUNCE == 0
+        items = [self._evpool[v] for v in sorted(self._evpool)][:2 * MAX_EVIDENCE_PER_BLOCK]
+        for (_w, q) in list(self.peers.values()):
+            if not everyone and getattr(q, "ev_told", False): continue
+            q.ev_told = True
+            for ev in items: self._send(q, {"t": "evid", "e": ev, "at": h}, "ev_announced")
+
+    def _drop_invalid_evidence(self, height):
+        """S-8: drop only the pooled items that cannot be included at `height` on their own."""
+        drop = [v for v, e in self._evpool.items()
+                if adm.evidence_error(self.reg, self.node.state, e, height, self.node.admission) is not None]
+        if drop:
+            for v in drop: del self._evpool[v]
+            self._save_evidence()
 
     def _load_evidence(self) -> dict:
         try:
@@ -743,7 +798,9 @@ class ConsensusValidator:
         self._vids = set(self._keys_at(h).values())      # V-094: validators' consensus keys (peer slots)
         if self.node.admission is not None:
             for k in [k for k in self._votes if k <= h - self.VOTE_KEEP]: del self._votes[k]
+            for k in [k for k in self._evseen if k <= h - self.VOTE_KEEP]: del self._evseen[k]
             if self._evpool: self._prune_evidence()
+            self._announce_evidence(h, everyone=self._rebuild_evidence() > 0)     # S-2, S-8
         self.signed_pv = {}                              # QC evidence is per-height
         self.signed_pc = {}                              # finality-cert evidence is per-height
         # bound memory: drop stale candidate blocks, timing marks, finalized window, guard, dedup
@@ -822,8 +879,12 @@ class ConsensusValidator:
         blk = mk(self._select_txs(), evid); bid = block_id(blk)
         if evid and not self._proposal_valid(bid, blk):  # never let bad evidence cost us the slot
             self.stats["prop_self_invalid"] = self.stats.get("prop_self_invalid", 0) + 1
-            self._evpool.clear(); self._save_evidence()
-            blk = mk(self._select_txs(), []); bid = block_id(blk)
+            alt = mk([], evid)                           # S-8: the evidence alone, if that is valid;
+            if self._proposal_valid(block_id(alt), alt): blk = alt
+            else:                                        # else no evidence this time, and drop only
+                self._drop_invalid_evidence(e.height)    # what fails on its own (the pool used to be
+                blk = mk(self._select_txs(), [])         # cleared for any reason)
+            bid = block_id(blk)
         self.blocks[bid] = blk
         e.propose(bid)
 
