@@ -344,10 +344,11 @@ class TestLive(unittest.TestCase):
                         out["bal0"] = fn.state.balance(F[0])
                         nonce = v1.node.state.nonce(F[0]) + 1
                         bad = sign_tx(reg, Tx(F[0], F[0], 5_000, nonce, 0, SUITE, F[1], kind="unbond"), F[2], v1.node.chain_id)
-                        out["sent"] = await wallet.submit_open(bad, "127.0.0.1", ports[1], NET, VALS[0][0])
+                        out["sent"] = await wallet.submit_open(bad, "127.0.0.1", ports[1], NET, VALS[0][0],
+                                                              chain_id=v1.node.chain_id)
                         ok = sign_tx(reg, Tx(USER[0], VALS[2][0], 777, v1.node.state.nonce(USER[0]) + 1, 0, SUITE, USER[1]),
                                      USER[2], v1.node.chain_id)
-                        await wallet.submit_open(ok, "127.0.0.1", ports[2], NET, VALS[1][0])
+                        await wallet.submit_open(ok, "127.0.0.1", ports[2], NET, VALS[1][0], chain_id=v1.node.chain_id)
                         h = v1.node.height()
                         while v1.node.finalized_height() < h + 15: await asyncio.sleep(0.2)
                         out.update(stake=v1.node.state.stake(F[0]), unb=adm.unbonding_of(v1.node.state, F[0]),

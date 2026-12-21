@@ -12,10 +12,27 @@ shared secret and the whole greeting then seal every later frame with ChaCha20-P
 Bitcoin's BIP324 transport uses), one key per direction, with an implicit frame counter as the nonce.
 TLS stays underneath: an eavesdropper must break both the TLS key exchange and ML-KEM-768.
 
+V-105 (greeting version 3): the signed transcripts also bind the chain id and a hash of each side's
+whole greeting, and the handshake ends with explicit key confirmation. Each side sends one sealed
+"finished" frame (the first frame of its direction) carrying HMAC-SHA256 under a confirmation key
+derived with its own HKDF label from the same secret and transcript hash. Neither side treats the
+peer as connected, nor reads or sends any other message, before the peer's finished frame verifies
+(hmac.compare_digest). A wrong or missing one closes the connection.
+
+TLS channel binding (V-105, investigated): Python 3.12's `ssl` has no API to export TLS 1.3 keying
+material (no RFC 5705 / RFC 8446 exporter, so no RFC 9266 "tls-exporter"). Its only channel binding
+is "tls-unique", which RFC 8446 (appendix C.5) and RFC 9266 do not define for TLS 1.3; the value
+Python returns there is a Finished MAC, not a secret from the TLS key schedule, and its behaviour is
+not specified. It is therefore NOT mixed into the keys (and OpenSSL is not reached through ctypes).
+The keys come from the ML-KEM secret alone; what ties this layer to the TLS connection is the server
+certificate fingerprint signed by both sides (proto.transport). The two layers are stacked, not
+cryptographically combined: reading a frame needs both TLS and ML-KEM-768 broken because each frame
+is encrypted by both, one inside the other.
+
 This module holds only the pieces with no network logic: the KEM wrappers (with size and FIPS 203
-input checks), the key schedule, and the frame Channel. The message flow is in
-ConsensusValidator._handshake (proto.bft_net) and submit_open (proto.wallet); see docs/NODE.md
-("Upgrading: post-quantum transport").
+input checks), the key schedule (traffic and confirmation keys), and the frame Channel. The message
+flow is in ConsensusValidator._handshake (proto.bft_net) and submit_open (proto.wallet); see
+docs/NODE.md ("Upgrading: post-quantum transport", "Upgrading: transport version 3").
 
 Primitives come from libraries; nothing here implements ML-KEM or an AEAD:
   * ML-KEM-768: OpenSSL through `cryptography` (its wheels bundle an OpenSSL with ML-KEM); if that
@@ -25,7 +42,7 @@ Primitives come from libraries; nothing here implements ML-KEM or an AEAD:
 The protocol around them is Cairn's own code and has not had an external review.
 """
 from __future__ import annotations
-import hashlib
+import hashlib, hmac
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -158,24 +175,73 @@ def kem_decaps(dk, ct, impl=None) -> bytes:
 
 
 # ------------------------------------------------------------------------------- key schedule
-LABEL = b"cairn pq-transport v2 "
+LABEL = b"cairn pq-transport v3 "     # V-105: v3 (chain id, whole greetings, key confirmation)
+FIN_SIZE = 32                         # HMAC-SHA256 output carried by a finished frame
+FIN_PREFIX = b"cairn-finished-v3:"    # a finished frame's plaintext is exactly FIN_PREFIX || mac
+
+
+def _hkdf(ss: bytes, transcript_hash: bytes, label: bytes) -> bytes:
+    if len(ss) != SS_SIZE or len(transcript_hash) != 32:
+        raise ValueError("bad key schedule input")
+    return HKDF(algorithm=hashes.SHA256(), length=KEY_SIZE, salt=transcript_hash,
+                info=LABEL + label).derive(ss)
 
 
 def session_keys(ss: bytes, transcript_hash: bytes) -> tuple[bytes, bytes]:
     """(client-to-server key, server-to-client key) = HKDF-SHA256(ikm = ML-KEM shared secret,
     salt = SHA-256 of the full greeting transcript, info = direction label)."""
-    if len(ss) != SS_SIZE or len(transcript_hash) != 32:
-        raise ValueError("bad key schedule input")
-    def k(label):
-        return HKDF(algorithm=hashes.SHA256(), length=KEY_SIZE, salt=transcript_hash,
-                    info=LABEL + label).derive(ss)
-    c2s, s2c = k(b"client to server"), k(b"server to client")
+    c2s, s2c = _hkdf(ss, transcript_hash, b"client to server"), _hkdf(ss, transcript_hash, b"server to client")
     if c2s == s2c:                                     # cannot happen with distinct labels; never reuse
         raise ValueError("direction keys collide")
     return c2s, s2c
 
 
+def confirm_keys(ss: bytes, transcript_hash: bytes) -> tuple[bytes, bytes]:
+    """V-105: (client confirmation key, server confirmation key): same secret and transcript hash as
+    the traffic keys, but their own HKDF labels, so a confirmation key is never a traffic key."""
+    return _hkdf(ss, transcript_hash, b"client finished"), _hkdf(ss, transcript_hash, b"server finished")
+
+
+def finished_mac(key: bytes, transcript_hash: bytes) -> bytes:
+    """The confirmation value one side sends: HMAC-SHA256(its confirmation key, transcript hash)."""
+    if len(key) != KEY_SIZE or len(transcript_hash) != 32: raise ValueError("bad finished input")
+    return hmac.new(key, b"finished" + transcript_hash, hashlib.sha256).digest()
+
+
+class Session:
+    """V-105: what one side holds after the key exchange: the frame Channel, its own finished frame
+    and the check of the peer's. `dialer`: True for the side that sent the encapsulation key."""
+    __slots__ = ("channel", "_mine", "_theirs")
+
+    def __init__(self, ss: bytes, transcript_hash: bytes, dialer: bool, **limits):
+        c2s, s2c = session_keys(ss, transcript_hash)
+        kc, ks = confirm_keys(ss, transcript_hash)
+        if kc == ks or {kc, ks} & {c2s, s2c}: raise ValueError("key schedule collision")
+        self.channel = Channel(c2s, s2c, **limits) if dialer else Channel(s2c, c2s, **limits)
+        fc, fs = finished_mac(kc, transcript_hash), finished_mac(ks, transcript_hash)
+        self._mine, self._theirs = (fc, fs) if dialer else (fs, fc)
+
+    def finished_frame(self) -> bytes:
+        """This side's sealed finished frame: always the first frame it sends (counter 0)."""
+        return self.channel.seal(FIN_PREFIX + self._mine)
+
+    def check_finished(self, hdr: bytes, body: bytes) -> bool:
+        """Open the peer's first frame and check that it is the peer's finished frame with the right
+        value (constant-time compare). False on any failure; the channel is then dead for good."""
+        try:
+            p = self.channel.open(hdr, body)
+        except ChannelError:
+            return False
+        shape = len(p) == len(FIN_PREFIX) + FIN_SIZE and p.startswith(FIN_PREFIX)
+        got = p[len(FIN_PREFIX):] if shape else bytes(FIN_SIZE)
+        if not (hmac.compare_digest(got, self._theirs) and shape):
+            self.channel.dead = True
+            return False
+        return True
+
+
 def channel_for(ss: bytes, transcript_hash: bytes, dialer: bool, **limits) -> "Channel":
+    """The frame Channel alone (tests and benchmarks; the handshake uses Session)."""
     c2s, s2c = session_keys(ss, transcript_hash)
     return Channel(c2s, s2c, **limits) if dialer else Channel(s2c, c2s, **limits)
 

@@ -176,7 +176,9 @@ class Faucet:
     # ---- grants ----
     def _submit_tls(self, tx):
         host, port = self.cfg["node"]
-        return asyncio.run(wallet.submit_open(tx, host, port, self.cfg["net"], self.cfg["node_id"]))
+        from .transport import chain_tag                   # V-105: the node must be on the faucet's chain
+        return asyncio.run(wallet.submit_open(tx, host, port, self.cfg["net"], self.cfg["node_id"],
+                                              chain_id=chain_tag(self.chain.chain_id)))
 
     def _send(self, tx):
         try:

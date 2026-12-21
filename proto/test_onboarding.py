@@ -144,7 +144,8 @@ class TestOpenHandshake(unittest.TestCase):
 
     def test_transcript_binds_server_certificate(self):
         k = _keys(1)[0]
-        kx = {"pk_client": k[1], "pk_server": b"S" * 1312, "kem_ek": b"E" * 1184}   # V-027 key-exchange fields
+        kx = {"pk_client": k[1], "pk_server": b"S" * 1312, "kem_ek": b"E" * 1184,   # V-027 key-exchange fields
+              "chain_id": "ab" * 32, "hello_c": b"c" * 32, "hello_s": b"s" * 32}      # V-105
         t1 = T.auth_transcript(NET, "aa" * 32, "11" * 16, "22" * 16, "c", **kx)
         t2 = T.auth_transcript(NET, "bb" * 32, "11" * 16, "22" * 16, "c", **kx)
         sig = reg.sign(SUITE, "p2p", k[2], t1)
@@ -154,6 +155,9 @@ class TestOpenHandshake(unittest.TestCase):
                                                                        kem_ct=b"C" * 1088, **kx), sig),
                          "role-bound: a client signature is not a server signature")
         self.assertFalse(reg.verify(SUITE, "vote", k[1], t1, sig), "domain-separated from votes")
+        for ch in ({"chain_id": "cd" * 32}, {"hello_c": b"x" * 32}, {"hello_s": b"x" * 32}):   # V-105
+            self.assertFalse(reg.verify(SUITE, "p2p", k[1], T.auth_transcript(NET, "aa" * 32, "11" * 16, "22" * 16,
+                                                                           "c", **dict(kx, **ch)), sig), ch)
 
 
 class _FakeQ:

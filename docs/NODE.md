@@ -177,9 +177,21 @@ which the chain punishes. After that, nothing holds them. So a node needs a poin
 (its own stored chain, or a checkpoint) no more than `unbond_delay` blocks behind the
 network's tip. A new network is inside the period: everyone starts from the starting state.
 
-When it starts, the node compares the newest point it trusts (its own height, or its newest
-checkpoint) with the highest tip its peers report in the first 30 seconds. If the gap is
-larger than `unbond_delay`, then, by `config.json`'s `"weak_subjectivity"`:
+When it starts, the node makes two checks of the newest point it trusts (its own height, or
+its newest checkpoint):
+
+- **By its own clock.** If that block's time is older than the unbonding period plus two
+  hours, the node is out of date, whatever its peers say. The period in seconds is
+  `unbond_delay` blocks at the network's `block_interval`. The two hours are the clock
+  difference that [block times](#block-times) already allow, so a clock up to two hours fast
+  does not trip this check. For a checkpoint above the node's height, the time is known only
+  when the node has the checkpoint's block (its ID is the checkpoint's, so its time is the one
+  the checkpoint vouches for). In `"refuse"` mode the node syncs up to the checkpoint, checks
+  its time, and only then goes further.
+- **By its peers.** It compares that point with the highest tip its peers report in the first
+  30 seconds. If the gap is larger than `unbond_delay` blocks, it is out of date.
+
+If either check finds it out of date, then, by `config.json`'s `"weak_subjectivity"`:
 
 - `"refuse"`: it stops syncing where it is and waits. Restart it with a recent `--checkpoint`.
   (During the first 30 seconds it may sync up to `unbond_delay` blocks past its trusted point,
@@ -203,6 +215,12 @@ and says what a new node's operator must do.
 - Below the checkpoint, the node checks every block's certificate but can recognise a false
   history only when it reaches the checkpoint height. Until then its balances may be false.
 - The tip is what peers report. A node connected only to attackers can be shown a low tip.
+  The clock check catches a node whose trusted point is old by its own clock, but it trusts
+  that clock: a node whose clock was set back (for example by a false time server) can be
+  fooled too.
+- The clock check judges age by wall time, not by how many blocks the network produced. A
+  network that stopped for longer than the unbonding period makes the check fire although no
+  stake could have been withdrawn meanwhile; the remedy is the same, a recent checkpoint.
 - The chain accepts proof of double-signing only for `evidence_max_age` blocks (100 by
   default). A false history older than that goes unpunished even while its signers are still
   bonded. A main network should raise `evidence_max_age` together with `unbond_delay` (the
@@ -331,7 +349,7 @@ python -m proto.wallet send my-wallet.json ~/cairn-node <to> <amount> <fee>
 ```
 
 The wallet reads this node's copy of the chain and sends through this node, requiring its
-network and identity. See [Wallet](WALLET.md).
+network, chain ID and identity. See [Wallet](WALLET.md).
 
 ## Waiting transactions
 
@@ -488,7 +506,8 @@ Why: TLS 1.3 here uses a classical key exchange. Someone who records traffic tod
 it once a large quantum computer exists. With this layer they must also break ML-KEM-768.
 Bitcoin's BIP324 transport is classical; this goes beyond it.
 
-The greeting version is now 2. It is not optional: a node refuses a version-1 peer (its
+The greeting version became 2 with this change (it is now 3: see "Upgrading: transport
+version 3"). It is not optional: a node refuses a version-1 peer (its
 `hs_wrong_version` counter goes up), and a version-1 node refuses this one. Because the
 version and the key exchange are signed, nobody between two peers can remove the layer.
 Every node of a network must upgrade together. **Wallets and faucets too**: a wallet from
@@ -507,6 +526,44 @@ Limits:
   guarantee it).
 - The cost is about 1 ms more per connection (ML-DSA signing still takes most of the
   greeting) and about 1 ms per megabyte sent and received.
+
+## Upgrading: transport version 3
+
+The connection greeting is now version 3. It adds three protections to the post-quantum
+greeting above:
+
+- **The chain ID is checked.** Each side names its chain ID (the hash of the genesis state)
+  next to the network name, and both sign it. A node refuses a peer on another chain, even one
+  with the same network name, for example after a relaunch (its `hs_wrong_chain` counter goes
+  up). The wallet and the faucet refuse to send to a node on another chain than the one the
+  transaction is signed for, and say so. A wallet that does not know the chain ID sends
+  nothing.
+- **Every greeting field is signed.** Each side signs a hash of the other side's whole
+  greeting and of its own. Before, the announced software version (`sw`) and minimum fee
+  (`mf`) were not signed. Greetings are checked field by field: an unknown field, a wrong type
+  or a value out of range is refused.
+- **Both sides confirm the keys.** After the key exchange, each side's first sealed message is
+  a "finished" message. It carries a value computed from the shared secret and the whole
+  greeting, with keys used for nothing else (HMAC-SHA256, compared in constant time). A node
+  does not count a peer as connected, and reads nothing else from it, until that value checks
+  out. A wrong one closes the connection (`hs_bad_finished` goes up); a missing one closes it
+  after 10 seconds.
+
+This is like the Finished messages of TLS 1.3. Bitcoin's BIP324 transport has a similar step:
+each side's first encrypted packet must decrypt correctly before any message is processed.
+
+**Every node, wallet and faucet of a network must upgrade together.** A node refuses a
+version-2 peer (`hs_wrong_version` goes up) and a version-2 node refuses this one. There is
+no fallback. An upgraded wallet tells you that an old node "runs older software (greeting
+version 2, this wallet needs 3)". Chain data, the chain ID, the network file, transactions and
+blocks are unchanged.
+
+What was looked at and not done: the inner keys are not mixed with a secret from the TLS
+connection itself. Python 3.12's `ssl` module cannot export TLS 1.3 keying material (RFC 5705,
+RFC 9266 "tls-exporter"). Its only channel binding, "tls-unique", is not defined for TLS 1.3.
+The tie between TLS and the inner layer remains the server certificate fingerprint that both
+sides sign. Reading traffic still requires breaking both TLS and ML-KEM-768, because each
+message is encrypted by both, one inside the other.
 
 ## Upgrading: signing library
 

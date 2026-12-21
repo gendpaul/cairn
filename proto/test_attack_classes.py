@@ -154,7 +154,8 @@ class TestNetworkLimits(unittest.TestCase):
     def _fake_io(self, cv, frames_for):
         sent = []
         class W:
-            def write(self, b): pass
+            def __init__(self): self.wrote = []
+            def write(self, b): self.wrote.append(b)
             async def drain(self): pass
             def get_extra_info(self, k): return ("203.0.113.9", 5555) if k == "peername" else None
         cv._write_frame = lambda w, obj: sent.append(obj)
@@ -169,18 +170,30 @@ class TestNetworkLimits(unittest.TestCase):
                 n = _node(d); cv, _p = _cv(n)
                 cv.tls = {"mode": "open", "network": "net"}; cv._my_fp = "fp"
                 C = K[2]; cn = "c" * 32
-                ek, _dk = PQ.kem_keygen()                                 # V-027: the dialer's ML-KEM key
+                cid = T.chain_tag(n.chain_id)                         # V-105: the chain id is in the greeting
+                ek, dk = PQ.kem_keygen()                                 # V-027: the dialer's ML-KEM key
+                hello = {"t": "hello", "v": T.AUTH_VERSION, "net": "net", "cid": cid, "pk": C[1].hex(), "n": cn,
+                         "kex": T.KEX, "ek": ek.hex()}
+                def kw(sent):
+                    mine = next(o for o in sent if o.get("t") == "hello")
+                    return dict(chain_id=cid, pk_client=C[1], pk_server=cv.pk, kem_ek=ek,
+                                hello_c=T.hello_hash(hello), hello_s=T.hello_hash(mine)), mine["n"]
                 def frames(bad):
                     def f(sent):
                         if not any(o.get("t") == "hello" for o in sent): raise AssertionError
                         if f.n == 0:
-                            f.n = 1; return {"t": "hello", "v": T.AUTH_VERSION, "net": "net", "pk": C[1].hex(), "n": cn,
-                                             "kex": T.KEX, "ek": ek.hex()}
-                        ns = next(o["n"] for o in sent if o.get("t") == "hello")
-                        sig = reg.sign(SUITE, "p2p", C[2], T.auth_transcript(
-                            "net", "fp", cn, ns, "c", pk_client=C[1], pk_server=cv.pk, kem_ek=ek))
+                            f.n = 1; return dict(hello)
+                        k, ns = kw(sent)
+                        sig = reg.sign(SUITE, "p2p", C[2], T.auth_transcript("net", "fp", cn, ns, "c", **k))
                         return {"t": "auth", "sig": ("00" * 10) if bad else sig.hex()}
                     f.n = 0; return f
+                async def read_finished(reader, sess):              # V-105: the dialer's finished frame
+                    k, ns = kw(sent)
+                    ct = bytes.fromhex(sent[-1]["ct"])
+                    th = T.session_transcript_hash("net", "fp", cn, ns, kem_ct=ct, **k)
+                    fr = PQ.Session(PQ.kem_decaps(dk, ct), th, dialer=True).finished_frame()
+                    return sess.check_finished(fr[:4], fr[4:])
+                cv._read_finished = read_finished
                 signs = []
                 orig = cv.reg.sign
                 cv.reg = mock.Mock(wraps=cv.reg); cv.reg.sign = lambda *a: signs.append(a) or orig(*a)
@@ -191,6 +204,8 @@ class TestNetworkLimits(unittest.TestCase):
                 self.assertEqual(await cv._handshake(None, w, True), C[0])
                 self.assertEqual(len(signs), 1)
                 self.assertEqual(len(bytes.fromhex(sent[-1]["ct"])), PQ.CT_SIZE, "the reply carries the ML-KEM ciphertext")
+                self.assertEqual(w.wrote[-1][:4], (len(PQ.FIN_PREFIX) + PQ.FIN_SIZE + PQ.TAG).to_bytes(4, "big"),
+                                 "followed by the listener's sealed finished frame")
         asyncio.run(go())
 
     def test_handshake_budgets(self):                              # V-067

@@ -32,6 +32,7 @@ from pathlib import Path
 from . import admission as adm
 from . import cairn_node as CN
 from . import blocktime, codec, wallet
+from . import transport as T
 from .admission import AdmissionParams
 from .consensus_min import Tx, sign_tx, apply_tx, overlay
 from .crypto_core import address, address_of_record, parse_address, AddressError, ADDR_LEN
@@ -715,7 +716,9 @@ class WalletService:
     def _send(self, rec):
         try:
             net, node_id, port = self._node_target()
-            asyncio.run(wallet.submit_open(tx_from_dict(rec["tx"]), "127.0.0.1", port, net, node_id))
+            with ChainView(self.chain_db) as v: chain = v.chain_id     # V-105: the node must be on it
+            asyncio.run(wallet.submit_open(tx_from_dict(rec["tx"]), "127.0.0.1", port, net, node_id,
+                                           chain_id=T.chain_tag(chain)))
             rec["sent"] = time.time(); rec["note"] = ""
         except (WalletError, wallet.SubmitError, OSError, ValueError, KeyError, asyncio.IncompleteReadError,
                 asyncio.TimeoutError) as e:

@@ -526,6 +526,7 @@ def cmd_run(datadir, checkpoints=None):
         cfg["checkpoints"] = CP.to_list({**cfg_cps, **cli_cps}); _jdump(cfg_p, cfg)
     window = nd.admission.unbond_delay if nd.admission is not None else None
     wsm = ws_mode_setting(cfg, net, window) if window else None
+    window_s = CP.ws_window_seconds(nd.admission, net.get("block_interval"))     # V-106: the clock check
     try:
         keep = history_setting(cfg, nd)
     except NodeError:
@@ -542,7 +543,7 @@ def cmd_run(datadir, checkpoints=None):
     tls["expect"] = seed_pins(net, ident)
     cv = ConsensusValidator(nd, me, pk, sk, nd.validator_set_at(nd.height() + 1), host, int(port), boot, reg,
                             tls=tls, block_interval=float(net["block_interval"]), disk_guard=guard,
-                            min_fee_per_byte=mf, checkpoints=cps, ws_window=window, ws_mode=wsm,
+                            min_fee_per_byte=mf, checkpoints=cps, ws_window=window, ws_mode=wsm, ws_window_s=window_s,
                             cert_retain=keep)
     status_p = os.path.join(datadir, "status.json"); t0 = time.monotonic()
     print("*** CAIRN NODE: pre-launch software; test-network CRN has NO value ***")
@@ -619,9 +620,12 @@ def cmd_status(datadir):
     if ws:
         note = ""
         if ws.get("state") == "stale":
-            note = (f" -- held at {ws['held_at']}: restart with a recent --checkpoint" if ws.get("held_at")
-                    else " -- WARNING: synced past the window without a recent checkpoint")
-        print(f"{'weak subj.':<15}: {ws.get('state')} (window {ws.get('window')} blocks, {ws.get('mode')}, "
+            by = " by this computer's clock" if ws.get("stale_by") == "clock" else ""     # V-106
+            note = (f" -- stale{by}, held at {ws['held_at']}: restart with a recent --checkpoint"
+                    if ws.get("held_at") is not None
+                    else f" -- WARNING: stale{by}; synced past the window without a recent checkpoint")
+        win_s = f", {ws['window_seconds']} s" if ws.get("window_seconds") else ""
+        print(f"{'weak subj.':<15}: {ws.get('state')} (window {ws.get('window')} blocks{win_s}, {ws.get('mode')}, "
               f"anchor {ws.get('anchor')}, tip seen {ws.get('tip_seen')}){note}")
     return 0 if running else 1
 

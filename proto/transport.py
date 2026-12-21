@@ -15,13 +15,23 @@ HONEST CRYPTOGRAPHIC DISCLOSURE
   frame sealed with ChaCha20-Poly1305 under keys derived from it (proto.pqkex). Confidentiality
   is then hybrid: classical TLS plus ML-KEM-768. PINNED mode (fixed certificate lists; used by
   test and soak harnesses only) has no such layer and remains classical-only.
+  V-105 (AUTH_VERSION 3): the signed transcripts bind the chain id (hash of genesis) as well as the
+  network name, and a hash of each side's whole greeting (so no greeting field, such as the software
+  version or the minimum fee, can be altered unseen); greetings are parsed strictly (unknown fields
+  and out-of-range values refused); and each side must verify the other's sealed "finished" frame
+  (explicit key confirmation, proto.pqkex.Session) before the connection counts as established.
+  TLS CHANNEL BINDING: Python 3.12's `ssl` cannot export TLS 1.3 keying material (no RFC 5705/8446
+  exporter, no RFC 9266 "tls-exporter"); its only binding, "tls-unique", is not defined for TLS 1.3
+  (RFC 8446 appendix C.5, RFC 9266). No TLS secret is mixed into the inner keys, and OpenSSL is not
+  reached around the `ssl` module. The binding between the layers remains the server certificate
+  fingerprint signed by both sides (below). The layers are stacked, not combined in one key schedule.
 
 No primitive is implemented here; all come from OpenSSL / `cryptography` (and, for ML-KEM if
 needed, `pqcrypto`). The open-mode greeting and frame layer are Cairn's own protocol code and have
 not been externally reviewed.
 """
 from __future__ import annotations
-import ssl, hashlib, datetime, ipaddress
+import ssl, hashlib, datetime, ipaddress, re
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.primitives import hashes, serialization
@@ -126,9 +136,80 @@ def peer_fingerprint(ssl_object) -> str | None:
 # confidentiality is hybrid: TLS's classical key exchange AND ML-KEM-768. The layer is mandatory: a
 # version-1 peer is refused, and the version and KEM name are signed, so it cannot be stripped.
 # Pinned mode (test harnesses) is unchanged and classical-only.
+# V-105 (AUTH_VERSION 3): the transcripts also bind the CHAIN ID ("cid": a peer of another chain with
+# the same network name fails), and the hash of each side's whole greeting ("hc", "hs"), so every
+# greeting field is signed, the software version "sw" and minimum fee "mf" included. Greetings and
+# auth messages are checked field by field (check_hello, check_auth). After the key exchange each
+# side sends a sealed finished frame (proto.pqkex.Session); the peer is admitted only once its
+# finished frame verifies. Version 2 peers are refused; there is no fallback.
 
-AUTH_VERSION = 2
+AUTH_VERSION = 3
 KEX = "ML-KEM-768"
+AEAD = "ChaCha20-Poly1305"
+HELLO_MAX = 16384                   # bytes: largest greeting or auth message read
+NET_MAX = 128                       # characters in a network name
+PK_HEX_MAX = 2 * 2592               # hex characters of an identity key (ML-DSA-87's is the largest)
+SIG_HEX_MAX = 2 * 4627              # hex characters of a signature (ML-DSA-87's is the largest)
+SW_MAX = 32                         # characters of the announced software version
+MF_MAX = 2 ** 53                    # largest announced minimum fee per byte
+_HEX = re.compile(r"[0-9a-f]*")
+_CID = re.compile(r"[0-9a-f]{16,128}")
+_NONCE = re.compile(r"[0-9a-f]{32}")
+
+
+def chain_tag(chain_id) -> str:
+    """V-105: a chain id as the greeting names it: lowercase hex, or "" for a chain without one (test
+    chains without on-chain admission). Node.chain_id is a hex string; bytes are accepted too."""
+    if chain_id is None or chain_id == "" or chain_id == b"": return ""
+    c = chain_id.hex() if isinstance(chain_id, (bytes, bytearray)) else chain_id
+    if not isinstance(c, str) or not _CID.fullmatch(c): raise ValueError("malformed chain id")
+    return c
+
+
+def _hexfield(v, n_min, n_max):
+    return isinstance(v, str) and n_min <= len(v) <= n_max and len(v) % 2 == 0 and bool(_HEX.fullmatch(v))
+
+
+def check_hello(h, dialer: bool) -> dict:
+    """V-105: strict check of a peer's greeting. `dialer`: the greeting comes from the dialing side
+    (it must carry "ek"; the accepting side's must not). Every field is required to have its type and
+    range; any field not listed here is refused. Returns the greeting (to hash with hello_hash).
+    Raises ValueError, naming the first problem."""
+    if not isinstance(h, dict) or h.get("t") != "hello": raise ValueError("not a greeting")
+    allowed = {"t", "v", "net", "cid", "pk", "n", "kex", "sw", "mf"} | ({"ek"} if dialer else set())
+    extra = set(h) - allowed
+    if extra: raise ValueError(f"unknown greeting field {sorted(extra)[0]!r}")
+    v = h.get("v")
+    if type(v) is not int or v != AUTH_VERSION: raise ValueError(f"greeting version {v!r}, not {AUTH_VERSION}")
+    if not isinstance(h.get("net"), str) or not 0 < len(h["net"]) <= NET_MAX: raise ValueError("bad network")
+    if not isinstance(h.get("cid"), str) or (h["cid"] and not _CID.fullmatch(h["cid"])): raise ValueError("bad chain id")
+    if not _hexfield(h.get("pk"), 2, PK_HEX_MAX): raise ValueError("bad identity key")
+    if not isinstance(h.get("n"), str) or not _NONCE.fullmatch(h["n"]): raise ValueError("bad nonce")
+    if h.get("kex") != KEX: raise ValueError("bad key exchange")
+    if dialer and not _hexfield(h.get("ek"), 2 * 1184, 2 * 1184): raise ValueError("missing or malformed ML-KEM key")
+    if "sw" in h and not (isinstance(h["sw"], str) and 0 < len(h["sw"]) <= SW_MAX
+                          and all(" " < c <= "~" for c in h["sw"])):
+        raise ValueError("bad software version")
+    if "mf" in h and not (type(h["mf"]) is int and 0 <= h["mf"] <= MF_MAX): raise ValueError("bad minimum fee")
+    return h
+
+
+def hello_hash(h: dict) -> bytes:
+    """SHA-256 of a greeting's canonical encoding (proto.codec: sorted keys, typed values). Both sides
+    compute it from the same checked fields, whatever the JSON spacing or key order on the wire."""
+    from . import codec
+    return hashlib.sha256(codec.encode(h)).digest()
+
+
+def check_auth(a, listener: bool):
+    """V-105: strict check of an auth message: {"t": "auth", "sig": hex} from the dialer, plus
+    "ct" (the ML-KEM ciphertext) from the listener. Returns (signature, ciphertext or b"")."""
+    if not isinstance(a, dict) or a.get("t") != "auth": raise ValueError("not an auth message")
+    want = {"t", "sig", "ct"} if listener else {"t", "sig"}
+    if set(a) != want: raise ValueError("auth message fields")
+    if not _hexfield(a["sig"], 2, SIG_HEX_MAX): raise ValueError("bad signature field")
+    if listener and not _hexfield(a["ct"], 2 * 1088, 2 * 1088): raise ValueError("bad ciphertext field")
+    return bytes.fromhex(a["sig"]), (bytes.fromhex(a["ct"]) if listener else b"")
 
 
 def open_server_context(cert_pem: bytes, key_pem: bytes, network_id: str) -> ssl.SSLContext:
@@ -154,34 +235,42 @@ def cert_fingerprint(cert_pem: bytes) -> str:
     return hashlib.sha256(c.public_bytes(serialization.Encoding.DER)).hexdigest()
 
 
-def _kex_fields(network_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek, kem_ct):
-    for x in (pk_client, pk_server, kem_ek, kem_ct):
+def _kex_fields(network_id, chain_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek,
+               kem_ct, hello_c, hello_s):
+    for x in (pk_client, pk_server, kem_ek, kem_ct, hello_c, hello_s):
         if not isinstance(x, (bytes, bytearray)): raise TypeError("transcript keys must be bytes")
-    return {"v": AUTH_VERSION, "kex": KEX, "aead": "ChaCha20-Poly1305", "net": network_id, "fp": server_fp,
+    if len(hello_c) != 32 or len(hello_s) != 32: raise ValueError("greeting hashes must be 32 bytes")
+    if not isinstance(chain_id, str): raise TypeError("chain id must be a string (chain_tag)")
+    return {"v": AUTH_VERSION, "kex": KEX, "aead": AEAD, "net": network_id, "cid": chain_id, "fp": server_fp,
             "nc": nonce_client, "ns": nonce_server, "pkc": bytes(pk_client), "pks": bytes(pk_server),
-            "ek": bytes(kem_ek), "ct": bytes(kem_ct)}
+            "ek": bytes(kem_ek), "ct": bytes(kem_ct), "hc": bytes(hello_c), "hs": bytes(hello_s)}
 
 
 def auth_transcript(network_id: str, server_fp: str, nonce_client: str, nonce_server: str, role: str, *,
-                    pk_client: bytes, pk_server: bytes, kem_ek: bytes, kem_ct: bytes = b"") -> bytes:
+                    chain_id: str, pk_client: bytes, pk_server: bytes, kem_ek: bytes, kem_ct: bytes = b"",
+                    hello_c: bytes, hello_s: bytes) -> bytes:
     """Bytes a peer signs. role = 'c' (the dialing side) or 's' (the accepting side).
-    Binds the protocol version and KEM, the network, the server's TLS certificate, both nonces, both
-    identity keys and the dialer's ML-KEM encapsulation key. The dialer signs before the ciphertext
-    exists (kem_ct empty); the listener's signature also covers the ciphertext."""
+    Binds the protocol version and KEM, the network and chain id (V-105), the server's TLS certificate,
+    both nonces, both identity keys, the dialer's ML-KEM encapsulation key and the hash of each side's
+    whole greeting (hello_c: the dialer's, hello_s: the listener's; V-105). The dialer signs before the
+    ciphertext exists (kem_ct empty); the listener's signature also covers the ciphertext."""
     from . import codec
     if role not in ("c", "s"): raise ValueError("role")
     if (role == "c") != (len(kem_ct) == 0): raise ValueError("only the listener's transcript has the ciphertext")
-    f = _kex_fields(network_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek, kem_ct)
+    f = _kex_fields(network_id, chain_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek,
+                    kem_ct, hello_c, hello_s)
     f["role"] = role
     return codec.encode(f)
 
 
 def session_transcript_hash(network_id: str, server_fp: str, nonce_client: str, nonce_server: str, *,
-                            pk_client: bytes, pk_server: bytes, kem_ek: bytes, kem_ct: bytes) -> bytes:
-    """SHA-256 of everything both sides agreed on (the HKDF salt of proto.pqkex.session_keys)."""
-    import hashlib
+                            chain_id: str, pk_client: bytes, pk_server: bytes, kem_ek: bytes, kem_ct: bytes,
+                            hello_c: bytes, hello_s: bytes) -> bytes:
+    """SHA-256 of everything both sides agreed on (the HKDF salt of proto.pqkex: traffic and
+    confirmation keys)."""
     from . import codec
     if not kem_ct: raise ValueError("ciphertext required")
-    f = _kex_fields(network_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek, kem_ct)
+    f = _kex_fields(network_id, chain_id, server_fp, nonce_client, nonce_server, pk_client, pk_server, kem_ek,
+                    kem_ct, hello_c, hello_s)
     f["role"] = "session"
     return hashlib.sha256(codec.encode(f)).digest()
