@@ -18,6 +18,8 @@
 | [Becoming a validator](VALIDATOR.md) | staking CRN to help produce and finalize blocks |
 | [Faucet](FAUCET.md) | operators of a test-network faucet |
 | [Network files](NETWORK_FILE.md) | whoever publishes a network |
+| [Main network parameters](MAINNET_PARAMETERS.md) | the proposed values for a main network, and why |
+| [Upgrades and emergencies](UPGRADES.md) | how the rules change, and what happens when something goes wrong |
 
 ## What Cairn is, in one paragraph
 

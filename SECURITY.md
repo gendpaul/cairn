@@ -1,49 +1,56 @@
-# Security Policy
+# Security policy
 
-## Our approach: open scrutiny, not a rubber stamp
+## Status
 
-Cairn takes the Bitcoin path to security: **open the code, invite the world to attack
-it, and let real value accrue only after it has been battle-tested.** We do not treat
-a paid audit as a substitute for that — but we also don't pretend the code is
-flawless. No non-trivial consensus code ever has been (Bitcoin itself once had a bug
-that minted 184 billion BTC).
+Cairn is pre-launch. No public network is running, and no main network exists. The code has
+**not had an external security audit**. Do not use it to hold anything of value.
 
-What we *do* claim: there are **no known outstanding vulnerabilities**, the consensus
-core is covered by a large test suite and a property-based fuzz harness, and every
-issue found so far — including several real ones — is fixed and documented in
-[`SECURITY_REVIEW.md`](SECURITY_REVIEW.md).
+The developers have reviewed the code themselves, including a systematic review against the
+historical record of attacks on cryptocurrencies (consensus halts, replay, signature and key
+handling, transaction-pool abuse, address poisoning, long-range attacks and others). The issues
+that review found were fixed and tested. Self-review is not a substitute for independent review,
+and there will be problems it missed.
 
-What we ask: **help us find what we missed.** That is the whole point of doing this
-in the open.
+## Scope
 
-**Do not secure real value on a build that has not been battle-tested.** Treat early
-releases as experimental.
+In scope: the reference client in `proto/` on the `phase10-admission` branch of
+https://github.com/gendpaul/cairn, its documentation in `docs/`, and the protocol it implements:
+
+- consensus and finality (proposals, votes, certificates, rounds, the double-sign guard);
+- validator admission, jailing and slashing;
+- the issuance schedule, the 100,000,000 CRN cap and supply accounting;
+- transactions, the waiting-transaction pool and block contents;
+- signatures (ML-DSA-44 through liboqs), addresses and key files;
+- the peer transport (TLS 1.3 with the ML-DSA identity greeting and the ML-KEM-768 layer, which is
+  Cairn's own code), peer discovery and sync;
+- checkpoints and the weak-subjectivity check;
+- the node program, the command-line and desktop wallets, and the test-network faucet.
+
+Out of scope: the `cairn/` directory (a 2026-09 prototype that is not the release code), research
+branches such as `program-h`, and third-party libraries themselves (liboqs, OpenSSL,
+`cryptography`). A problem in a library should be reported to that project; a note to us about
+how it affects Cairn is welcome too.
+
+Of most interest: anything that could finalize two conflicting blocks, halt a network, mint past
+the schedule or the cap, move or burn funds without the owner's key, slash an honest validator,
+replay a transaction or vote across networks, leak a key, or let a peer read or alter encrypted
+traffic.
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities **privately** — do not open a public issue or PR that
-reveals an exploit.
+Please report privately. Do not open a public issue or pull request that reveals an exploit.
 
-- Contact: `dpaulgenesis@proton.me` (monitored; PGP key available on request).
-- Include a description, affected component, and a reproduction if possible.
-- Please allow reasonable time for a fix before public disclosure.
-
-Highest-priority areas: anything that breaks **supply conservation**, **finality
-safety** (a finalized checkpoint being reverted), **steward-election fairness**, or
-the **hand-rolled cryptography** (the ECVRF over edwards25519 — the most likely place
-for a subtle, serious bug).
+- Email: `dpaulgenesis@proton.me`
+- Include what is affected (file, commit or release), what an attacker can do, and how to
+  reproduce it, if you can.
+- Please allow reasonable time for a fix before you disclose publicly.
 
 ## Bug bounty
 
-Once a network is live, a bounty rewards responsibly-disclosed vulnerabilities, scaled
-to severity. This is cheaper and more in the project's spirit than a corporate audit,
-and it aligns the incentives of the best possible reviewers with the health of the
-chain. *(Bounty scope and amounts to be published at launch.)*
+There is no bug bounty at present. Whether one is offered later, and on what terms, has not been
+decided.
 
-## Known limitations
+## After a report
 
-Documented openly in [`SECURITY_REVIEW.md`](SECURITY_REVIEW.md) and `LESSONS.md`,
-including: the reference ECVRF is **not constant-time** (a native, audited library is
-the right production step), and full **Sybil resistance** depends on an external
-proof-of-personhood source. These are named, not hidden — and they are exactly the
-kind of thing open review should press on.
+What happens next, including how a fix is released and when the problem is disclosed, is in
+[Upgrades and emergencies](docs/UPGRADES.md#emergencies).

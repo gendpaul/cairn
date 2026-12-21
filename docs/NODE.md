@@ -311,6 +311,9 @@ evidence against each of them.
 Stop the node, update the code (`git pull`, or check out the new release), reinstall
 requirements if they changed, and start it again. The chain and keys stay in the node folder.
 
+Read the release notes first: a change to the chain rules or the network protocol must be
+installed by every validator together, by a set time. See [Upgrades and emergencies](UPGRADES.md).
+
 ## Backups and moving
 
 - Back up `node.key` (or `node.keystore.json` on a node set up with a wallet keystore). A lost
