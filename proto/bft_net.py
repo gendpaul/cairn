@@ -38,7 +38,7 @@ STEP_RANK = {PREVOTE: 1, PRECOMMIT: 2}
 # it, but the peer can still claim anything), so nothing may ever be decided by it. It lets an operator
 # see how far a rolling upgrade has got. Greeting version 3 checks every field (proto.transport
 # check_hello): "sw" must be printable ASCII of at most SW_MAX characters or absent.
-SOFTWARE_VERSION = "cairn-rc7"
+SOFTWARE_VERSION = "cairn-rc8"
 SW_MAX = 32
 
 

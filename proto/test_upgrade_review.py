@@ -394,7 +394,7 @@ class TestVersionsAndTransport(unittest.TestCase):
         with open(bft_net.__file__) as f: src = f.read()
         uses = [m.start() for m in re.finditer(r"\bsw\b|SOFTWARE_VERSION|_cairn_sw|peer_versions", src)]
         self.assertTrue(uses)
-        self.assertEqual(SOFTWARE_VERSION, "cairn-rc7")
+        self.assertEqual(SOFTWARE_VERSION, "cairn-rc8")
         with open(os.path.join(os.path.dirname(bft_net.__file__), "cairn_node.py")) as f:
             # RC8: status shows peers' announced versions (counted per connection, not by stake, and
             # self-reported: an operator's view of an upgrade, never an input to a decision)

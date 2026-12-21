@@ -52,8 +52,8 @@ class TestMixedVersions(unittest.TestCase):
                 # RC3.1 peers: the other new node for v0/v1, both new nodes for v2/v3 (a pair of nodes
                 # may hold two connections, one dialed each way)
                 n_new = 1 if i in (0, 1) else 2
-                self.assertTrue(n_new <= pv.get("cairn-rc7", 0) <= 2 * n_new, (i, pv))
-                self.assertTrue(set(pv) <= {"cairn-rc7", ""}, ("garbage is never shown", i, pv))
+                self.assertTrue(n_new <= pv.get("cairn-rc8", 0) <= 2 * n_new, (i, pv))
+                self.assertTrue(set(pv) <= {"cairn-rc8", ""}, ("garbage is never shown", i, pv))
                 if i in (0, 1):
                     self.assertGreaterEqual(pv.get("", 0), 2, ("the RC3 and garbage peers show as ''", i, pv))
             self.assertEqual(sum(v.stats.get("auth_fail", 0) for v in vs), 0, "no connection was refused")

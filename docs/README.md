@@ -1,7 +1,7 @@
 # Cairn documentation
 
 > **Status, December 2026.** Cairn is pre-launch. No public network is running. These guides
-> describe the node program, wallet and faucet of release candidate 7 (`cairn-rc7`) on the
+> describe the node program, wallet and faucet of release candidate 8 (`cairn-rc8`) on the
 > branch `phase10-admission`. Every command here was run in the test suites listed at the end.
 > There has been **no external security audit**.
 >

@@ -18,7 +18,7 @@ governance and no admin key.
 
 | What | Where |
 |---|---|
-| Release code | [`proto/`](proto), release candidate 7 (`cairn-rc7`) |
+| Release code | [`proto/`](proto), release candidate 8 (`cairn-rc8`) |
 | Whitepaper | [WHITEPAPER.md](WHITEPAPER.md), also as [HTML](whitepaper.html), [PDF](Cairn-Whitepaper.pdf) and [Word](Cairn-Whitepaper.docx) |
 | Guides: install, wallets, nodes, validators, network files | [`docs/`](docs/README.md) |
 | Proposed main-network parameters | [docs/MAINNET_PARAMETERS.md](docs/MAINNET_PARAMETERS.md) |
