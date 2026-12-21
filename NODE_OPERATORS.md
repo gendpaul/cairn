@@ -1,143 +1,68 @@
 # Running a Cairn node
 
-Welcome. Running a node helps secure the network and lets you become a steward and
-earn rewards. This guide takes you from nothing to a running node in a few minutes.
+No public Cairn network is running yet. These steps are for test networks now, and for the main
+network once one exists. The full guides are in [`docs/`](docs/README.md); this page is a short
+map of them.
 
-There are two ways to participate:
+The program is `python -m proto.cairn_node` (Linux and macOS; on Windows, inside WSL).
 
-- **Validate** — run a node that syncs, checks every block, and relays to peers.
-  No key needed. This alone strengthens the network.
-- **Steward** — run a node that also holds a steward key, so once that key is staked
-  and attested it produces blocks and earns the block subsidy plus a share of fees.
+## 1. Install
 
-## 1. Requirements
+Follow [Install](docs/INSTALL.md):
 
-- Python 3.11+
-- One dependency:
+- Python 3.12 and a virtual environment, then `pip install -r proto/requirements.txt`.
+- **liboqs 0.17.0**, built once into the virtual environment with CMake. Cairn signs and verifies
+  with it and refuses to start without it (or with an older version). The guide gives the exact
+  commands and the commit to check.
 
-```bash
-pip install -r requirements.txt
+## 2. Run a node
+
+See [Running a node](docs/NODE.md).
+
+```sh
+python -m proto.cairn_node init ~/cairn-node network.json
+python -m proto.cairn_node run ~/cairn-node
+python -m proto.cairn_node status ~/cairn-node
 ```
 
-You also need the network's **`genesis.json`** (published by the project) and the URL
-of at least one **seed peer** to sync from. Everyone on the network starts from the
-same genesis — its hash is the network id, which you can verify.
+- Get the **network file** from the network's official source. `init` prints its **chain ID**:
+  compare it with the one the network publishes through a second channel.
+- The node's own key names it on the network. It holds no funds.
+- **Keep the computer's clock right** (automatic time sync). Blocks carry timestamps, and a node
+  uses its clock to tell whether it has been away too long.
+- **Pruned or archive.** A node is pruned by default: it keeps the weak-subjectivity window (21
+  days in the main-network proposal) and drops older blocks. Set `"archive": true` in
+  `config.json` to keep every block. New nodes sync from the first block, so seeds should be
+  archive nodes.
+- **Checkpoints.** A node that has been away longer than the unbonding period (21 days in the
+  proposal) needs a recent checkpoint, `--checkpoint HEIGHT:BLOCKID`, from a source you trust.
+  Without one it stops at the edge of the window and says why.
+- **Minimum fee.** The node relays only transactions that pay at least `min_fee_per_byte` (25
+  pebbles per byte by default, 96,500 pebbles for a standard transaction). This is the node's own
+  policy, not a chain rule.
+- **Upgrades.** A change to the chain rules or the network protocol must be installed by every
+  validator together. See [Upgrades and emergencies](docs/UPGRADES.md).
 
-## 2. Join the network (validating node)
+## 3. Become a validator
 
-One command:
+See [Becoming a validator](docs/VALIDATOR.md).
 
-```bash
-python scripts/join.py --genesis genesis.json --peers http://SEED_IP:9000
-```
+- **The node holds only a consensus key.** Set it up with
+  `init ~/cairn-validator network.json --validator <your address>`. It makes its own key.
+- **The wallet stays offline.** The wallet that holds your CRN registers the node's key with
+  `setkey` and then bonds with `bond`. It can run on another computer; the node never needs the
+  wallet or its password. A compromised server can make you lose stake by double signing, but it
+  cannot move your funds.
+- You need at least the network's minimum bond (1,000 CRN by default), and the node must stay
+  online: a validator that stops signing is jailed (no CRN is burned for downtime).
+- **Double signing** burns 5 % of the validator's voting weight at once and bans its key for good.
+  If many validators double-sign in the same period, each loses more, up to everything once a
+  third of the stake is involved. **Never run two copies of a validator's folder or key.**
 
-That's it — the node starts, syncs from the seed, validates everything, and serves a
-live explorer at <http://localhost:9000>. It rejects anything invalid on its own; it
-never trusts a peer.
+## 4. Wallets
 
-To let other machines connect to you (so you can be someone else's seed), bind to all
-interfaces and open the port in your firewall:
+- [Desktop wallet](docs/DESKTOP_WALLET.md): a window that runs its own node.
+- [Command-line wallet](docs/WALLET.md).
 
-```bash
-python scripts/join.py --genesis genesis.json --peers http://SEED_IP:9000 \
-      --host 0.0.0.0 --port 9000
-```
-
-Match `--slot` to the network's block time if it isn't the default.
-
-## 3. Become a steward
-
-To produce blocks and earn, you need a steward key that is **staked** and **attested**.
-
-**a. Generate a key** (or use `--key <PRIVATE_KEY>` if you already have one):
-
-```bash
-python scripts/join.py --genesis genesis.json --peers http://SEED_IP:9000 --new
-```
-
-This prints and saves a fresh steward address to `node_key.SECRET.json`. **Keep that
-file secret.**
-
-**b. Get CRN into that address.** On a test network a seed runs a faucet; on mainnet you
-acquire CRN by receiving a transfer or earning it. Point the wallet at your node and, on
-a testnet, request a grant:
-
-```bash
-export CAIRN_NODE=http://localhost:9000
-python -m cairn.wallet fund <YOUR_ADDRESS>      # testnet faucet grant
-python -m cairn.wallet balance <YOUR_ADDRESS>
-```
-
-**c. Stake it.** Staking bonds CRN and registers you as a would-be steward. You need
-at least the network's minimum stake:
-
-```bash
-python -m cairn.wallet stake <YOUR_PRIVATE_KEY> <AMOUNT_CRN> <FEE_CRN> <NONCE>
-```
-
-(Transactions are automatically bound to the network's chain-id, so they can't be
-replayed on another network.)
-
-**d. Get attested.** Anti-whale weighting only works if stewards are distinct real
-participants, so your address must be vouched for by the network's trusted attesters
-(a proof-of-personhood step). Until you have enough attestations your personhood — and
-therefore your block-building weight — is zero. On a **testnet**, the seed will attest
-you on request:
-
-```bash
-python -m cairn.wallet attest <YOUR_ADDRESS>
-```
-
-On **mainnet** this is a real proof-of-personhood step, not a node handing out
-attestations — how to request it depends on the network's attester set; see the
-community docs.
-
-Once staked **and** attested, your node begins producing blocks whenever the protocol
-elects you, and you earn the subsidy plus your share of the commons dividend. Your
-weight follows √(stake) and is capped at 30%, so you can't dominate — and neither can
-anyone else.
-
-## 4. Watch your node
-
-- Explorer: open `http://localhost:<port>` in a browser.
-- Health / height / finality: `curl http://localhost:<port>/health`
-- Your balance and stake: `python -m cairn.wallet balance <YOUR_ADDRESS>`
-
-## Running a public testnet seed
-
-If you're bootstrapping the network (or want to help others onboard), run a **seed**.
-One command starts a node that produces + finalizes blocks, hands out test CRN, and
-attests newcomers — everything a first-time joiner needs:
-
-```bash
-python scripts/run_seed.py --host 0.0.0.0 --port 9000
-```
-
-It reads `launch/genesis.json` and `launch/keys.SECRET.json` (from
-`scripts/make_genesis.py`) and holds the founding-steward, community-pool, and attester
-keys so a single box can run the whole testnet. Then publish `genesis.json` and tell
-people to `join.py --peers http://YOUR_PUBLIC_IP:9000`.
-
-> ⚠ **Testnet only.** A seed concentrates the founding, funding, and attester keys on one
-> machine — fine for a valueless testnet you bootstrap yourself, never for a network
-> securing real value. On mainnet these keys live on separate secured machines and
-> attestations come from a real proof-of-personhood source, not a node handing them out.
-
-## 5. Leaving
-
-To stop stewarding, unstake. Funds enter an **unbonding period** before they become
-spendable (and remain slashable during it, so misbehaviour can't be dodged by exiting):
-
-```bash
-python -m cairn.wallet unstake <YOUR_PRIVATE_KEY> <AMOUNT_CRN> <FEE_CRN> <NONCE>
-```
-
-## Security
-
-- **`node_key.SECRET.json` and any private key are yours alone.** Anyone with them
-  controls your funds and your steward. Never share or commit them.
-- The transport has rate limiting, size caps, and a network-id check, but no TLS by
-  default. On an untrusted network, restrict callers with an allowlist or put it
-  behind TLS (see `CROSS_MACHINE.md`).
-- This is young software. Do not stake value you can't afford to lose while the
-  network is still being battle-tested.
+Transaction fees go to the validator that proposes the block. On a test network, CRN has no
+value.

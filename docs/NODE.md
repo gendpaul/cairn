@@ -199,8 +199,8 @@ When it starts, the node makes two checks of the newest point it trusts (its own
 its newest checkpoint):
 
 - **By its own clock.** If that block's time is older than the unbonding period plus two
-  hours, the node is out of date, whatever its peers say. The period in seconds is
-  `unbond_delay` blocks at the network's `block_interval`. The two hours are the clock
+  hours, the node is out of date, whatever its peers say. The period in seconds is the
+  network's `unbond_time` (21 days in the main-network proposal). The two hours are the clock
   difference that [block times](#block-times) already allow, so a clock up to two hours fast
   does not trip this check. For a checkpoint above the node's height, the time is known only
   when the node has the checkpoint's block (its ID is the checkpoint's, so its time is the one

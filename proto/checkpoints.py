@@ -123,9 +123,12 @@ def passed(height: int, cps: dict):
 def ws_window_seconds(params, block_interval) -> int | None:
     """V-106: the weak-subjectivity window in seconds, for the clock check (ConsensusValidator
     ws_window_s). `params`: the chain's AdmissionParams (None: no admission, no window).
-    Today: unbond_delay blocks at the network's block interval (the block-pace target, not a chain
-    rule). When the unbonding period becomes a time (`unbond_time`, seconds), this returns it."""
+    It is the unbonding period in time (`unbond_time`, seconds, V-104), which a network file always
+    has. A chain without it (library default 0) falls back to unbond_delay blocks at the network's
+    block interval (the block-pace target, not a chain rule)."""
     if params is None: return None
+    t = getattr(params, "unbond_time", 0)
+    if t: return int(t)
     bi = float(block_interval or 0)
     d = getattr(params, "unbond_delay", None)
     if not d or bi <= 0: return None

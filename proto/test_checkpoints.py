@@ -401,6 +401,9 @@ class TestWeakSubjectivityClock(unittest.TestCase):
         self.assertEqual(CP.ws_window_seconds(p, 600), 180_000)
         self.assertIsNone(CP.ws_window_seconds(p, 0))
         self.assertIsNone(CP.ws_window_seconds(None, 1.0))
+        # V-104: a network's unbonding time wins over blocks x interval
+        q = types.SimpleNamespace(unbond_delay=300, unbond_time=1_814_400)
+        self.assertEqual(CP.ws_window_seconds(q, 1.0), 1_814_400)
 
 
 class TestParsing(unittest.TestCase):

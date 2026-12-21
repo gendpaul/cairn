@@ -1,356 +1,237 @@
-<title>Cairn</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,600;12..96,800&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;1,6..72,400&family=JetBrains+Mono:wght@400;600&display=swap">
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="author" content="David Paul">
+<title>Cairn: A Proof-of-Stake Currency with Post-Quantum Signatures and Single-Block Finality</title>
 <style>
-  :root{
-    --ground:#e7eae6; --panel:#f2f4f0; --panel2:#eaede8;
-    --ink:#1f2622; --muted:#667069; --line:#d3d8d1;
-    --accent:#2f7d6b; --accent-deep:#1e5648; --accent-soft:#d9e6df;
-    --stone-a:#9aa59a; --stone-b:#b9c1b6; --stone-top:#2f7d6b;
-    --shadow:0 1px 2px rgba(30,40,35,.05), 0 10px 30px rgba(30,45,38,.07);
-    --maxw:1080px;
-  }
-  :root:not([data-theme="light"]){}
-  @media (prefers-color-scheme:dark){
-    :root:not([data-theme="light"]){
-      --ground:#121614; --panel:#191f1c; --panel2:#151a17;
-      --ink:#e8ece7; --muted:#94a099; --line:#28302b;
-      --accent:#54ac95; --accent-deep:#347d6b; --accent-soft:#1c2a25;
-      --stone-a:#5f6b62; --stone-b:#414b45; --stone-top:#54ac95;
-      --shadow:0 1px 2px rgba(0,0,0,.35), 0 14px 40px rgba(0,0,0,.4);
-    }
-  }
-  :root[data-theme="dark"]{
-    --ground:#121614; --panel:#191f1c; --panel2:#151a17;
-    --ink:#e8ece7; --muted:#94a099; --line:#28302b;
-    --accent:#54ac95; --accent-deep:#347d6b; --accent-soft:#1c2a25;
-    --stone-a:#5f6b62; --stone-b:#414b45; --stone-top:#54ac95;
-    --shadow:0 1px 2px rgba(0,0,0,.35), 0 14px 40px rgba(0,0,0,.4);
-  }
-
-  *{box-sizing:border-box}
-  body{
-    margin:0; background:var(--ground); color:var(--ink);
-    font-family:"Newsreader",Georgia,"Times New Roman",serif;
-    font-size:18px; line-height:1.62; -webkit-font-smoothing:antialiased;
-  }
-  .wrap{max-width:var(--maxw); margin:0 auto; padding:0 24px}
-  h1,h2,h3,.eyebrow,.mark-word,.stat .v,.chip{font-family:"Bricolage Grotesque",system-ui,sans-serif}
-  .mono{font-family:"JetBrains Mono",ui-monospace,monospace}
-  a{color:var(--accent)}
-  .eyebrow{
-    font-size:12.5px; font-weight:600; letter-spacing:.16em; text-transform:uppercase;
-    color:var(--accent); margin:0 0 14px;
-  }
-  section{padding:68px 0; border-top:1px solid var(--line)}
-  section:first-of-type{border-top:none}
-  h2{font-size:clamp(26px,3.4vw,38px); font-weight:800; letter-spacing:-.02em; line-height:1.08; margin:0 0 18px; text-wrap:balance}
-  h3{font-size:19px; font-weight:600; margin:0 0 8px; letter-spacing:-.01em}
-  p{margin:0 0 16px; max-width:64ch}
-  .lead{font-size:20px; color:var(--ink)}
-  .muted{color:var(--muted)}
-
-  /* ---------- hero ---------- */
-  .hero{position:relative; overflow:hidden; padding:0}
-  .hero-inner{position:relative; z-index:2; padding:88px 0 76px}
-  .contours{position:absolute; inset:0; z-index:1; opacity:.5; pointer-events:none}
-  .brandline{display:flex; align-items:center; gap:14px; margin-bottom:40px}
-  .mark{width:46px; height:46px; flex:none}
-  .mark-word{font-size:23px; font-weight:800; letter-spacing:-.01em}
-  .ticker{font-family:"JetBrains Mono",monospace; font-size:12px; color:var(--muted);
-    border:1px solid var(--line); border-radius:999px; padding:3px 10px; margin-left:2px}
-  .hero h1{
-    font-family:"Bricolage Grotesque",sans-serif; font-weight:800;
-    font-size:clamp(40px,7vw,82px); line-height:.98; letter-spacing:-.035em;
-    margin:0 0 22px; max-width:15ch; text-wrap:balance;
-  }
-  .hero h1 em{font-style:normal; color:var(--accent)}
-  .hero .sub{font-size:clamp(19px,2.2vw,23px); max-width:40ch; color:var(--ink)}
-  .hero .whisper{font-style:italic; color:var(--muted); max-width:52ch; margin-top:26px; font-size:18px}
-  .cta-row{display:flex; gap:12px; flex-wrap:wrap; margin-top:34px}
-  .btn{display:inline-block; font-family:"Bricolage Grotesque",sans-serif; font-weight:600;
-    font-size:15px; padding:11px 20px; border-radius:10px; text-decoration:none; border:1px solid transparent}
-  .btn.primary{background:var(--accent); color:#fff}
-  .btn.ghost{border-color:var(--line); color:var(--ink); background:var(--panel)}
-
-  /* ---------- generic grid ---------- */
-  .grid{display:grid; gap:20px}
-  .two{grid-template-columns:1fr 1fr}
-  .stats{grid-template-columns:repeat(4,1fr)}
-  @media(max-width:760px){.two{grid-template-columns:1fr} .stats{grid-template-columns:repeat(2,1fr)}}
-  .card{background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:24px; box-shadow:var(--shadow)}
-  .stat .k{font-size:12px; letter-spacing:.09em; text-transform:uppercase; color:var(--muted); font-family:"Bricolage Grotesque",sans-serif; font-weight:600}
-  .stat .v{font-size:30px; font-weight:800; margin-top:6px; letter-spacing:-.02em; font-variant-numeric:tabular-nums}
-  .stat .u{font-size:13px; color:var(--muted); margin-top:2px}
-
-  /* ---------- positioning table ---------- */
-  .pos{width:100%; border-collapse:collapse; font-family:"Bricolage Grotesque",sans-serif}
-  .pos td,.pos th{padding:13px 14px; text-align:left; border-bottom:1px solid var(--line); vertical-align:middle}
-  .pos th{font-size:12px; letter-spacing:.08em; text-transform:uppercase; color:var(--muted); font-weight:600}
-  .pos .coin{font-weight:700; font-size:15px}
-  .pos .emo{font-size:14px; color:var(--muted)}
-  .pos tr.us td{background:var(--accent-soft)}
-  .pos tr.us .coin{color:var(--accent)}
-  .tablewrap{overflow-x:auto; border:1px solid var(--line); border-radius:16px; box-shadow:var(--shadow)}
-  .tablewrap .pos td:first-child,.tablewrap .pos th:first-child{padding-left:20px}
-
-  /* ---------- anti-whale viz ---------- */
-  .whale{display:grid; grid-template-columns:1fr 1fr; gap:26px; align-items:end; margin-top:8px}
-  @media(max-width:620px){.whale{grid-template-columns:1fr}}
-  .bars{display:flex; gap:22px; align-items:flex-end; height:210px; padding:16px 0 0}
-  .barcol{flex:1; display:flex; flex-direction:column; align-items:center; gap:10px; justify-content:flex-end}
-  .bar{width:100%; max-width:74px; border-radius:8px 8px 3px 3px; background:linear-gradient(180deg,var(--accent),var(--accent-deep))}
-  .bar.stake{background:linear-gradient(180deg,var(--stone-a),var(--stone-b))}
-  .barcap{font-family:"JetBrains Mono",monospace; font-size:12px; color:var(--muted); text-align:center}
-  .barcap b{display:block; color:var(--ink); font-size:14px}
-  .legend{display:flex; gap:18px; margin-top:16px; font-size:13px; color:var(--muted); font-family:"Bricolage Grotesque",sans-serif}
-  .legend i{display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:6px; vertical-align:-1px}
-
-  /* ---------- formula ---------- */
-  .formula{font-family:"JetBrains Mono",monospace; font-size:17px; background:var(--panel2);
-    border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin:8px 0 20px; overflow-x:auto}
-  .formula b{color:var(--accent)}
-
-  /* ---------- flow / dividend ---------- */
-  .flow{display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin-top:10px}
-  .node{background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; font-family:"Bricolage Grotesque",sans-serif; box-shadow:var(--shadow)}
-  .node .lbl{font-size:12px; text-transform:uppercase; letter-spacing:.07em; color:var(--muted)}
-  .node .big{font-weight:700; font-size:16px}
-  .arrow{color:var(--accent); font-size:22px; font-family:"JetBrains Mono",monospace}
-  .split{display:flex; flex-direction:column; gap:10px}
-
-  /* ---------- steps ---------- */
-  .steps{counter-reset:s; display:grid; gap:16px; margin-top:8px}
-  .step{display:flex; gap:16px; align-items:flex-start}
-  .step .n{counter-increment:s; flex:none; width:34px; height:34px; border-radius:9px; background:var(--accent-soft);
-    color:var(--accent); font-family:"Bricolage Grotesque",sans-serif; font-weight:800; display:flex; align-items:center; justify-content:center; font-size:15px}
-  .step .n::before{content:counter(s)}
-
-  .chip{display:inline-flex; align-items:center; gap:7px; font-size:13px; font-weight:600;
-    background:var(--accent-soft); color:var(--accent); border-radius:999px; padding:5px 12px; margin:0 6px 8px 0}
-
-  .callout{border-left:3px solid var(--accent); padding:4px 0 4px 20px; margin:22px 0; color:var(--muted); font-style:italic}
-  footer{padding:46px 0 60px; border-top:1px solid var(--line); color:var(--muted); font-size:14px}
-  footer .mono{font-size:12.5px}
-  @media (prefers-reduced-motion:no-preference){
-    .rise{opacity:0; transform:translateY(14px); animation:rise .7s ease forwards}
-    @keyframes rise{to{opacity:1; transform:none}}
-  }
+:root{--ink:#101827;--muted:#4a5a70;--line:#cfd8e3;--accent:#253D59;--soft:#eef3f8}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:#fff;color:var(--ink);font:16px/1.6 Georgia,"Times New Roman",serif}
+main{max-width:46rem;margin:0 auto;padding:3rem 1.25rem 4rem}
+h1,h2,h3{font-family:"Helvetica Neue",Arial,sans-serif;color:var(--accent);line-height:1.25}
+h1{font-size:1.9rem;margin:0 0 .75rem}
+h2{font-size:1.35rem;margin:2.4rem 0 .6rem;padding-top:.6rem;border-top:1px solid var(--line)}
+h3{font-size:1.08rem;margin:1.6rem 0 .4rem}
+.byline{color:var(--muted);margin:0 0 2rem;font-family:"Helvetica Neue",Arial,sans-serif;font-size:.95rem}
+p{margin:0 0 .9rem}
+ul,ol{margin:0 0 1rem;padding-left:1.4rem}
+li{margin:0 0 .35rem}
+code{font-family:Consolas,"Courier New",monospace;font-size:.88em;background:var(--soft);padding:.05em .25em;border-radius:3px}
+pre{background:var(--soft);padding:.8rem 1rem;overflow-x:auto;border-radius:4px}
+pre code{background:none;padding:0}
+blockquote{margin:1rem 0;padding:.7rem 1rem;border-left:4px solid #b8860b;background:#fbf6e9}
+blockquote p{margin:0}
+.tw{overflow-x:auto;margin:0 0 1.2rem}
+table{border-collapse:collapse;width:100%;font-size:.9rem;font-family:"Helvetica Neue",Arial,sans-serif}
+th,td{border:1px solid var(--line);padding:.35rem .5rem;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+a{color:var(--accent)}
+@page{size:A4;margin:20mm 18mm}
+@media print{main{max-width:none;padding:0}h2{break-after:avoid}h3{break-after:avoid}table,blockquote,pre{break-inside:avoid}}
 </style>
-
-<div class="hero">
-  <svg class="contours" viewBox="0 0 1200 520" preserveAspectRatio="xMidYMid slice" aria-hidden="true" fill="none">
-    <g stroke="var(--accent)" stroke-width="1">
-      <path d="M-50 470 C 200 430 380 500 620 450 C 860 400 1000 470 1260 430" opacity=".55"/>
-      <path d="M-50 430 C 220 385 400 455 620 405 C 850 355 1010 425 1260 385" opacity=".5"/>
-      <path d="M-50 388 C 240 345 410 410 620 360 C 840 312 1020 378 1260 340" opacity=".42"/>
-      <path d="M-50 344 C 250 305 420 362 620 315 C 820 270 1030 330 1260 296" opacity=".34"/>
-      <path d="M-50 298 C 260 262 430 314 620 268 C 810 224 1040 282 1260 250" opacity=".26"/>
-      <path d="M-50 250 C 270 218 440 264 620 220 C 800 178 1050 232 1260 202" opacity=".18"/>
-      <path d="M-50 200 C 280 172 450 212 620 170 C 800 130 1060 180 1260 152" opacity=".12"/>
-    </g>
-  </svg>
-  <div class="wrap hero-inner">
-    <div class="brandline">
-      <svg class="mark" viewBox="0 0 48 52" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Cairn">
-        <ellipse cx="24" cy="46" rx="16" ry="4.4" fill="var(--stone-b)"/>
-        <ellipse cx="24" cy="38" rx="13" ry="5.2" fill="var(--stone-a)"/>
-        <ellipse cx="24" cy="29" rx="10.4" ry="4.6" fill="var(--stone-b)"/>
-        <ellipse cx="24" cy="21" rx="7.6" ry="3.9" fill="var(--stone-a)"/>
-        <ellipse cx="24" cy="14" rx="5" ry="3.1" fill="var(--stone-top)"/>
-      </svg>
-      <span class="mark-word">Cairn</span>
-      <span class="ticker">CRN</span>
-    </div>
-    <h1 class="rise">Money built by <em>many hands</em>.</h1>
-    <p class="sub rise">A Layer-1 currency where the people who keep the network healthy are the ones it rewards — secured by <strong>Proof of Stewardship</strong>, not mining rigs or whales.</p>
-    <p class="whisper rise">A cairn is a stack of stones that travelers build together, one at a time, to mark the safe path for whoever comes next. This is money designed to feel like that: a commons you tend, not a casino you gamble in.</p>
-    <div class="cta-row rise">
-      <span class="btn primary">100M CRN hard cap</span>
-      <span class="btn ghost">No Proof-of-Work · no whale rule</span>
-    </div>
-  </div>
-</div>
-
-<section>
-  <div class="wrap">
-    <p class="eyebrow">The gap nobody filled</p>
-    <h2>Every other coin sells an anxious feeling.</h2>
-    <p class="lead muted">Look past the technology and each major cryptocurrency is really selling its holder an <em>identity</em> — and almost all of them run on a negative emotion. That's the opening.</p>
-    <div class="tablewrap" style="margin-top:26px">
-      <table class="pos">
-        <thead><tr><th>Coin</th><th>Sells you the identity of…</th><th>Emotional engine</th></tr></thead>
-        <tbody>
-          <tr><td class="coin">Bitcoin</td><td>the prudent early believer</td><td class="emo">scarcity &amp; fear of missing out</td></tr>
-          <tr><td class="coin">Ethereum</td><td>the sophisticate / builder</td><td class="emo">status anxiety</td></tr>
-          <tr><td class="coin">Solana</td><td>the insider on the fast new thing</td><td class="emo">momentum &amp; greed</td></tr>
-          <tr><td class="coin">XRP</td><td>the vindicated underdog</td><td class="emo">grievance</td></tr>
-          <tr><td class="coin">Dogecoin</td><td>the in-on-the-joke member</td><td class="emo">irony &amp; FOMO</td></tr>
-          <tr class="us"><td class="coin">Cairn</td><td>a good ancestor — a steward of a commons</td><td class="emo">pride &amp; belonging</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="callout">Pride ages better than fear. FOMO and grievance decouple price from reality and eventually curdle; stewardship compounds. Cairn is the first coin whose <em>psychology</em> and <em>economics</em> point the same direction.</p>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <p class="eyebrow">The mechanism · Proof of Stewardship</p>
-    <h2>Influence you earn, not influence you buy.</h2>
-    <p class="muted lead">The right to build the next block — and the rewards that follow — come from a <strong>Stewardship Score</strong>. Two ideas make it unlike Proof-of-Work or ordinary Proof-of-Stake.</p>
-
-    <div class="formula" style="margin-top:26px">score = <b>√(stake)</b> × ( 1 + <b>contribution&nbsp;bonus</b> )</div>
-
-    <div class="whale">
-      <div>
-        <h3>1 · Diminishing returns on wealth</h3>
-        <p class="muted">The square root makes stake <em>concave</em>. Stake four times as much money and you get only about twice the influence — so no whale can quietly own the chain. Every hand adds a stone.</p>
-        <div class="legend">
-          <span><i style="background:var(--stone-a)"></i>stake committed</span>
-          <span><i style="background:var(--accent)"></i>block-building weight</span>
-        </div>
-      </div>
-      <div>
-        <div class="bars" role="img" aria-label="A steward with 4x the stake gets only 2x the weight">
-          <div class="barcol">
-            <div class="bar stake" style="height:48px"></div>
-            <div class="bar" style="height:96px"></div>
-            <div class="barcap"><b>Ana</b>2,500 stake<br>weight ×1</div>
-          </div>
-          <div class="barcol">
-            <div class="bar stake" style="height:192px"></div>
-            <div class="bar" style="height:192px"></div>
-            <div class="barcap"><b>Cy</b>10,000 stake (4×)<br>weight ×2 only</div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div style="height:34px"></div>
-    <h3>2 · Showing up counts</h3>
-    <p class="muted">The <strong>contribution bonus</strong> grows each time a steward honestly builds a block. Consistent participation — not just capital — earns weight, so a smaller steward who reliably tends the chain climbs past a larger one who doesn't.</p>
-    <p class="muted">Block builders are chosen by a <strong>verifiable weighted lottery</strong> seeded by the previous block's hash — trustless, reproducible by anyone, and with none of Proof-of-Work's energy bill.</p>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <p class="eyebrow">The economics · the commons dividend</p>
-    <h2>Real usage pays the people who keep it running.</h2>
-    <p class="muted lead">Most chains leak the value they create — fees drain to Layer-2s or app builders instead of the people securing the network. Cairn routes every block's fees back to its stewards.</p>
-    <div class="flow" style="margin-top:26px">
-      <div class="node"><div class="lbl">Every block</div><div class="big">Subsidy + fees</div></div>
-      <span class="arrow">→</span>
-      <div class="split">
-        <div class="node"><div class="lbl">Builder's share</div><div class="big">subsidy + 10% of fees</div></div>
-        <div class="node" style="border-color:var(--accent)"><div class="lbl" style="color:var(--accent)">Commons dividend</div><div class="big">90% of fees → all stewards, by score</div></div>
-      </div>
-    </div>
-    <p class="muted" style="margin-top:22px">Holding CRN isn't passive speculation waiting on a greater fool. Stewards are paid from <em>genuine activity</em>, in proportion to how much they contribute — the value-capture loop that makes the "commons built by many hands" literally true on-chain.</p>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <p class="eyebrow">Monetary policy</p>
-    <h2>Scarcity you can actually trust.</h2>
-    <div class="grid stats" style="margin-top:26px">
-      <div class="card stat"><div class="k">Hard cap</div><div class="v">100M</div><div class="u">CRN, fixed forever</div></div>
-      <div class="card stat"><div class="k">Smallest unit</div><div class="v">Pebble</div><div class="u">1 CRN = 100,000,000</div></div>
-      <div class="card stat"><div class="k">Issuance</div><div class="v">Halving</div><div class="u">declining subsidy → 0</div></div>
-      <div class="card stat"><div class="k">Energy</div><div class="v">≈0</div><div class="u">no Proof-of-Work</div></div>
-    </div>
-    <p class="muted" style="margin-top:24px">A transparent, declining block subsidy trends to zero as the cap is approached — after which stewards are paid purely from the fee dividend. No one can be talked into printing more. <span class="mono" style="font-size:14px">Pebbles make a cairn.</span></p>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <p class="eyebrow">Why the story matters</p>
-    <h2>A brand engineered to age well.</h2>
-    <div class="grid two" style="margin-top:24px">
-      <div>
-        <p>A cairn is <strong>collective</strong> — built by anonymous many, so there's no founder-hero to worship or blame. It is <strong>welcoming</strong> — it exists to help the next traveler, so the community bonds over building, not over an enemy. And it is <strong>calm</strong> — ancient, humble, unthreatening — an on-ramp rather than a wall.</p>
-        <p class="muted">That gives Cairn the neutrality of Bitcoin's absent founder, but warm instead of cold; the community energy of the memecoins, but without the irony ceiling; belonging without grievance.</p>
-      </div>
-      <div>
-        <span class="chip">good ancestor</span><span class="chip">stewardship</span><span class="chip">belonging</span><span class="chip">permanence</span><span class="chip">patina</span><span class="chip">the commons</span>
-        <p style="margin-top:16px">The identity it hands its holder is a source of <strong>pride</strong>, not anxiety — and the economics above make that identity earned rather than claimed. Neither half is decoration: the mechanism makes the story true, and the story recruits the participation the mechanism needs.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <p class="eyebrow">Designed backwards from the wreckage</p>
-    <h2>Every rule here is a scar from a real collapse.</h2>
-    <p class="muted lead">Cairn isn't designed from first principles in a vacuum — it's designed against the documented ways cryptocurrencies have actually failed. Each lesson maps to a mechanism, and each mechanism ships with a test that proves it.</p>
-    <div class="tablewrap" style="margin-top:26px">
-      <table class="pos">
-        <thead><tr><th>What went wrong</th><th>Where</th><th>Cairn's answer</th></tr></thead>
-        <tbody>
-          <tr><td class="coin">51% capture</td><td class="emo">GHash.io, 2014</td><td>√-stake weighting <em>and</em> a hard 30% influence cap</td></tr>
-          <tr><td class="coin">Nothing-at-stake / double-signing</td><td class="emo">the PoS flaw ETH slashes</td><td>signed blocks + slashing: burn 50% of stake, jail the steward</td></tr>
-          <tr><td class="coin">Stake-grinding</td><td class="emo">manipulable randomness</td><td>a beacon advanced by deterministic signatures — nothing to grind</td></tr>
-          <tr><td class="coin">Algorithmic death spiral</td><td class="emo">Terra/LUNA, 2022 · ~$40B</td><td>no peg, no reflexive mint; fixed 100M cap, invariant every block</td></tr>
-          <tr><td class="coin">Fee leak to Layer-2s</td><td class="emo">value that skips holders</td><td>the commons dividend routes fees back to stewards</td></tr>
-          <tr><td class="coin">Proof-of-Work energy</td><td class="emo">Bitcoin's climate bill</td><td>no mining — a block costs a signature, not a megawatt</td></tr>
-          <tr><td class="coin">Ossification / whale-captured DAOs</td><td class="emo">Bitcoin gridlock; DAO plutocracy</td><td>on-chain voting at the same capped, gated weight as consensus</td></tr>
-          <tr><td class="coin">"Chains" that are one server</td><td class="emo">fake decentralisation</td><td>independent node processes gossiping over HTTP, each re-validating everything</td></tr>
-          <tr><td class="coin">Consensus split by rounding</td><td class="emo">Bitcoin's 2013 fork</td><td>integer-exact math — no float rounding to split nodes</td></tr>
-          <tr><td class="coin">Chains that halt</td><td class="emo">Solana's outages</td><td>backup-leader rotation keeps blocks coming when one is offline</td></tr>
-          <tr><td class="coin">History rewritten by a reorg</td><td class="emo">Ethereum Classic 51% reorgs</td><td>&gt;⅔-weight finality votes make finalized blocks irreversible</td></tr>
-          <tr><td class="coin">Founder rug-pull</td><td class="emo">2021 instant-unlock premines</td><td>founder allocations vest over time; holdings never buy consensus power</td></tr>
-          <tr><td class="coin">Nodes flooded off the network</td><td class="emo">spam floods &amp; RPC DoS</td><td>rate limits, size caps, network-id checks, optional TLS</td></tr>
-        </tbody>
-      </table>
-    </div>
-    <p class="callout">And the lesson most projects hide: √-weighting only resists whales <em>if identities are Sybil-resistant</em> — split a stake across many wallets and concave weighting actually <em>rewards</em> it. Cairn's answer is an <strong>identity layer</strong>: weight is gated by a personhood score, so unattested clones carry zero weight and splitting becomes strictly self-defeating. What remains — the cost of obtaining independent attestations — is named and isolated, not hidden. The full map lives in <span class="mono" style="font-size:14px">LESSONS.md</span>.</p>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <p class="eyebrow">What secures it</p>
-    <h2>Six defenses, all testable.</h2>
-    <div class="grid two" style="margin-top:24px">
-      <div class="card"><h3>Identity layer (Sybil resistance)</h3><p class="muted" style="margin:0">Weight is gated by a personhood score earned live through on-chain attestations from trusted attesters. Unattested clones carry zero weight, so splitting a stake to dodge the anti-whale rule becomes strictly self-defeating.</p></div>
-      <div class="card"><h3>Signed blocks + on-chain slashing</h3><p class="muted" style="margin:0">Producers sign their blocks, so equivocation is provable. Anyone reports it via an on-chain evidence transaction; the offender is slashed deterministically, and an unbonding delay stops them dodging it by unstaking.</p></div>
-      <div class="card"><h3>ECVRF randomness beacon</h3><p class="muted" style="margin:0">Leader election is seeded by a real verifiable random function (edwards25519, reusing each steward's key). The output is fixed by key + slot and unforgeable — grinding the next election is impossible.</p></div>
-      <div class="card"><h3>Influence cap</h3><p class="muted" style="margin:0">No single steward exceeds 30% of block-building weight, whatever they stake. A 500-block simulation holds an 89%-stake whale to 31% of blocks.</p></div>
-      <div class="card"><h3>Full independent audit</h3><p class="muted" style="margin:0">Anyone can re-derive the whole chain from genesis — signatures, beacon continuity, correct election, and re-executed state roots — and verify every block.</p></div>
-      <div class="card"><h3>Two-phase BFT finality</h3><p class="muted" style="margin:0">Epoch checkpoints are justified at &gt;⅔ weight and finalized once their child is too (Casper-FFG style); fork choice refuses to revert a finalized checkpoint — the reorg attacks that drained Ethereum Classic can't rewrite finalized history.</p></div>
-    </div>
-  </div>
-</section>
-
-<section>
-  <div class="wrap">
-    <p class="eyebrow">Not a pitch deck — it runs</p>
-    <h2>This is a real chain, not a promise.</h2>
-    <p class="muted lead">Cairn ships as a working reference implementation you can run today. Its own token, its own consensus, its own explorer — no Ethereum, no borrowed rails.</p>
-    <div class="steps" style="margin-top:28px">
-      <div class="step"><div class="n"></div><div><h3>Genuine cryptography</h3><p class="muted">Real Ed25519 keypairs and signatures; addresses derived on-chain (<span class="mono" style="font-size:14px">crn1…</span>). Wallets are legitimate, not toy hashes.</p></div></div>
-      <div class="step"><div class="n"></div><div><h3>Signed transactions &amp; a mempool</h3><p class="muted">Transfer, stake, and unstake — each nonce-protected against replay and validated against account state.</p></div></div>
-      <div class="step"><div class="n"></div><div><h3>Stewardship consensus, hardened</h3><p class="muted">Elected builders, the √-stake rule with a 30% cap, contribution bonuses, a randomness beacon, slashing, and the commons dividend — all live, all auditable.</p></div></div>
-      <div class="step"><div class="n"></div><div><h3>Tested against history</h3><p class="muted">71 automated evidence checks reproduce real collapses — 51% capture, double-signing, stake-grinding, the Terra death spiral, Sybil-splitting, chain halts, reorgs, founder rug-pulls, DoS floods — plus a 67-test suite, a property-based fuzz harness, and a written security review with no open High/Medium findings. <span class="mono" style="font-size:14px">python scripts/evidence.py</span></p></div></div>
-      <div class="step"><div class="n"></div><div><h3>On-chain governance</h3><p class="muted">Stewards submit proposals and vote — at the same capped, personhood-gated weight as consensus — to change the influence cap or the trusted-attester set. Proposals auto-enact on-chain.</p></div></div>
-      <div class="step"><div class="n"></div><div><h3>A peer-to-peer network over HTTP</h3><p class="muted">Independent node processes gossip blocks and transactions over real sockets, validate everything on receipt, and converge by fork choice; a new node syncs the whole chain and re-verifies it. <span class="mono" style="font-size:14px">python scripts/http_network_demo.py</span></p></div></div>
-      <div class="step"><div class="n"></div><div><h3>Deterministic &amp; live</h3><p class="muted">Every weight, election draw, and reward is integer-exact — no float rounding to split nodes across machines — and a backup leader steps in when the primary is offline, so the chain keeps producing.</p></div></div>
-      <div class="step"><div class="n"></div><div><h3>Two-phase BFT finality</h3><p class="muted">Stewards vote on epoch checkpoints; a checkpoint is justified at &gt;⅔ of stewardship weight and finalized once its child checkpoint is too (Casper-FFG style). Fork choice will never revert a finalized checkpoint — real settlement, not "probably won't reorg."</p></div></div>
-      <div class="step"><div class="n"></div><div><h3>A live block explorer &amp; CLI wallet</h3><p class="muted">Watch the chain grow block by block; generate keys and send CRN from the command line.</p></div></div>
-    </div>
-    <div class="callout" style="border-color:var(--muted)">Honest about maturity: nodes gossip over HTTP with wall-clock leader rotation, but the demo binds to localhost, there's no TLS / peer-auth / DoS hardening, the transport is hardened against floods (rate limits, size caps, network-id checks, optional TLS) but not adversarially pen-tested, finality is a two-phase epoch-checkpoint gadget without weak-subjectivity proofs yet, and the beacon is a real ECVRF whose residual "last-revealer" withholding bias would need a VDF to remove. The identity layer isolates Sybil resistance to one clearly-labelled dependency — the cost of independent attestations — rather than solving proof-of-personhood outright. The remaining economic open problem is <em>bootstrapping</em>: the commons dividend only bites once real usage generates real fees. All named, not hidden — and none security-audited: see <span class="mono" style="font-size:14px">LESSONS.md</span>.</div>
-  </div>
-</section>
-
-<footer>
-  <div class="wrap">
-    <div class="mark-word" style="font-size:18px; color:var(--ink)">Cairn <span class="ticker">CRN</span></div>
-    <p class="mono" style="margin-top:12px; max-width:60ch">score = √(stake) × (1 + contribution) &nbsp;·&nbsp; 100,000,000 CRN cap &nbsp;·&nbsp; commons dividend &nbsp;·&nbsp; every block adds a stone</p>
-    <p style="margin-top:6px">A concept and reference design — money built by many hands. Not investment advice.</p>
-  </div>
-</footer>
+</head>
+<body>
+<main>
+<h1>Cairn: A Proof-of-Stake Currency with Post-Quantum Signatures and Single-Block Finality</h1>
+<p class="byline">David Paul &middot; December 2026</p>
+<h2 id="abstract">Abstract</h2>
+<p>Cairn is a layer-1 ledger with its own currency, CRN. Its supply is capped at 100,000,000 CRN, and every node checks that cap on every block. Blocks are finalized by a Tendermint-style Byzantine-fault-tolerant protocol: a block is final once validators holding more than two thirds of the bonded stake have signed it, and it cannot be reversed while less than one third of that stake breaks the rules. Validators join and leave by bonding and unbonding CRN on the chain; nobody approves them. Every transaction, vote, block proposal and node greeting is signed with ML-DSA-44, the NIST-standardized post-quantum signature scheme (FIPS 204), and the chain accepts no other scheme. Connections between nodes are encrypted by TLS 1.3 and, inside it, by keys from an ML-KEM-768 exchange (FIPS 203). Where a choice was open, Cairn follows Bitcoin: transaction fees go to the block's producer, the minimum relay fee is each node's own policy, addresses carry a Bech32m checksum, blocks carry timestamps judged by Bitcoin's median-time-past rule, a network is identified by its starting state and a launch-day message, and there is no on-chain governance and no administrator key. Rules change only when validators run new software. This paper describes the reference implementation as it is, including what is unfinished. Cairn is not running on a main network, and its code has not had an external security audit.</p>
+<h2 id="1-motivation">1. Motivation</h2>
+<p>A currency is a promise that has to hold for decades. Bitcoin showed that a small set of simple, checkable rules, enforced by every participant, can keep that promise without a central issuer. Cairn starts from the same idea and asks three questions about the decades ahead.</p>
+<p><strong>Will the signatures still hold?</strong> Bitcoin and most other chains sign with elliptic-curve schemes. A large enough quantum computer would break them. No such computer exists today, and nobody can say when one will. Changing the signature scheme of a running currency is slow and contentious, and coins whose public keys are already exposed cannot be protected after the fact. Cairn uses a NIST-standardized post-quantum signature scheme from its first block, so that this migration never has to happen under pressure.</p>
+<p><strong>When is a payment final?</strong> In proof of work a payment becomes harder to reverse with every block on top of it, but it never becomes impossible. Cairn finalizes every block explicitly. A finalized block is never reorganized while the safety assumption holds (Section 6), so a recipient does not need to wait for confirmations.</p>
+<p><strong>Can anyone check the money supply?</strong> The cap and the issuance of every block are computed by every node from the block height. A block that pays its producer more than the schedule allows is invalid. There is no discretionary minting and no administrator key.</p>
+<h2 id="2-design-philosophy">2. Design philosophy</h2>
+<p><strong>Bitcoin as the reference.</strong> For each open choice the project asks what the Bitcoin-equivalent design is, uses it if it works for a Byzantine-fault-tolerant proof-of-stake chain, and states the reason where it cannot. The comparisons are given throughout this paper.</p>
+<p><strong>Established mechanisms, not novel ones.</strong> The consensus protocol is a well-studied design (Tendermint lineage), not a new invention. The cryptography uses published standards through maintained libraries. Cairn's own protocol code is limited to what no library provides, and the places where it is Cairn's own are named (Section 9).</p>
+<p><strong>Proof of Stewardship.</strong> Cairn began with an idea it calls Proof of Stewardship: influence over a shared ledger should reflect sustained care for it, not capital alone. The project still holds that view, and it remains its research direction. Early research versions weighted block production by a concave function of stake combined with a record of honest participation. None of that is in the running protocol. Those mechanisms raise hard problems (identity, splitting of stake across many keys, manipulation of the participation record) that are not solved to the standard a currency needs. <strong>The running mechanism is plain linear stake with BFT finality:</strong> a validator's voting weight is the CRN it has bonded (Section 7.1 explains when weight can lag behind a new bond). A currency's first duty is to be correct. Any future change to the weighting would be a coordinated, published upgrade (Section 14).</p>
+<p><strong>Honesty about status.</strong> Every claim in this paper can be checked against the open-source reference implementation. Values that are not decided are marked as such.</p>
+<h2 id="3-units-accounts-and-addresses">3. Units, accounts and addresses</h2>
+<p><strong>Units.</strong> One CRN is divided into 100,000,000 <em>pebbles</em> (8 decimal places, like Bitcoin's satoshi). All amounts on the chain are whole numbers of pebbles. Consensus code uses no floating point.</p>
+<p><strong>Accounts.</strong> Cairn uses accounts, not unspent outputs. Each account holds a balance, a nonce (the number of transactions it has sent) and a bonded stake. The state of all accounts is kept in a Merkle trie hashed with SHA-384. Its root is recorded in every block, so a node can give a short proof of any account's entry against a block.</p>
+<p><strong>Keys.</strong> An account is controlled by an ML-DSA-44 key pair. A public key is 1,312 bytes and a signature 2,420 bytes, far larger than their elliptic-curve counterparts. This size is the main cost of post-quantum signatures, and it shapes fees and storage (Sections 4 and 12).</p>
+<p><strong>Addresses.</strong> An address is the hash of a public key, not the key itself: SHA-384 of the public key, truncated to 32 bytes, preceded by a 2-byte identifier of the signature scheme. It is written in Bech32m (BIP 350, the format of Bitcoin's newest addresses) with the prefix <code>crn</code>. An address is 65 characters long and starts with <code>crn1q</code>. The checksum detects any change to up to four characters, so a mistyped address is refused by the wallet and by the chain itself. As with a Bitcoin address, the public key is revealed only when the account first spends.</p>
+<p><strong>Transparency.</strong> Balances and transactions are public. Cairn has no privacy features.</p>
+<h2 id="4-transactions">4. Transactions</h2>
+<h3 id="4-1-kinds-and-fields">4.1 Kinds and fields</h3>
+<p>There are five kinds of transaction:</p>
+<div class="tw"><table><thead><tr><th>Kind</th><th>Effect</th></tr></thead><tbody><tr><td><code>transfer</code></td><td>moves CRN from the sender to another address</td></tr><tr><td><code>bond</code></td><td>moves CRN from the sender's balance into its stake</td></tr><tr><td><code>unbond</code></td><td>moves stake into an unbonding queue; it returns to the balance after a delay</td></tr><tr><td><code>unjail</code></td><td>asks to be considered again as a validator after a downtime jailing</td></tr><tr><td><code>setkey</code></td><td>registers a validator's separate consensus key (Section 7.6)</td></tr></tbody></table></div>
+<p>A transaction names its sender, recipient, amount, nonce and fee, and may carry an expiry height. There are no scripts, contracts, token issuance or governance transactions.</p>
+<p><strong>Nonces.</strong> A transaction's nonce must be exactly one more than the sender's current nonce. This gives every account a strict order of transactions and prevents replay within a chain.</p>
+<p><strong>What is signed.</strong> The signature covers every field, the transaction kind (so a signature for one kind cannot be reused as another), the expiry if present, and the chain ID (Section 10). A transaction signed for one Cairn network is invalid on every other.</p>
+<h3 id="4-2-fees">4.2 Fees</h3>
+<p><strong>The fee goes entirely to the block's proposer.</strong> Cairn follows Bitcoin here: the producer of a block collects the fees of the transactions it includes, together with the block's new issuance. No part of a fee is burned or shared with others.</p>
+<p><strong>The minimum fee is node policy, not a chain rule.</strong> As in Bitcoin, where the minimum relay fee is each node's own setting, a Cairn node passes on and includes only transactions that pay at least its configured fee per byte. The default is 25 pebbles per byte. The bytes counted are the public key, the signature and 128 bytes for the other fields: 3,860 bytes for a standard transaction, so the default minimum is 96,500 pebbles (0.000965 CRN). A block that contains a cheaper transaction is still valid, and an operator may set any amount, including zero. A node tells a wallet its minimum when the wallet connects. The default is a test-network value, to be reviewed before any main network.</p>
+<p><strong>Ordering.</strong> A validator fills its blocks by fee, highest first, then by arrival. One account may fill at most an eighth of a block, so a few accounts cannot crowd out everyone else.</p>
+<h3 id="4-3-expiry">4.3 Expiry</h3>
+<p>A transaction may carry the last block height at which it can be included. The height is covered by the signature, so nobody can extend or remove it. A block that includes a transaction after its expiry is invalid. The reference wallets set an expiry about one hour of blocks ahead by default. Without a limit, a signed transaction that was never included would stay valid, and anyone holding a copy could submit it later.</p>
+<h3 id="4-4-waiting-transactions">4.4 Waiting transactions</h3>
+<p>A node keeps a transaction that is not yet in a block only if it can be included soon. It refuses, and does not relay, a transaction whose nonce is already used or more than 64 ahead; one the sender cannot pay together with its other waiting transactions; one that has expired; one below the node's minimum fee; and one signed with any scheme other than ML-DSA-44. It keeps at most 10,000 waiting transactions and drops one after 30 minutes. A transaction with the same nonce replaces a waiting one if its fee is at least as high, at most three times. These are node policies, not chain rules.</p>
+<h3 id="4-5-address-poisoning">4.5 Address poisoning</h3>
+<p>In an address-poisoning attack, someone sends a tiny or empty payment from an address that looks like one the victim uses, hoping the victim later copies it from their history. Cairn's defences:</p>
+<ul><li>Nodes do not relay or include a transfer of zero CRN to someone else's address.</li><li>The desktop wallet asks the user to type a group of eight characters, chosen at random from the middle of the address, before the first payment to any address. Pasting is disabled in that box.</li><li>It warns when an address resembles a different one in the wallet's history, and marks incoming payments under 0.001 CRN as possible poisoning.</li></ul>
+<p>A checksum cannot tell a user whether a correct address is the <em>right</em> one; these measures make the wrong one harder to pick by accident.</p>
+<h2 id="5-blocks-and-execution">5. Blocks and execution</h2>
+<p>A block records its height, its time (Section 6.6), the state root of its parent, its proposer, the new issuance it pays, its transactions, the state root after it, and two optional lists: a commit record (Section 7.4) and evidence of double signing (Section 7.5).</p>
+<p><strong>Deterministic execution.</strong> Every node applies a block the same way: first the permitted issuance to the proposer, then each transaction in order, with its fee to the proposer. Every node then compares the resulting state root with the one in the block. A block whose issuance differs from what the schedule permits at that height is invalid.</p>
+<p><strong>Validators check before they vote.</strong> A validator executes a proposed block on a scratch copy of its state before it votes for it (Tendermint's <code>valid(v)</code> check). A block containing a transaction that would fail is never voted for, so it cannot be finalized and cannot stop the chain.</p>
+<p><strong>Block identity.</strong> A block's ID is the SHA-256 hash of its contents, including its time. Proposals and votes name the block by this ID, and a node checks that the ID matches the body it receives.</p>
+<p><strong>Size.</strong> A validator includes at most 200 transactions per block. With 2,420-byte signatures this keeps blocks and their votes to a size an ordinary connection can carry.</p>
+<h2 id="6-consensus">6. Consensus</h2>
+<h3 id="6-1-rounds-and-quorums">6.1 Rounds and quorums</h3>
+<p>Cairn uses a Tendermint-style protocol. For each height, validators go through rounds of three steps:</p>
+<ol><li><strong>Propose.</strong> The round's proposer signs and broadcasts a block.</li><li><strong>Prevote.</strong> Each validator checks the block and signs a prevote for it, or for nothing.</li><li><strong>Precommit.</strong> A validator that sees prevotes from more than two thirds of the stake for one block in this round signs a precommit for it, and locks on it.</li></ol>
+<p>A block is <strong>committed</strong> when precommits from more than two thirds of the stake, all in one round, name it. The locking rules guarantee that two different blocks cannot both gather such a quorum at one height while less than one third of the stake is faulty. If a round fails (an offline proposer, a split vote), validators move to the next round with the next proposer. A validator that sees votes from more than one third of the stake in a higher round jumps to that round.</p>
+<p><strong>Assumptions.</strong> Safety (no two conflicting blocks finalized) holds if less than one third of the bonded stake is Byzantine. Liveness (blocks keep being finalized) needs more than two thirds of the stake online and able to communicate. These are the standard bounds for this class of protocol.</p>
+<h3 id="6-2-finality">6.2 Finality</h3>
+<p>A <strong>finality certificate</strong> is the set of signed precommits that formed the quorum. Each block is stored and served with its certificate, and a node that syncs from peers checks every certificate against the validator set in force at that height. Finality is per block: a committed block is final at once. There are no probabilistic confirmations, no fork choice and no reorganizations of finalized blocks.</p>
+<p>The comparison with Bitcoin is direct. Bitcoin offers probabilistic settlement that does not depend on who the miners are; Cairn offers definite settlement that depends on the stake assumption above. If a third or more of the stake is offline, Cairn stops producing blocks rather than risk a fork; Bitcoin keeps producing blocks, more slowly.</p>
+<h3 id="6-3-proposer-selection">6.3 Proposer selection</h3>
+<p>The proposer of a round is chosen deterministically from the validator set, in proportion to voting weight. The slot number (height plus round) is multiplied by the golden ratio and taken modulo one. This sequence is evenly spread, so over any run of slots each validator proposes its share of the weight to within a few slots. There is no randomness beacon to bias and nothing to grind, and every node computes the same proposer without extra messages.</p>
+<p>The cost of a predictable proposer is that an attacker knows whom to target. If a proposer is taken offline, its round times out and the next proposer takes over.</p>
+<h3 id="6-4-signed-proposals-and-proposer-binding">6.4 Signed proposals and proposer binding</h3>
+<p>Proposals are signed. When a validator proposes a block again in a later round, it attaches proof that more than two thirds of the stake already prevoted for it, and its signature covers that proof. A block must name as its proposer the validator that signed the proposal, so the block reward and fees go to the validator that actually proposed it.</p>
+<h3 id="6-5-protection-against-accidental-double-signing">6.5 Protection against accidental double signing</h3>
+<p>A validator writes every vote it is about to sign (height, round, step and block) to disk, and forces it to disk, before it sends the vote. After a crash and restart it refuses to sign a conflicting vote. This protects against a common cause of slashing in practice: a restarted validator signing twice. It does not protect against two copies of the same validator running at once; operators must never do that.</p>
+<h3 id="6-6-block-times">6.6 Block times</h3>
+<p>Every block carries a time: whole seconds since 1970 (Unix time, UTC), set by its proposer from its clock. The time is part of the block ID, so the proposal and every vote cover it. Two rules apply, the same as Bitcoin's:</p>
+<ul><li><strong>Chain rule.</strong> A block's time must be later than the <strong>median time past</strong> (MTP): the median of the times of the 11 blocks before it, counting the network's starting time while the chain is shorter. Every node checks this the same way. Times need not increase from one block to the next, but the median only moves forward. Bitcoin uses the same rule over the same 11 blocks (BIP 113).</li><li><strong>Node rule.</strong> A node does not accept a block whose time is more than 2 hours ahead of its own clock, as a Bitcoin node does not. Such a block is not invalid, only early: a validator votes against it as a proposal, and a node that receives it already finalized waits and tries again until its clock is within 2 hours of it. It does not blame or ban the peer that sent it.</li></ul>
+<p>Together the rules tie the median to real time. Producing blocks quickly does not move it faster than the clock: with times that only creep forward, the median gains about one second per six blocks, and a proposer cannot go more than 2 hours past the other nodes' clocks. Validators holding more than two thirds of the stake could finalize blocks with later times anyway; honest nodes then stop at the first such block and wait for their clocks to reach it, so those blocks take effect for nobody who runs an honest node until their time has come.</p>
+<p>Nodes must therefore keep their clocks right (NTP). A validator whose clock runs more than two hours behind votes against honest proposals; one whose clock runs ahead proposes blocks the others refuse until their clocks catch up.</p>
+<p><strong>Pacing.</strong> A network sets a target <code>block_interval</code>. An honest proposer does not make its round-0 proposal for a height until that long after the height began. This interval is a pacing policy that honest validators follow, not a rule other nodes enforce. The proposed main-network interval is 5 seconds.</p>
+<p><strong>What counts blocks and what counts time.</strong> Because nothing forces blocks to come every 5 seconds, the periods that protect the chain have two lengths, one in blocks and one in seconds of median time past, and the longer one applies: the unbonding delay (Section 7.2), the age limit for evidence of double signing (Section 7.5) and the jail period (Section 7.4). Bitcoin's relative lock times (BIP 68) are likewise either blocks or median time past. Genesis stake locks are dates judged by the median time past (Section 7.7). The rest counts blocks: the epoch and the activation delay (how often and when the validator set changes, not protection periods), the liveness window, the exit limit's window, transaction expiry and the issuance schedule (Section 8.2). Like Bitcoin's coinbase maturity of 100 blocks, these follow the chain's own steps.</p>
+<h2 id="7-validators">7. Validators</h2>
+<h3 id="7-1-admission-by-bonding">7.1 Admission by bonding</h3>
+<p>Anyone can become a validator by bonding CRN on the chain. Nobody approves the request. At every epoch boundary (every <code>epoch</code> blocks) each node computes the next validator set from the bonded stake, and the new set takes over <code>delay</code> blocks later, so every node knows it in advance.</p>
+<p>The selection rule:</p>
+<ul><li>Accounts with at least the <strong>minimum bond</strong> are candidates. The minimum bond is a parameter of each network; it is <strong>1,000 CRN</strong> by default and in the main-network proposal.</li><li>Candidates are ranked by stake (ties by address), and the top <code>max_validators</code> form the set (100 by default).</li><li><strong>Entry cap.</strong> Voting weight entering the set in one step must stay below one third of the new total. Entering weight is a newcomer's whole stake <strong>and</strong> every sitting validator's increase: a validator already in the set that bonds more does not get all of it at once. Increases are granted in order of stake, largest first, and may be granted in part; a newcomer enters whole or waits. What does not fit joins at the following epochs. A large newcomer on a young network is deferred until the set has grown. This keeps one epoch's arrivals, new or topped up, from taking over the quorum at once.</li><li><strong>Full sets.</strong> When the set is full, a newcomer that outbids the smallest member replaces it only if the entry cap still holds. A bond never pushes a sitting validator out of the candidate list.</li><li>An empty selection never replaces a set.</li></ul>
+<p><strong>Voting weight and stake.</strong> A newcomer's voting weight is its bonded stake. A sitting validator's weight rises towards its stake only as fast as the entry cap allows, so for a while it can be below the stake; it is never above it. If a validator's stake falls, its weight falls with it at the next set change. Voting, proposer turns, rewards and penalties all follow the voting weight.</p>
+<h3 id="7-2-leaving-unbonding-and-the-exit-limit">7.2 Leaving: unbonding and the exit limit</h3>
+<p>Unbonded stake enters a queue. It returns to the balance only when two lengths have passed: <code>unbond_delay</code> blocks from the unbond, and <code>unbond_time</code> seconds of median time past, counted from the set change that stops the stake voting. Faster blocks therefore cannot shorten the wait. In the main-network proposal both are 21 days (362,880 blocks at 5 seconds, and 1,814,400 seconds); at the planned pace the time half ends up to an epoch after the block half. Until then the stake can still be burned for double signing committed while it was bonded. An account may have at most seven withdrawals pending.</p>
+<p><strong>Exit limit.</strong> Within one epoch, unbonds may lower the validator set's voting weight by less than one third of its total. When that much has already left, the chain refuses further unbonds from validators until the next epoch. Stake bonded above a validator's current voting weight is not counted. This keeps the set from being emptied, or swapped out, within one epoch.</p>
+<h3 id="7-3-rewards">7.3 Rewards</h3>
+<p>The proposer of each block receives that block's issuance and all of its fees. Because proposer slots follow voting weight, a validator's expected income is proportional to its weight, which is its stake except while an increase waits under the entry cap. Rewards go to the validator's ordinary balance; they are not bonded automatically.</p>
+<h3 id="7-4-liveness-and-jailing">7.4 Liveness and jailing</h3>
+<p>Every tenth block (<code>commit_every</code>) carries a <strong>commit record</strong>: the precommits of the block two heights earlier (<code>commit_lag</code>). Over a window of these records, each validator must appear in a minimum share. A validator below it is <strong>jailed</strong>: it leaves the set a few blocks later. By default no stake is burned for downtime; the validator only stops earning, much as a Bitcoin miner that goes offline loses only the blocks it does not find. Once the jail period has passed, both in blocks (<code>jail_blocks</code>) and in seconds of median time past (<code>jail_time</code>), it may send an <code>unjail</code> transaction and become a candidate again.</p>
+<p>The proposer of a block that carries a commit record waits briefly (at most half a second) for precommits it knows are on their way, so a validator that is slow but online is not counted as absent. This is a node policy; it changes no chain rule.</p>
+<p>The main-network proposal sets the window to 720 records (7,200 blocks, about 10 hours at 5 s blocks) and the minimum to 50 %, so a validator is jailed only after about five hours offline. A restart or a short outage is not punished.</p>
+<h3 id="7-5-double-signing">7.5 Double signing</h3>
+<p>Signing two different blocks at the same height and round is the fault that threatens safety, and it is punished:</p>
+<ul><li><strong>Evidence</strong> is the two conflicting signed votes. Any node that sees both shares them, and a block records them (at most eight items per block). Evidence is refused only when both <code>evidence_max_age</code> blocks and <code>evidence_max_age_time</code> seconds of median time past have passed since the offence. The rules require both to be shorter than the unbonding delay, so the stake that signed is still held while its evidence can arrive.</li><li><strong>Tombstone.</strong> The key can never validate again, and it is punished only once.</li><li><strong>Burn at once.</strong> When the evidence is included, 5 % (<code>double_sign_bps</code>) of the offender's voting weight at the time of the offence is <strong>burned</strong>: taken from its stake first, then from its unbonding queue, so unbonding first does not escape it. Burned CRN is destroyed, not given to anyone.</li></ul>
+<p><strong>Correlated burn later.</strong> Once no more evidence of offences near this one can be included, the chain adds up the voting weight of every validator punished for a double sign within <code>corr_window</code> blocks of it (its own included) and divides it by the set's total weight at the offence. The offender's total penalty, as a share of its weight, becomes</p>
+<pre><code>total = min(100 %, max(5 %, 3 × share of the weight punished in that window))</code></pre>
+<p>where 3 is <code>corr_mult</code>. Until this is settled, the offender's stake is <strong>held</strong>: anything it was unbonding returns to its stake, and it cannot unbond. Afterwards the rest can be unbonded as usual. Stake that was waiting to join the set (Section 7.1) did not vote and is not counted.</p>
+<div class="tw"><table><thead><tr><th>Situation</th><th>Total burned</th></tr></thead><tbody><tr><td>A validator with 1 % of the stake double-signs alone</td><td>5 % of its weight</td></tr><tr><td>A validator with 10 % of the stake double-signs alone</td><td>30 %</td></tr><tr><td>Validators holding 20 % double-sign together</td><td>60 % each</td></tr><tr><td>Validators holding a third or more double-sign together</td><td>100 % each</td></tr></tbody></table></div>
+<p>The point of the second part is the difference between an accident and an attack. The common accident, one validator running twice, stays cheap for a small validator. Finalizing two conflicting blocks needs more than a third of the stake to double-sign, and then costs all of it. A large validator pays more for the same mistake, because its mistake alone matters more.</p>
+<p><strong>Comparison.</strong> The Cosmos Hub burns a flat 5 % and tombstones the key, whatever the scale of the fault; Cairn's base is the same. Ethereum burns a small amount at once and ejects the validator, then, about 18 days later, applies a correlation penalty of 3 times the share of stake slashed in the surrounding period, up to everything; Cairn's second part follows that design with the same multiplier, over a one-day window in the main-network proposal. In that proposal the correlated part is settled about 22 days after the offence, once evidence for the window can no longer arrive. Bitcoin has no equivalent: a miner who mines on two branches only risks wasting work.</p>
+<p>The penalty values are provisional.</p>
+<h3 id="7-6-consensus-keys">7.6 Consensus keys</h3>
+<p>A validator's server should not hold the key that controls its money. A validator therefore registers a separate <strong>consensus key</strong> with a <code>setkey</code> transaction signed by its account key. The node signs votes and proposals with the consensus key, and those signatures also cover the account's address, so they can never count for another account. A new key takes effect at the next validator-set change.</p>
+<p>A compromised validator server can then double-sign (and lose stake) or stop signing (and be jailed), but it cannot move the balance, bond, unbond or unjail: those need the account key, which can stay on an offline computer. This mirrors Bitcoin mining, where the machine that produces blocks need not hold the keys that receive the payout. A network file may name the starting validators' consensus keys, so genesis validators never place account keys on servers.</p>
+<h3 id="7-7-stake-locks">7.7 Stake locks</h3>
+<p>A network's starting file can lock an account's starting stake: nothing can be unbonded before a <em>cliff</em> date, and the lock then releases evenly, second by second, until an <em>end</em> date. A cliff cannot be earlier than the network's starting time.</p>
+<p>The chain judges these dates by the median time past at the block before the one holding the unbond, as Bitcoin judges time locks (BIP 113). Producing blocks faster does not move the median faster than the clock, so validators holding most of the stake cannot shorten a lock that way; because a proposer can run at most two hours ahead of the other nodes' clocks, a lock can end at most about two hours early (Section 6.6).</p>
+<p>Only unbonding is restricted. Locked stake counts for voting like any other stake; the validator proposes and is paid; its rewards are spendable; penalties still apply, and a burn comes out of locked stake too. <strong>A lock does not limit voting power.</strong> Locks exist only in the starting state; no transaction can create, change or remove one, and the chain ID commits to them.</p>
+<h2 id="8-monetary-policy">8. Monetary policy</h2>
+<h3 id="8-1-the-cap">8.1 The cap</h3>
+<p>The total supply can never exceed <strong>100,000,000 CRN</strong> (10^16 pebbles). This is a constant in the code, and it is enforced on every issuance independently of the schedule: even a faulty schedule could not mint past it. Every node also checks, when it applies, replays or syncs blocks, that the supply is not negative, not above the cap, and not above the starting supply plus the schedule's cumulative issuance at that height. The total of the starting balances and stakes must also be within the cap.</p>
+<h3 id="8-2-issuance">8.2 Issuance</h3>
+<p>New CRN is created only as the block reward, paid to the proposer of each block. The reward is computed by every node from the block height and the starting supply. A block that claims a different reward is invalid.</p>
+<blockquote><p><strong>PROVISIONAL.</strong> The schedule below is implemented and enforced by the reference code, but it is not a final monetary decision. It may change before a main network launches. The genesis allocation (the starting supply and who holds it) is <strong>not final</strong>.</p></blockquote>
+<p>The implemented schedule, called Schedule G, issues the part of the cap not allocated at genesis over 128 years in a straight-line decline. Year <em>y</em> (counting from 0) issues a share (128 − <em>y</em>) / 8,256 of that amount, where 8,256 = 1 + 2 + … + 128. Each block in year <em>y</em> pays</p>
+<pre><code>reward = floor( (CAP − genesis supply) × (128 − y) / (BPY × 8,256) )</code></pre>
+<p>where BPY = 6,311,520 is the number of 5-second blocks in a year. Nothing is issued at genesis or after year 128. Rounding down means a small remainder of the cap is never issued.</p>
+<div class="tw"><table><thead><tr><th>Year</th><th>Share of the issuable amount issued that year</th><th>Issued by the end of that year</th><th>Reward per block if the genesis supply were zero</th></tr></thead><tbody><tr><td>1</td><td>1.55 %</td><td>1.55 %</td><td>0.2456 CRN</td></tr><tr><td>10</td><td>1.44 %</td><td>15.0 %</td><td>0.2284 CRN</td></tr><tr><td>25</td><td>1.26 %</td><td>35.1 %</td><td>0.1996 CRN</td></tr><tr><td>50</td><td>0.96 %</td><td>62.7 %</td><td>0.1516 CRN</td></tr><tr><td>100</td><td>0.35 %</td><td>95.1 %</td><td>0.0557 CRN</td></tr><tr><td>128</td><td>0.01 %</td><td>100 %</td><td>0.0019 CRN</td></tr></tbody></table></div>
+<p>The last column is only an illustration: the per-block reward scales down with whatever is allocated at genesis.</p>
+<p><strong>Why a linear decline, and not halvings.</strong> Bitcoin halves its subsidy every four years. A linear decline reaches the same kind of end (a fixed cap approached over a long period) without sudden drops in validator income every few years, which in proof of stake would mean sudden drops in the reward for securing the chain. Like Bitcoin's, the schedule is fixed by rule and known in advance, and fees are expected to replace issuance as the main reward over time.</p>
+<p><strong>Blocks, not years.</strong> The schedule counts blocks, as Bitcoin's halvings do (every 210,000 blocks). "Year" means 6,311,520 blocks, which is a year only if blocks average 5 seconds. A network with another interval stretches or squeezes every year of the schedule; the main-network proposal uses 5 seconds for this reason. Bitcoin holds its pace near ten minutes with its difficulty adjustment. Cairn's pace is kept only by honest proposers (Section 6.6), so validators that ignore it could pay out the schedule faster in real time by producing blocks faster. They could not pay more per block than the schedule allows, or more in total than the cap.</p>
+<h3 id="8-3-burning">8.3 Burning</h3>
+<p>The only way CRN leaves the supply is slashing: the double-signing penalty (both its parts), and an optional downtime penalty that is zero by default. The supply falls by exactly the amount burned. Fees are not burned.</p>
+<h3 id="8-4-what-is-not-decided">8.4 What is not decided</h3>
+<p>The genesis allocation, any allocation to the project's founder or to a faucet, and the final schedule are not decided. They will be published, with amounts and purposes, before any main network launches.</p>
+<h2 id="9-cryptography">9. Cryptography</h2>
+<h3 id="9-1-signatures">9.1 Signatures</h3>
+<p><strong>One scheme.</strong> The chain accepts exactly one signature scheme, <strong>ML-DSA-44</strong> (FIPS 204, NIST security category 2). A block is invalid if any transaction in it is signed with another scheme, or sends CRN to an address of another scheme (nobody could spend it). Votes, proposals, evidence and node identities are ML-DSA-44 as well. This follows Bitcoin, which accepted one scheme, ECDSA, until a coordinated upgrade added Schnorr signatures.</p>
+<p><strong>Agility.</strong> Keys, signatures and addresses carry a scheme identifier, and the code registers two further schemes (ML-DSA-65 and SLH-DSA-SHA2-128s, FIPS 205). They are not accepted on the chain. Adding a scheme later would be a coordinated upgrade: conformance evidence first, then a release that accepts it from an agreed block height.</p>
+<p><strong>Implementation.</strong> Signing and verification use <strong>liboqs 0.17.0</strong> (Open Quantum Safe), whose ML-DSA code is mldsa-native. liboqs documents its portable and x86-64 ML-DSA code as free of branches on secret data, checked with valgrind. This lowers the risk that a validator's key leaks through timing; it is not a proof that no leak exists. liboqs describes itself as a research project, and its ML-DSA code has not had a full independent audit. Cairn's binding checks the library version and the size of every key and signature. Its results were checked against NIST ACVP test vectors and cross-checked against a second implementation.</p>
+<p><strong>Domain separation.</strong> Every signature covers a length-prefixed preimage that includes a protocol version, the scheme identifier and a context tag (transaction, vote, peer greeting, peer record and others), so a signature made for one purpose cannot be reused for another. Transactions and votes also cover the chain ID.</p>
+<h3 id="9-2-hashes-and-encoding">9.2 Hashes and encoding</h3>
+<p>SHA-384 is used for addresses and the state trie; SHA-256 for block IDs, the chain ID and TLS certificate fingerprints. Everything that is signed or hashed is encoded in a canonical binary format (variable-length integers, sorted maps, no floating point), so every node produces the same bytes.</p>
+<h3 id="9-3-transport">9.3 Transport</h3>
+<p>Nodes connect over <strong>TLS 1.3</strong>. On these connections each side proves its node identity by signing, with ML-DSA-44, a transcript that binds the network name, the chain ID, the server's TLS certificate, both sides' random nonces, both identity keys and a hash of each side's whole greeting. A relaying man-in-the-middle therefore fails, a node refuses a peer on another chain even if it uses the same network name (after a relaunch, for example), and no field of a greeting, such as the announced software version or minimum fee, can be changed unseen. Greetings are parsed strictly: an unknown field, a wrong type or a value out of range is refused.</p>
+<p>The TLS key exchange available to the implementation is classical. Someone who records traffic today could read it once a large quantum computer exists. To prevent this, the same greeting runs an <strong>ML-KEM-768</strong> key exchange (FIPS 203) inside TLS. Its public key and ciphertext are covered by both sides' ML-DSA signatures. Keys for each direction are derived from the ML-KEM secret and the whole greeting (HKDF-SHA256), and every later message is sealed with ChaCha20-Poly1305, the cipher of Bitcoin's BIP 324 transport, with a message counter. A message that fails its check, is repeated or arrives out of order closes the connection.</p>
+<p><strong>Key confirmation.</strong> Each side's first sealed message is a "finished" message carrying a value computed from the shared secret and the whole greeting (HMAC-SHA256, under a key used for nothing else, compared in constant time). A node does not count a peer as connected, and reads nothing else from it, until that value checks out; a wrong or missing one closes the connection. This is the role of the Finished messages in TLS 1.3. Bitcoin's BIP 324 has a similar step: each side's first encrypted packet must decrypt correctly before any message is processed.</p>
+<p>The layer is mandatory: the greeting version (now 3) and the key exchange are signed, so nobody between two peers can remove it, and a node refuses peers of the earlier version. Bitcoin's BIP 324 transport is classical; this layer goes beyond it.</p>
+<p><strong>How the two layers fit together.</strong> Each message is encrypted twice, once by the inner layer and again by TLS, so reading recorded traffic needs both TLS's key exchange and ML-KEM-768 broken. The layers are stacked, not combined in one key schedule: no secret from the TLS connection is mixed into the inner keys, because Python's <code>ssl</code> module, which the implementation uses, cannot export TLS 1.3 keying material, and its only channel binding (<code>tls-unique</code>) is not defined for TLS 1.3. What ties the inner layer to the TLS connection is the server certificate's fingerprint, which both sides sign.</p>
+<p>ML-KEM-768, HKDF, HMAC and ChaCha20-Poly1305 come from OpenSSL through the <code>cryptography</code> package and Python's standard library. <strong>The greeting and message layer around them are Cairn's own code.</strong> They are tested but have not had an external review.</p>
+<p>What remains classical: the TLS layer itself (whose certificates are ECDSA P-256), and the symmetric primitives (SHA-2, AES-GCM, ChaCha20-Poly1305, scrypt). Symmetric primitives are generally considered to keep adequate margins against known quantum attacks, but no claim is made for them here.</p>
+<h3 id="9-4-keys-at-rest">9.4 Keys at rest</h3>
+<p>Wallet keys are stored encrypted: scrypt (N = 2^17, 128 MiB of memory) derives a key from the user's password, and AES-256-GCM encrypts the private key. The wallet checks that an unlocked key matches its address before use. There is no recovery phrase and no password reset.</p>
+<h2 id="10-network-identity-and-peers">10. Network identity and peers</h2>
+<h3 id="10-1-the-chain-id">10.1 The chain ID</h3>
+<p>Every network starts from a published <strong>network file</strong>: its name, a genesis message, its starting time, the starting balances and stakes, any stake locks and starting consensus keys, and the validator-admission parameters, including the security periods in blocks and in seconds and the penalty parameters. The <strong>chain ID</strong> is the SHA-256 hash of the version string <code>cairn-chain-v2</code>, the network name, the genesis message and the root of the starting state. The starting state commits to every balance, stake, lock, parameter, starting consensus key, the starting time and the first validator set. The starting time plays the part of the timestamp in Bitcoin's first block: block 1's time must be later than it.</p>
+<p>The genesis message is one line of text unique to the launch, for example a newspaper headline from that day, recorded in the starting state like the headline in Bitcoin's first block. Two launches with the same balances therefore still have different chain IDs, and nothing signed for one counts on the other. Bitcoin identifies a network by its first block and a network "magic"; Cairn has no proof-of-work header, so it hashes the name, the message and the starting state instead.</p>
+<p>A node refuses a network file whose contents do not produce the chain ID it states, refuses to start on stored data from another chain, and refuses peers that sign for another chain ID (Section 9.3). Operators should compare the chain ID with one published through a second channel.</p>
+<h3 id="10-2-finding-and-keeping-peers">10.2 Finding and keeping peers</h3>
+<p>A new node connects first to the seeds listed in the network file and checks each seed's identity. Nodes exchange signed address records (valid for 24 hours) and keep them in a bucketed address table modelled on Bitcoin Core's, which limits how much of the table any one network range can fill. A node keeps eight outbound connections, at most one per /16 network, and saves two anchor peers at shutdown to dial first. Inbound connections are limited per address and per range, and misbehaving peers are banned for an hour. This is eclipse <strong>mitigation</strong>, not a proof of resistance: peers are grouped by /16 rather than by autonomous system, and there are no block-relay-only connections or outbound rotation yet.</p>
+<h3 id="10-3-relay-and-sync">10.3 Relay and sync</h3>
+<p>Messages are relayed by announcement and request: a node announces what it has, and peers ask only for what they lack. A node that falls behind asks up to four peers at once for different ranges of blocks, verifies each block's finality certificate, and applies blocks strictly in height order. History is sent compressed, and the history a node serves is limited by a global and a per-peer budget.</p>
+<h2 id="11-security-model-and-weak-subjectivity">11. Security model and weak subjectivity</h2>
+<h3 id="11-1-assumptions">11.1 Assumptions</h3>
+<p>Cairn is safe while less than one third of the bonded stake is controlled by validators that break the rules, and live while more than two thirds is online and communicating. Validators holding one third or more can halt the chain. To finalize two conflicting blocks, validators holding more than one third would have to sign both. Once the evidence is included, the correlated penalty (Section 7.5) burns all of the voting weight that signed. These bounds are inherent to BFT finality.</p>
+<h3 id="11-2-long-range-attacks">11.2 Long-range attacks</h3>
+<p>In proof of work, rewriting the past costs the energy to redo it. In proof of stake, keys that once held stake and have since withdrawn it can sign an alternative history at no cost to themselves, and their signatures on it are valid. A node that knows only the starting state cannot tell such a history from the real one by its signatures. This is the <em>long-range attack</em>.</p>
+<p>Cairn's defence has two parts.</p>
+<ul><li><strong>The unbonding delay.</strong> Keys that signed recently are still bonded for the unbonding delay, so signing a second history inside that window is double signing, which is punished. The main-network proposal sets this window to <strong>21 days</strong>, both in blocks (362,880) and in time (1,814,400 seconds), the same length as the Cosmos Hub's unbonding period. Because the longer of the two applies, producing blocks faster cannot shorten it. Double-signing evidence stays valid for almost as long: 21 days less one epoch in blocks, and 21 days less one hour in time.</li><li><strong>Checkpoints.</strong> A node needs a point it trusts no more than one window behind the network's tip: its own stored chain, or a <strong>checkpoint</strong>, a block height and ID that the node treats as final. A node refuses any block at a checkpoint height with another ID, bans the peer that sent it, and refuses to start if its stored chain disagrees. Checkpoints can come from the network file, the node's configuration or its command line. This is the proof-of-stake version of the checkpoints that Bitcoin Core releases once carried.</li></ul>
+<p>When it starts, a node checks whether its newest trusted point is too old, in two ways:</p>
+<ul><li><strong>By its own clock.</strong> If that block's time is older than the unbonding period plus two hours, the node is out of date, whatever its peers say. The two hours are the clock difference that block times already allow (Section 6.6).</li><li><strong>By its peers.</strong> If the tip its peers report is more than the window, in blocks, beyond its trusted point, it is out of date.</li></ul>
+<p>An out-of-date node either refuses to sync past the window's edge or warns, depending on its setting. By default it refuses when the window lasts at least a day, which applies to the main-network proposal. A new node, or one that was off for more than 21 days, then needs a recent checkpoint from a source its operator trusts. The tip is only what peers report, and a node connected only to attackers can be shown a low one; the clock check still catches a node whose trusted point is old by its own clock. It does trust that clock: a node whose clock was set back, for example by a false time server, can still be fooled. And a network that stopped for longer than the window trips the clock check although no stake could leave meanwhile; the remedy is the same, a recent checkpoint.</p>
+<p>This is <strong>weak subjectivity</strong>, and it is a real difference from Bitcoin. A Bitcoin node can find the valid chain with the most work from the genesis block alone. A Cairn node that has been away longer than the window must trust someone for a recent checkpoint. A checkpoint moves trust to its source; it does not remove it.</p>
+<p>Checkpoints are node policy, not a chain rule: they change only what one node accepts.</p>
+<h2 id="12-storage">12. Storage</h2>
+<p>A node keeps the account state in SQLite with a write-ahead log and full synchronous writes, one database transaction per block. Each block is stored with its finality certificate in a separate store, in a compact binary form: each validator's key is stored once, and after 64 blocks a certificate is cut to the smallest set of votes that still holds more than two thirds of the stake, which proves the same thing.</p>
+<p>Signatures dominate the size. Measured without transactions:</p>
+<div class="tw"><table><thead><tr><th>Validators</th><th>Per block</th><th>Per day at 5 s blocks</th><th>21 days</th><th>A year</th></tr></thead><tbody><tr><td>21</td><td>43 KB</td><td>0.74 GB</td><td>16 GB</td><td>270 GB</td></tr><tr><td>100</td><td>190 KB</td><td>3.3 GB</td><td>69 GB</td><td>1.2 TB</td></tr></tbody></table></div>
+<p><strong>Pruned and archive nodes.</strong> By default a node is <strong>pruned</strong>: it keeps the weak-subjectivity window and its checkpoints, and drops older blocks, so its disk use stops growing (about 69 GB at 100 validators). An <strong>archive</strong> node keeps every block. New nodes sync from the first block, so the network needs archive nodes; the seeds should be archive nodes. Bitcoin Core keeps every block unless pruning is turned on; Cairn prunes by default because its blocks are much larger.</p>
+<p>A node verifies every block's certificate when it syncs, as a Bitcoin node checks every block's proof of work. With a certificate for every block, a false history needs more than two thirds of the stake to sign a second block at a height where they already signed the real one, which is evidence against each of them.</p>
+<p><strong>Disk protection.</strong> A node watches its free disk space. When it runs critically low, or a write fails, the node stops signing and shuts down cleanly, and it refuses to restart until space has recovered. A validator never signs a vote it could not record.</p>
+<h2 id="13-software">13. Software</h2>
+<p>The reference implementation is written in Python and is open source under the MIT License. It includes:</p>
+<ul><li><strong>The node program</strong>, which runs a full node or, with a registered consensus key, a validator, from a network file, over the encrypted transport.</li><li><strong>A command-line wallet</strong>, which checks every transaction against the node's copy of the chain before signing, so a mistake costs nothing, and sends through an authenticated connection with a throwaway connection key, never the account key. It refuses to send through a node on another chain than the one the transaction is signed for.</li><li><strong>A desktop wallet</strong> that runs its own full node, as Bitcoin's first wallet did: balances come from the user's own checked copy of the chain, not from someone else's server. It requires a verified backup before use and the password for every transaction.</li><li><strong>A test-network faucet</strong> that hands out small grants of test CRN, with a browser proof-of-work puzzle instead of a third-party CAPTCHA. Test CRN has no value.</li></ul>
+<p>The node runs on Linux and macOS; on Windows, inside WSL. There is no remote API yet: other programs read a node through its folder.</p>
+<h2 id="14-upgrades-and-emergencies">14. Upgrades and emergencies</h2>
+<h3 id="14-1-principles">14.1 Principles</h3>
+<p>Cairn follows Bitcoin here.</p>
+<ul><li><strong>No on-chain governance.</strong> There is no vote, proposal transaction or council in the protocol.</li><li><strong>No administrator key, no pause switch, no freeze.</strong> No key can stop the chain, freeze an account, reverse a transaction or change a balance. The code contains no such key, and no founder key has powers that other keys lack.</li><li><strong>Rules change only when the people running nodes choose to run new rules.</strong> Anyone can propose a change. It takes effect only if validators holding more than two thirds of the stake run it.</li></ul>
+<p><strong>What this means at launch.</strong> The first validators will be run by one operator, the project's founder, who will hold most of the stake. Until independent operators hold more than one third, the founder can halt the chain alone, and with more than two thirds can finalize blocks alone. In practice the founder is then the upgrade and emergency process. A genesis stake lock on the founder's stake would restrict only unbonding; it would not limit voting (Section 7.7). This section is written down so that anyone can check what the founder does against what was promised.</p>
+<h3 id="14-2-three-kinds-of-change">14.2 Three kinds of change</h3>
+<div class="tw"><table><thead><tr><th>Kind</th><th>Examples</th><th>Who must upgrade</th></tr></thead><tbody><tr><td>Node policy</td><td>minimum fee, waiting-transaction limits, peer limits, checkpoints</td><td>Each node on its own, whenever it likes. Nodes with different policies work together, as with Bitcoin's relay policy</td></tr><tr><td>Network protocol</td><td>the peer greeting and transport version</td><td>All nodes and wallets, together. Blocks and balances are unaffected</td></tr><tr><td>Chain rules</td><td>what makes a block or transaction valid, rewards, penalties, validator selection</td><td>All validators, together, at an agreed activation point</td></tr></tbody></table></div>
+<p><strong>Why a chain-rule upgrade stops Cairn instead of splitting it.</strong> A block is final only with precommits from more than two thirds of the stake. If validators disagree about the rules, neither group can reach two thirds, so the chain stops rather than splitting into two chains. Nothing that was finalized is lost; blocks resume once enough validators run the same rules. A node that has not upgraded stops following the chain at the activation point. This is the main difference from Bitcoin, where a disputed change can produce two chains that both keep growing.</p>
+<h3 id="14-3-how-a-chain-rule-upgrade-is-done">14.3 How a chain-rule upgrade is done</h3>
+<p>Before a main network launches, test networks are relaunched with new rules: each release candidate starts a new chain with a new chain ID. Once a main network holds value, the procedure is:</p>
+<ol><li><strong>Proposal.</strong> A written description, like a Bitcoin BIP: what changes, why, the exact rule, the risks and the tests, published at least four weeks before the release for review.</li><li><strong>Test network first.</strong> The change runs on a public test network before the main network.</li><li><strong>Release.</strong> The release contains both the old and the new rule. The new rule applies from an activation time: the first block whose parent's median time past is at or after that time. The median time past is part of the chain state, so every node switches at exactly the same block. This is Bitcoin's "flag day" method. The release is published at least two weeks before activation.</li><li><strong>Readiness.</strong> Validators install the release before the activation time and say so. If it is clear that validators holding more than two thirds of the stake will not be ready, a new release moves the activation time later.</li><li><strong>Activation.</strong> From the activation block on, the new rule applies. If less than two thirds of the stake has upgraded, the chain stops at that block and resumes when enough validators have.</li></ol>
+<p>Not built yet: an on-chain readiness signal. Bitcoin's BIP 9 lets miners signal readiness in blocks, and activation waits for enough of them; Cairn relies on operators reporting readiness.</p>
+<h3 id="14-4-emergencies">14.4 Emergencies</h3>
+<p>Security problems are reported privately (the repository's security policy gives the address), and a critical problem is handled in five steps:</p>
+<ol><li><strong>Confirm</strong> it privately.</li><li><strong>Stop the damage</strong>, if it is being exploited. Validators can stop their nodes. Once validators holding a third or more of the stake are offline, no block can be finalized, so an attacker's transactions cannot be finalized either, and blocks already final stay final. This halt needs no special key; it is validators switching off.</li><li><strong>Fix</strong> it privately and run the full test suite. A fix that changes a chain rule gets an activation point, normally the next block after the restart.</li><li><strong>Release and restart.</strong> Validators upgrade and continue from the last finalized block. Nodes that were offline for long use a recent checkpoint published by at least two sources that agree.</li><li><strong>Disclose</strong> what happened, the fix and credit to the reporter, once most nodes have upgraded. Bitcoin Core handles serious bugs the same way.</li></ol>
+<p><strong>Finalized blocks cannot be undone.</strong> Bitcoin's 2010 value-overflow bug, which created 184 billion BTC, was repaired by abandoning the chain that contained the bad block. Cairn has no such option: finality means no node will switch to another chain. If an exploit is finalized, the only remedy is a new chain rule that corrects the state from an activation point, adopted by more than two thirds of the stake. That would be a last resort, decided in public with the same proposal and review steps as any other change. There is no mechanism to freeze an account, blacklist an address or roll back a transaction, and the project's stated position is that none will be added.</p>
+<p><strong>If the cryptography is weakened.</strong> A bug in a library (liboqs, OpenSSL, <code>cryptography</code>) is usually fixed in the node alone, with no chain-rule change. If ML-DSA-44 itself were weakened, accepting another scheme would be a chain-rule upgrade, and every account would have to move its funds to an address of the new scheme; accounts that have already sent a transaction have published their public key and would be at risk first. No migration procedure is built yet. This is the same open problem Bitcoin faces with quantum computers.</p>
+<h3 id="14-5-how-other-chains-do-this">14.5 How other chains do this</h3>
+<div class="tw"><table><thead><tr><th>Chain</th><th>Upgrades</th><th>Emergencies</th></tr></thead><tbody><tr><td>Bitcoin</td><td>Written proposal (BIP); release; activation once enough miners signal readiness, or at a set date</td><td>2010 overflow bug fixed within hours and the chain with the bad block abandoned; 2013 accidental chain split resolved within hours by miners going back to the old version; a serious 2018 bug fixed quietly in a routine release and disclosed after most nodes upgraded</td></tr><tr><td>Ethereum</td><td>Changes scheduled for a set time, agreed on public developer calls; several independent node programs</td><td>A bug in one node program does not take down the others</td></tr><tr><td>Cosmos chains</td><td>An on-chain vote sets an upgrade height; the chain stops there, validators swap software and restart</td><td>Fixes shared privately with validators before disclosure; validators can halt the chain by stopping</td></tr></tbody></table></div>
+<p>Cairn takes Bitcoin's approach (no on-chain voting, no administrator powers, releases with a set activation point) on a chain that, like the Cosmos chains, stops rather than splits.</p>
+<p><strong>Release integrity.</strong> Each release candidate is a git tag with a source archive, a SHA-256 hash for every source file and a record of the build environment. Not done yet: releases signed with a published key, and reproducible builds that anyone can check byte for byte.</p>
+<h2 id="15-status-and-limitations">15. Status and limitations</h2>
+<ul><li><strong>No main network is running</strong>, and no public network is running yet. No launch date is set.</li><li><strong>No external security audit</strong> has been done. The code has been reviewed by its developers, including a systematic review against the historical record of attacks on cryptocurrencies, and the issues found were fixed. That is not a substitute for independent review. The code is open so that anyone can review it, and reports are welcome.</li><li><strong>All testing so far has been under a single operator.</strong> Test networks have run on one machine or one private network. The validators of the first network will be run by one operator, the founder, who is then in practice the upgrade and emergency process (Section 14). While one party holds one third of the stake or more it can halt the chain, and with more than two thirds it can finalize blocks alone. A stake lock does not change this: it limits unbonding, not voting. The network will not be decentralized until independent operators hold more than one third of the stake.</li><li><strong>Post-quantum, within limits.</strong> Cairn uses NIST post-quantum standard algorithms for signatures and for its inner transport layer. The TLS layer, its certificates and the symmetric primitives are classical. The inner layer is stacked inside TLS, not combined with TLS's own keys (Section 9.3). The transport code around ML-KEM is Cairn's own and has not had an external review. No one can promise that any scheme will resist all future attacks, and no migration procedure to another signature scheme is built yet.</li><li><strong>Clocks matter.</strong> Nodes rely on their own clocks: for the two-hour rule, and for telling whether they have been away too long. A node whose clock is badly wrong stalls, and one whose clock was set back can be shown an old chain as current.</li><li><strong>The issuance schedule counts blocks.</strong> Validators that ignore the target pace could pay it out faster in real time, though never past the per-block amounts or the cap (Section 8.2).</li><li><strong>Parameters are not final.</strong> The issuance schedule, the genesis allocation, the penalties and the minimum fee are provisional. The main-network parameters in Section 16 are a proposal.</li><li><strong>Signatures are large.</strong> Without signature aggregation, every vote costs about 2.5 KB, so the validator count directly sets the cost of storage and bandwidth. The proposed limit is 100.</li><li><strong>Throughput has not been measured on a real network.</strong> No figure is claimed.</li><li><strong>Upgrades depend on people.</strong> There is no on-chain readiness signal, releases are not yet signed with a published key, and builds are not yet reproducible.</li><li><strong>No privacy.</strong> Transactions and balances are public.</li></ul>
+<h2 id="16-proposed-main-network-parameters">16. Proposed main-network parameters</h2>
+<p>These are a proposal, not a decision. A network sets its own values in its network file, and the chain ID commits to them. Where a period has a length in blocks and one in time, both must pass.</p>
+<div class="tw"><table><thead><tr><th>Parameter</th><th>Proposed value</th><th>At 5 s blocks</th></tr></thead><tbody><tr><td>Target block interval</td><td>5 s</td><td>17,280 blocks a day</td></tr><tr><td>Epoch</td><td>720 blocks</td><td>1 hour</td></tr><tr><td>Activation delay</td><td>2 blocks</td><td>10 s</td></tr><tr><td>Minimum bond</td><td>1,000 CRN</td><td></td></tr><tr><td>Maximum validators</td><td>100</td><td></td></tr><tr><td>Maximum candidates</td><td>400</td><td></td></tr><tr><td>Unbonding delay</td><td>362,880 blocks and 1,814,400 s</td><td>21 days</td></tr><tr><td>Evidence age limit</td><td>362,158 blocks and 1,810,800 s</td><td>21 days less 722 blocks; 21 days less 1 hour</td></tr><tr><td>Double-signing penalty, at once</td><td>5 % of voting weight, tombstoned</td><td></td></tr><tr><td>Correlation multiplier</td><td>3</td><td>total = min(100 %, max(5 %, 3 × share slashed in the window))</td></tr><tr><td>Correlation window</td><td>17,280 blocks</td><td>1 day; settled about 22 days after the offence</td></tr><tr><td>Commit record</td><td>every 10 blocks, for the block 2 earlier</td><td></td></tr><tr><td>Liveness window</td><td>720 records, 50 % required</td><td>about 10 hours</td></tr><tr><td>Downtime penalty</td><td>none (jailing only)</td><td></td></tr><tr><td>Earliest unjail</td><td>720 blocks and 3,600 s</td><td>1 hour</td></tr></tbody></table></div>
+<p>Two block-time values are fixed in the code, not in the network file, and equal Bitcoin's: the median time past is taken over the last 11 blocks, and a node waits for a block more than 2 hours (7,200 s) ahead of its clock.</p>
+<h2 id="references">References</h2>
+<ol><li>NIST FIPS 204, <em>Module-Lattice-Based Digital Signature Standard</em>, 2024.</li><li>NIST FIPS 203, <em>Module-Lattice-Based Key-Encapsulation Mechanism Standard</em>, 2024.</li><li>NIST FIPS 205, <em>Stateless Hash-Based Digital Signature Standard</em>, 2024.</li><li>S. Nakamoto, <em>Bitcoin: A Peer-to-Peer Electronic Cash System</em>, 2008.</li><li>E. Buchman, J. Kwon, Z. Milosevic, <em>The latest gossip on BFT consensus</em>, 2018.</li><li><em>BIP 350: Bech32m format for v1+ witness addresses</em>, 2020.</li><li><em>BIP 324: Version 2 P2P Encrypted Transport Protocol</em>, 2019.</li><li>E. Heilman, A. Kendler, A. Zohar, S. Goldberg, <em>Eclipse Attacks on Bitcoin's Peer-to-Peer Network</em>, USENIX Security 2015.</li><li>Open Quantum Safe, <em>liboqs</em>, version 0.17.0.</li><li>V. Buterin, <em>Proof of Stake: How I Learned to Love Weak Subjectivity</em>, 2014.</li><li><em>BIP 113: Median time-past as endpoint for lock-time calculations</em>, 2015.</li><li><em>BIP 68: Relative lock-time using consensus-enforced sequence numbers</em>, 2015.</li><li><em>BIP 9: Version bits with timeout and delay</em>, 2015.</li><li>E. Rescorla, <em>RFC 8446: The Transport Layer Security (TLS) Protocol Version 1.3</em>, 2018.</li><li>S. Whited, <em>RFC 9266: Channel Bindings for TLS 1.3</em>, 2022.</li><li>Ethereum Foundation, <em>Ethereum proof-of-stake consensus specifications</em> (slashing and the proportional slashing multiplier).</li></ol>
+<p>The reference implementation, its documentation and its tests are public at <a href="https://github.com/gendpaul/cairn">https://github.com/gendpaul/cairn</a>.</p>
+</main>
+</body>
+</html>

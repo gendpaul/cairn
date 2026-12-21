@@ -1,10 +1,9 @@
 # Cairn documentation
 
-> **Status, 2026-12-17.** Cairn is pre-launch. No public network is running. These guides
-> describe the node program, wallet and faucet on the development branch `phase10-admission`.
-> They are **not yet in a release**: the latest release, RC3 (tag `rc3-phase10`), has no node
-> program, and its wallet cannot reach encrypted nodes. Every command here was run in the test
-> suites listed at the end. There has been **no external security audit**.
+> **Status, December 2026.** Cairn is pre-launch. No public network is running. These guides
+> describe the node program, wallet and faucet of release candidate 7 (`cairn-rc7`) on the
+> branch `phase10-admission`. Every command here was run in the test suites listed at the end.
+> There has been **no external security audit**.
 >
 > On a test network, CRN has **no value**. A test-network balance gives no claim to CRN on
 > any future main network. Transactions are public.
