@@ -29,7 +29,12 @@ bond of 1,000 CRN is already the owner's decision.
     "live_window": 720,
     "min_signed_bps": 5000,
     "downtime_bps": 0,
-    "jail_blocks": 720
+    "jail_blocks": 720,
+    "unbond_time": 1814400,
+    "evidence_max_age_time": 1810800,
+    "jail_time": 3600,
+    "corr_mult": 3,
+    "corr_window": 17280
   }
 }
 ```
@@ -55,6 +60,11 @@ refuses (below) with them.
 | `min_signed_bps` | 5,000 | 50 % | A validator missing more than half the window (about 5 hours down) is jailed. That frees its weight before dead validators approach the third that would stop the chain. |
 | `downtime_bps` | 0 | | Downtime burns nothing; the validator only leaves the set. A Bitcoin miner that goes offline loses nothing but the blocks it does not find. |
 | `jail_blocks` | 720 | 1 hour | Earliest `unjail` after a downtime jailing. |
+| `unbond_time` | 1,814,400 s | 21 days | The unbonding delay in time. Stake comes back when both 362,880 blocks and 21 days of median time past have passed, so faster blocks cannot shorten it. The days count from the set change that stops the stake voting, so at 5 s blocks the release comes up to an hour after the block count. |
+| `evidence_max_age_time` | 1,810,800 s | 21 days less 1 hour | Evidence is refused only when both its blocks and this time have passed. The rule is `unbond_time > evidence_max_age_time` (the release clock starts after the stake stopped voting, so no epoch margin is needed); the hour mirrors the one-epoch margin of the block values. |
+| `jail_time` | 3,600 s | 1 hour | `unjail` needs both `jail_blocks` and this. |
+| `corr_mult` | 3 | | Correlated double-sign penalty: 3 times the share of the stake punished within the window, at least the 5 % base, at most all. Ethereum's `PROPORTIONAL_SLASHING_MULTIPLIER` is 3. A third of the stake double-signing together loses everything. |
+| `corr_window` | 17,280 blocks | 1 day | Double signs this close count together. A safety attack needs more than a third of the stake to sign two blocks at one height, so its signatures fall inside one window. The correlated part is settled once evidence for the window can no longer arrive: about 22 days after the infraction. Until then the offender's stake is held. |
 
 ### Block time rules
 
@@ -67,8 +77,11 @@ These are fixed in the code (`proto/blocktime.py`), not in the network file, and
 
 At 5 s blocks the median time past trails the clock by about 30 seconds. A proposer can push it
 at most 2 hours ahead of the honest validators' clocks, which bounds how early a dated lock can
-end. The windows above stay in blocks: they protect consensus, which runs per block, as Bitcoin
-counts coinbase maturity in blocks (100).
+end, and how much a time period can be shortened. The unbonding, evidence and jail periods have
+a length in blocks and one in time, and both must pass, as Bitcoin's relative lock times
+(BIP68) are in blocks or in median time past. Nothing makes blocks come every 5 s; without the
+time half, validators producing blocks at 1 s would shrink 21 days of unbonding to 4.2. The
+epoch stays in blocks: it is how often the set may change, not a protection period.
 
 ### Comparison
 
@@ -77,7 +90,8 @@ counts coinbase maturity in blocks (100).
 | Block time | 5 s | about 6 s | 12 s slots | 10 minutes |
 | Unbonding | 21 days | 21 days | exit queue, then about 27 hours; longer after a slashing | none |
 | Evidence age | 21 days less one epoch | equal to the unbonding period | until the validator has withdrawn | none |
-| Double-sign penalty | 5 % burned, tombstoned | 5 %, tombstoned | at least 1/4096 of the stake, more if many are slashed together, ejected | none |
+| Double-sign penalty | 5 % burned at once and tombstoned; about 22 days later raised to 3 × the share slashed within a day of it, up to 100 % | 5 %, tombstoned | at least 1/4096 of the stake at once, ejected; about 18 days later a correlation penalty of 3 × the share slashed in the surrounding 36 days, up to 100 % | none |
+| Security periods | blocks and time, the longer applies | time (unbonding 21 days) | epochs (fixed 12 s slots) | blocks (coinbase maturity), time for time locks (BIP68/113) |
 | Downtime | jailed, no burn | jailed, 0.01 % | small penalties, larger while finality stalls | none |
 | Set size | 100 | about 200 (set by governance) | no fixed limit (signatures are aggregated) | none |
 | Set changes | hourly | every block | every epoch (6.4 min), rate-limited | none |
@@ -125,6 +139,12 @@ validators, each with a consensus key, and a set and key change every epoch
   `epoch` 720 that is about 504 hourly entries, at most about 10 MB.
 - Each node also keeps every set since genesis (to check old certificates): one row per change,
   at most about 180 MB a year if the set changed every hour.
+- The evidence window also counts time (`evidence_max_age_time`). If validators produced blocks
+  faster than 5 s, the window would hold more epochs, and so more sets. At the fastest pace the
+  chain rules allow (the median time past must rise a second every six blocks) that is up to
+  about 15,000 entries (one per epoch), about 300 MB of state. At the planned pace nothing changes.
+- The time marks are one small value per epoch, at most 15,093 kept (sized for that fastest
+  pace), well under 1 MB.
 
 **Certificate storage.** Each block is stored with its certificate, the signed votes of more than
 2/3 of the stake. It used to be JSON with every key and signature in hex: about 7.7 KB per vote,

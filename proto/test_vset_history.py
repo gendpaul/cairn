@@ -308,7 +308,18 @@ class TestMainnetProposal(unittest.TestCase):
         self.assertEqual(monetary.BPY, round(365.25 * day), "the issuance schedule assumes this block time")
         self.assertEqual(CN.ws_mode_setting({}, net, p.unbond_delay), "refuse")
         self.assertEqual(CN.ws_mode_setting({}, net, AdmissionParams().unbond_delay), "warn", "code default")
-        self.assertEqual(adm._ring_size(p), p.evidence_max_age + p.delay + 1)
+        # V-104: the same periods in time; the release clock starts after the set change, so the time
+        # rule is unbond_time > evidence_max_age_time
+        self.assertEqual(p.unbond_time, 21 * 86_400)
+        self.assertEqual(p.jail_time, 3_600)
+        self.assertEqual(p.evidence_max_age_time, 21 * 86_400 - 3_600)
+        self.assertEqual(adm.network_params(net["admission"], net["block_interval"]), p, "stated, not derived")
+        # V-107: Ethereum's multiplier
+        self.assertEqual(p.corr_mult, 3)
+        # Changed with V-104: the history ring also spans the time window at the fastest pace the
+        # chain rules allow (6 blocks per second of median time past); it is a modulus, not storage
+        self.assertEqual(adm._ring_size(p), (adm._mark_ring(p) + 1) * p.epoch + p.delay + 1)
+        self.assertGreater(adm._ring_size(p), p.evidence_max_age + p.delay + 1)
 
 
 class TestLiveMainnetWindows(unittest.TestCase):

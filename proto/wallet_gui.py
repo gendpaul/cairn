@@ -13,6 +13,7 @@ from tkinter import ttk, filedialog, messagebox
 
 from . import wallet_core as WC
 from .wallet_core import WalletError, format_crn, chunked, plain_crn
+from .blocktime import iso as bt_iso
 
 VOID, MIDNIGHT, SLATE, GLACIER, ICE = "#050810", "#101827", "#253D59", "#729BB9", "#E1EBF4"
 WARN_BG, WARN_FG, BAD_FG, GOOD_FG = "#3A2E10", "#F2D27A", "#F29A8A", "#8FD6A8"
@@ -501,20 +502,27 @@ def stake_summary(st, ch) -> str:
     if st.get("tombstoned"): lines.append("Removed for double-signing: this address can never validate again.")
     elif st.get("jailed_until"):
         lines.append(f"Jailed for being offline. You can unjail from block {st['jailed_until']:,}.")
-    elif st.get("in_set_now"): lines.append(f"Validating, with {format_crn(st['weight_now'])} of stake, in a set of {st['set_size_now']} validators.")
+    elif st.get("in_set_now"): lines.append(f"Validating, with a voting weight of {format_crn(st['weight_now'])}, in a set of {st['set_size_now']} validators.")
+    if st.get("in_set_scheduled") and st.get("weight_scheduled", ch["stake"]) < ch["stake"]:   # V-103
+        lines.append(f"{format_crn(ch['stake'] - st['weight_scheduled'])} of your stake does not vote yet: the stake "
+                     "entering the set in one epoch must stay below a third of it, so it joins over the next epochs.")
+    if st.get("penalty_pending"):                                                                  # V-107
+        lines.append("A double-sign penalty is not settled yet; your stake is held until it is.")
     elif st.get("in_set_scheduled"): lines.append("Admitted: joins the validator set at a scheduled block.")
     elif st.get("candidate"): lines.append(f"Candidate: considered at block {st.get('next_boundary', 0):,}.")
     elif ch["stake"]: lines.append("Staked but not a candidate (larger stakes filled the list). Stake more or unstake.")
     else: lines.append("Not staking.")
-    if pb: lines.append(f"Minimum stake: {format_crn(pb['min_bond'])}. Unstaked CRN returns after {pb['unbond_delay']:,} blocks.")
+    if pb: lines.append(f"Minimum stake: {format_crn(pb['min_bond'])}. Unstaked CRN returns after {pb['unbond_delay']:,} blocks"
+                        + (f" and at least {pb['unbond_time'] / 86400:.1f} days." if pb.get("unbond_time") else "."))
     lk = st.get("lock")
     if lk:
         free = max(0, ch["stake"] - lk["locked_now"])
         lines.append(f"Locked: {format_crn(lk['locked_now'])} of a starting lock of {format_crn(lk['amount'])}. Nothing is "
                      f"released until after {lk.get('cliff_utc', lk['cliff'])}; all of it by {lk.get('end_utc', lk['end'])} "
                      f"(UTC, by the chain's clock). You can unstake {format_crn(free)} now.")
-    for rel, amt in st.get("unbonding", []):
-        lines.append(f"Unstaking {format_crn(amt)}: back in your balance at block {rel:,}.")
+    for u in st.get("unbonding_detail") or [{"amount": a, "height": r, "not_before": None} for r, a in st.get("unbonding", [])]:
+        lines.append(f"Unstaking {format_crn(u['amount'])}: back in your balance at block {u['height']:,}"
+                     + (f", and not before {bt_iso(u['not_before'])} UTC (chain time)." if u.get("not_before") else "."))
     return "\n".join(lines)
 
 

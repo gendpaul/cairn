@@ -54,7 +54,7 @@ class Node:
         self.policy = policy or self._policy_from_meta()
         a = self._meta("admission", None)                  # V-031: on-chain admission, fixed at genesis
         self.admission = adm.AdmissionParams.from_dict(a) if a else None
-        if self.admission is not None: self._refuse_legacy_state()
+        if self.admission is not None: self._refuse_legacy_state(a)
         self.chain_id = adm.chain_id(self.state) if self.admission else None   # bound into votes (V-058)
         if self.admission is not None:
             self.adopt_set_for(self.height() + 1)
@@ -170,7 +170,14 @@ class Node:
             self.validators = dict(stakes)
             self.finality = FinalityTracker(self.validators)
 
-    def _refuse_legacy_state(self):
+    def _refuse_legacy_state(self, params: dict | None = None):
+        if params is not None and not all(k in params for k in adm.RC7_FIELDS):
+            # V-103/V-104/V-107: new parameters and queue layout; an older chain would run other rules
+            self.db.close()
+            raise ValueError("this chain database was written by older software, before the time-based security "
+                             "periods and the correlated double-sign penalty; this software cannot run that chain. "
+                             "Relaunch the network (docs/NODE.md, \"Upgrading: security periods in time, entry cap "
+                             "and correlated penalty\")")
         if adm.legacy_history(self.state):
             self.db.close()
             raise ValueError("this chain database was written by older software that stored the validator-set "

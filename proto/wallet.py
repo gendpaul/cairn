@@ -528,11 +528,17 @@ def stake_status(n, addr) -> dict:
                        "cliff_utc": iso(lk[1]), "end_utc": iso(lk[2]),
                        "locked_now": adm.locked_at(lk, mtp) if mtp is not None else lk[0]}
     if p is not None:
+        # V-103: weight may be below stake while an increase waits for the entry cap; V-104: release
+        # and unjail times; V-107: a pending correlated double-sign penalty
+        out["weight_scheduled"] = last.get(addr, 0)
+        out["unbonding_detail"] = adm.unbonding_detail(n.state, addr, p)
+        out["jailed_until_time"] = adm.jail_until_time(n.state, addr) or None
+        out["penalty_pending"] = adm.slash_pending(n.state, addr) is not None
         out["next_boundary"] = (h // p.epoch + 1) * p.epoch
         room, cur, _used = adm.exit_room(n.state, h + 1, p)
         if addr in cur:
             out["exit"] = {"room": room, "until": adm.next_exit_window(h + 1, p), "weight": cur[addr]}
-        out["params"] = {k: getattr(p, k) for k in ("min_bond", "epoch", "delay", "unbond_delay",
+        out["params"] = {k: getattr(p, k) for k in ("min_bond", "epoch", "delay", "unbond_delay", "unbond_time", "jail_time",
                          "jail_blocks", "live_window", "min_signed_bps")}
     return out
 
@@ -578,6 +584,13 @@ def cmd_stake(ks, node_db):
     else:
         status = "not bonded"
     print(f"status         : {status}")
+    if st["in_set_scheduled"] and st["weight_scheduled"] < st["stake"]:
+        print(f"voting weight  : {st['weight_scheduled']:,} peb; the other {st['stake'] - st['weight_scheduled']:,} peb "
+              "waits: weight entering the set in one epoch must stay below a third of it")
+    if st["jailed_until_time"] and not st["tombstoned"]:
+        print(f"unjail         : also not before chain time {_utc(st['jailed_until_time'])} (median time past)")
+    if st["penalty_pending"]:
+        print("penalty        : a correlated double-sign penalty is not settled yet; the stake is held until then")
     if st["liveness"]:
         seen, missed = st["liveness"]
         print(f"liveness       : missed {missed} of the last {seen} commit records "
@@ -594,8 +607,10 @@ def cmd_stake(ks, node_db):
         print(f"exit limit     : validators may withdraw less than a third of the set's stake per epoch; "
               f"{ex['room']:,} peb of it can still leave before height {ex['until']:,} "
               f"(stake you bonded above your weight of {ex['weight']:,} is not counted)")
-    for rel, amt in st["unbonding"]:
-        print(f"unbonding      : {amt:,} peb, released at height {rel}")
+    for u in st["unbonding_detail"]:
+        when = ("" if not u["mark_height"] else f" and chain time {_utc(u['not_before'])}" if u["not_before"]
+                else f" and {pb['unbond_time']:,} s of chain time after height {u['mark_height']:,}")
+        print(f"unbonding      : {u['amount']:,} peb, released at height {u['height']}{when}")
     ck, now = st["consensus_key"], st["consensus_key_now"]
     print(f"consensus key  : {'this account key' if ck == d['address'] else ck}"
           + ("" if ck == now else f" (registered; the key in force now is "

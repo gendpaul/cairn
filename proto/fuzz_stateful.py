@@ -269,11 +269,16 @@ class AdmissionMachine(RuleBasedStateMachine):
             assert after[-1][0] == h + p.delay and new != prev
             assert set(new) <= set(prev) or h % p.epoch == 0, "a removal never adds members"
         if h % p.epoch == 0 and after != before:
-            for a, w in new.items():                           # weight = stake at the boundary
-                assert w == self.state.stake(a) and w >= p.min_bond and not adm.is_jailed(self.state, a)
+            for a, w in new.items():
+                # V-103: a newcomer weighs its stake; an incumbent at most its stake, and at least
+                # what it had (lowered to its stake if that fell)
+                s = self.state.stake(a)
+                assert w <= s and w >= p.min_bond and not adm.is_jailed(self.state, a)
+                assert w == s if a not in prev else w >= min(s, prev[a]), (a, w, s, prev.get(a))
             assert len(new) <= p.max_validators
-            entering = sum(w for a, w in new.items() if a not in prev)
-            # newcomers hold less than a third of the new set while any incumbent could stay
+            # V-103: entering = newcomers' weight AND incumbents' increases
+            entering = sum(w if a not in prev else max(0, w - prev[a]) for a, w in new.items())
+            # what enters stays below a third of the new set while any incumbent could stay
             stayable = [a for a in prev if self.state.stake(a) >= p.min_bond and not adm.is_jailed(self.state, a)]
             if stayable:
                 assert entering * 3 < sum(new.values()), (prev, new, entering)

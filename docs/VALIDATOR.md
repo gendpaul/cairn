@@ -128,6 +128,15 @@ shows your bonded stake, the next epoch boundary, and your status:
 
 The set is recomputed every `epoch` blocks and takes effect `delay` blocks after that.
 
+**Voting weight and stake.** A newcomer joins with its whole stake as voting weight. A validator
+already in the set that bonds more does not get all of it at once: weight entering the set in
+one recomputation, from newcomers and top-ups together, must stay below a third of the new total.
+Top-ups are granted in order of stake, largest first, and may be granted in part; the rest joins
+at the following recomputations. Until then your voting weight is below your stake, and `stake`
+shows how much is waiting. Your weight is never above your stake: if your stake falls, your
+weight falls with it at the next recomputation. Voting, proposer turns, rewards and penalties all
+follow the voting weight.
+
 ## Staying in good standing
 
 ### Liveness
@@ -135,7 +144,8 @@ The set is recomputed every `epoch` blocks and takes effect `delay` blocks after
 Some blocks carry a record of which validators signed an earlier block. Over a window of
 these records, each validator must appear in a minimum share of them (by default 10 % of the
 last 100 records). A validator below that is **jailed**: removed from the set. By default no
-stake is burned for downtime. After the jail period (600 blocks by default) send:
+stake is burned for downtime. After the jail period (600 blocks by default, and on networks
+with a `jail_time`, also that many seconds of chain time) send:
 
 ```sh
 python -m proto.wallet unjail my-wallet.json ~/cairn-validator <fee>
@@ -153,14 +163,36 @@ proposes blocks the other validators refuse until their clocks catch up, and los
 
 ### Penalties
 
-**Double signing** (signing two different blocks at the same height and round) is punished:
+**Double signing** (signing two different blocks at the same height and round) is punished in
+two parts, after Ethereum's design:
 
-- 5 % of its voting weight at the time is burned from its stake (destroyed, not given to
-  anyone), and
-- the key is **tombstoned**: it can never validate again. The remaining stake can be unbonded.
+- At once: 5 % (`double_sign_bps`) of its voting weight at the time is burned from its stake
+  (destroyed, not given to anyone), and the key is **tombstoned**: it can never validate again.
+- Later, the **correlated** part. Once no more evidence of double signs near it can be included
+  (`corr_window` blocks around it, plus the evidence window), the chain adds up the voting weight
+  of every validator punished for a double sign within `corr_window` blocks of yours, and takes
+  that share of the set's total weight at your infraction. Your total penalty becomes 3
+  (`corr_mult`) times that share, at least the 5 % and at most all of your weight.
+- Until then your stake is **held**: anything you were unbonding returns to your stake, and you
+  cannot unbond. After that, the rest can be unbonded as usual.
 
-Nodes that see both votes share them as evidence, and a block records it: the two signed
-votes are the proof. The node refuses to sign a
+What this means:
+
+| Situation | Total burned |
+|---|---|
+| a validator with 1 % of the stake double-signs alone | 5 % of its weight |
+| a validator with 10 % of the stake double-signs alone | 30 % |
+| validators holding 20 % double-sign together | 60 % each |
+| validators holding a third or more double-sign together | 100 % each |
+
+An accident by one small validator stays cheap. An attack on the chain's safety needs more than
+a third of the stake to double-sign, and then costs all of it. A large validator pays more for
+the same mistake, because its mistake alone matters more. The burn applies to voting weight;
+stake waiting to join the set (above) did not vote and is not counted.
+
+The common cause of double signing is running the same validator twice, for example a backup
+started while the original still runs. Nodes that see both votes share them as evidence, and a
+block records it: the two signed votes are the proof. The node refuses to sign a
 conflicting vote, including after a crash and restart, using a record kept in its folder.
 That protection is per folder, so **never run two copies of a validator's folder or key** at
 the same time. Votes made with a registered consensus key also sign your account's address, so
@@ -206,8 +238,11 @@ python -m proto.wallet unbond my-wallet.json ~/cairn-validator <amount> <fee>
   a small set this can mean leaving over several epochs: the last validator can never
   withdraw everything, and in a set of three equal validators none can leave fully until
   others join. This keeps the set from being emptied or swapped out at once.
-- Unbonded CRN returns to your balance after the unbonding delay (300 blocks by default).
-  Until then it can still be burned for double signing committed while it was bonded.
+- Unbonded CRN returns to your balance after the unbonding delay: `unbond_delay` blocks (300
+  by default) and, on networks with an `unbond_time`, that many seconds of chain time counted
+  from the set change that stops it voting. Both must pass, so faster blocks cannot shorten it.
+  Until then it can still be burned for double signing committed while it was bonded. `stake`
+  shows the height and the earliest chain time for each withdrawal.
 - At most 7 withdrawals can be pending per account.
 
 Keep the node running until you have left the set, or you may be jailed on the way out.
@@ -226,4 +261,6 @@ its network file; `stake` shows the ones in force.
 | `jail_blocks` | 600 |
 | `downtime_bps` | 0 (no burn) |
 | `double_sign_bps` | 500 (5 %) |
+| `corr_mult` / `corr_window` | 3 / 100 blocks |
 | `unbond_delay` | 300 blocks |
+| `unbond_time`, `evidence_max_age_time`, `jail_time` | 0 in the code (no time limit, for tests). A network file always has them: left out, they are the block counts times `block_interval` ([Network files](NETWORK_FILE.md)) |
