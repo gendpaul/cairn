@@ -44,7 +44,7 @@ def tx_to_dict(t: Tx):
 _TX_REQ = frozenset(("frm", "to", "amount", "nonce", "fee", "suite", "pk", "sig"))
 _TX_KEYS = _TX_REQ | {"kind", "exp"}
 _BLK_REQ = frozenset(("height", "parent", "proposer", "reward", "txs", "new_root", "time"))
-_BLK_KEYS = _BLK_REQ | {"commit", "evidence"}
+_BLK_KEYS = _BLK_REQ | {"commit", "evidence", "late"}
 U64 = (1 << 64) - 1
 _HEXCH = frozenset("0123456789abcdef")
 
@@ -89,16 +89,17 @@ def block_to_dict(b: Block):
          "time": b.time}                         # Unix seconds (proto.blocktime); covered by the block id
     if b.commit: d["commit"] = b.commit          # V-030; absent when empty
     if b.evidence: d["evidence"] = b.evidence
+    if b.late: d["late"] = b.late                # RC8 (W-4); absent when empty
     return d
 def block_from_dict(d):
     _fields(d, _BLK_REQ, _BLK_KEYS, "block")
-    txs, commit, ev = d["txs"], d.get("commit") or [], d.get("evidence") or []
-    if type(txs) is not list or type(commit) is not list or type(ev) is not list:
-        raise ValueError("block: txs, commit and evidence must be lists")
+    txs, commit, ev, late = d["txs"], d.get("commit") or [], d.get("evidence") or [], d.get("late") or []
+    if type(txs) is not list or type(commit) is not list or type(ev) is not list or type(late) is not list:
+        raise ValueError("block: txs, commit, evidence and late must be lists")
     return Block(wire_uint(d["height"], "block height"), wire_hex(d["parent"], "block parent", 128),
                  wire_str(d["proposer"], "block proposer"), wire_uint(d["reward"], "block reward"),
                  [tx_from_dict(t) for t in txs], wire_hex(d["new_root"], "block new_root", 128),
-                 commit, ev, wire_uint(d["time"], "block time"))
+                 commit, ev, wire_uint(d["time"], "block time"), late)
 
 
 class Peer:

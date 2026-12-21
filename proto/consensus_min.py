@@ -130,6 +130,7 @@ class Block:
     evidence: list = field(default_factory=list)    # double-sign evidence (V-030)
     time: int = 0                                    # Unix seconds, set by the proposer (proto.blocktime);
                                                      # 0 on chains without admission (no time rule there)
+    late: list = field(default_factory=list)        # RC8 (W-4): precommits earlier commit records left out
 
 
 def proposer_for(height: int, validators: list[str]) -> str:
@@ -144,6 +145,10 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
     from `policy` (consensus params) + height; a block whose `reward` field disagrees is
     REJECTED. The hard 100M cap is enforced independently inside State.mint_issuance.
     """
+    if admission is not None and adm.halted(state) is not None:
+        hx, why = adm.halted(state)                  # RC8 (W-1): no block after the halting block is valid
+        raise ValueError(f"chain halted at height {hx}: {why}; only a coordinated release can restart it "
+                         "(docs/UPGRADES.md, Emergencies)")
     if blk.proposer not in validators:
         raise ValueError("proposer not a validator")
     if admission is not None:
@@ -173,7 +178,7 @@ def execute_block(reg: SuiteRegistry, state: State, blk: Block, validators: set[
             raise ValueError("invalid signature / address mismatch")
         apply_tx(reg, state, tx, blk.height, blk.proposer, admission)
     if admission is None:
-        if blk.commit or blk.evidence:
+        if blk.commit or blk.evidence or blk.late:
             raise ValueError("commit/evidence are not enabled on this chain")
         return
     # 3) accountability (V-030). After the txs, so building a block (which trial-applies txs on the

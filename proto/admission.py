@@ -22,13 +22,17 @@ Selection (deterministic, no randomness):
     So weight <= stake holds at every boundary, and weight < stake while an increase waits;
   - ENTRY CAP: weight entering in one transition must stay < 1/3 of the new total. Entering weight is
     a newcomer's whole weight AND every incumbent's increase (V-103: before, an incumbent could bond
-    any amount and hold all of it one epoch later, because the cap counted only newcomers). Entries
-    are taken in rank order (stake descending, then address): an incumbent's increase may be granted
-    in part (the rest waits for later boundaries); a newcomer enters whole or waits. When the set is
+    any amount and hold all of it one epoch later, because the cap counted only newcomers). RC8 (W-2):
+    incumbents' increases come first and share the budget in proportion to their current weight (the
+    rest waits for later boundaries), so an increase never raises a holder's share of the weight while
+    others still wait; then newcomers in rank order (stake descending, then address), each whole or
+    not at all. When the set is
     full, a newcomer takes the place of the lowest-ranked member only if it outranks it AND the cap
     still holds (V-085: newcomers that outbid every member can no longer replace the whole set in one
     step). The cap bounds the speed of change (entering weight < half the old total per transition),
-    not where it ends. If no incumbent remains, the cap cannot apply and the ranked set is taken as is;
+    not where it ends. Only the genesis set is taken uncapped. If no member of the latest set is
+    eligible any more, the chain HALTS (RC8, W-1; "halted chain" below) instead of admitting a new set
+    uncapped;
   - EXIT LIMIT (V-085): UNBOND txs may lower the voting weight of the most recently scheduled set by
     less than 1/3 of its total within one epoch window; beyond that they are refused until the next
     window. Together with the entry cap, the set can never be swapped out at once, and its last stake
@@ -37,7 +41,9 @@ Selection (deterministic, no randomness):
     of a tombstoned candidate, or of the smallest candidate outside the scheduled set if it outbids it.
     It never pushes a member of the set out of the list (that let newcomers bypass the entry cap and
     take the whole set at once);
-  - an empty selection never replaces a set (the chain cannot select itself into a halt).
+  - the exit limit counts only unbonds. Members removed for a jailing or a tombstone, and members
+    replaced in a full set, leave without counting (they cannot be refused); so the set has no lower
+    bound of overlap with the OLD set, only with the new one (docs/VSET_INVARIANTS.md, O1/O2, W-3).
 
 Supply: bond/unbond/release only move value between balance, stake and the unbonding queue.
 Total supply is unchanged (checked by test_admission: supply == sum(bal + stake + unbonding)).
@@ -59,7 +65,10 @@ Accountability (V-030, all inside block execution, so every node applies it at t
   - DOWNTIME: every `commit_every`-th block must carry the precommit certificate of the block
     `commit_lag` heights earlier. A validator absent from too many of these in its window is jailed:
     out of the set until it sends an UNJAIL tx after `jail_blocks` AND `jail_time`. No stake is
-    burned by default.
+    burned by default. RC8 (W-4): a proposer chooses which precommits its record carries, so an
+    absence stays OPEN for `late_blocks`: any later block in that time may carry the missing precommit
+    (block field `late`, checked against the key in force at that height) and the validator counts
+    as present; only absences still open at the end count as misses.
 
 Security periods in time as well as blocks (V-104). Nothing makes blocks come every 5 s, so periods
 counted only in blocks shrink in real time when blocks come faster. Like Bitcoin's relative lock times
@@ -110,11 +119,14 @@ K_BURN = b"sys:adm:burned"      # total burned by slashing
 K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end] (Unix seconds): genesis stake lock (written at genesis only)
 K_EXIT = b"sys:adm:exit"        # [epoch window, voting weight unbonded from the scheduled set in it] (V-085)
 K_CKEY = b"sys:adm:ckey:"       # + addr -> address of the consensus key it registered (V-094)
+K_HALT = b"sys:adm:halt"        # RC8 (W-1): [height, reason] once no member of the latest set is eligible
+K_LATE = b"sys:adm:late"        # RC8 (W-4): open commit records [[record h, target h, block id, [[v, key, w], ...]], ...]
 K_VKEYS = b"sys:adm:vkeys"      # LEGACY: the whole key-map history in one value (V-094)
 H_VKEYS = b"sys:adm:vkeys"      # history ring of key maps {addr: consensus key address}, beside the sets
 
 KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL = "transfer", "bond", "unbond", "unjail"
 KIND_SETKEY = "setkey"
+PRECOMMIT_STEP = evd.PRECOMMIT
 KINDS = (KIND_TRANSFER, KIND_BOND, KIND_UNBOND, KIND_UNJAIL, KIND_SETKEY)
 
 
@@ -136,7 +148,7 @@ class AdmissionParams:
     commit_every: int = 10      # every k-th block carries a commit record (1 = every block)
     commit_lag: int = 2         # it certifies the block this many heights earlier
     live_window: int = 100      # commit records per liveness window (per validator)
-    min_signed_bps: int = 1000  # must appear in at least this fraction of the window
+    min_signed_bps: int = 500   # must appear in at least this fraction of the window (RC8: 5 %, as the Cosmos Hub)
     downtime_bps: int = 0       # stake burned on jailing (default: none, only removal)
     jail_blocks: int = 600      # earliest unjail after this many blocks
     # V-104: the same periods in seconds of median time past; 0 = no time condition (module docstring)
@@ -147,6 +159,10 @@ class AdmissionParams:
     # offences correlate by when their evidence is INCLUDED, over a window derived from the evidence
     # window (correlation_window); there is no separate window parameter any more.
     corr_mult: int = 3              # total = min(1, max(base, corr_mult * S / T)) of the weight; 0 = base only
+    # RC8 (W-4): blocks after a commit record during which later blocks may still carry the precommits
+    # it left out; a miss counts only when that time is over. 0 = off (the library default, for tests;
+    # a network file always has it: network_params derives a missing value)
+    late_blocks: int = 0
 
     def validate(self):
         if self.epoch < 2: raise ValueError("epoch must be >= 2")
@@ -169,6 +185,12 @@ class AdmissionParams:
         for k in ("unbond_time", "evidence_max_age_time", "jail_time", "corr_mult"):
             if type(getattr(self, k)) is not int or getattr(self, k) < 0:
                 raise ValueError(f"{k} must be a whole number >= 0")
+        if type(self.late_blocks) is not int or not 0 <= self.late_blocks <= MAX_LATE_BLOCKS:
+            raise ValueError(f"late_blocks must be a whole number in 0..{MAX_LATE_BLOCKS}")
+        if self.late_blocks and late_slots(self) > MAX_LATE_SLOTS:
+            # the open records live in one state value: (records open at once) x (validators missing)
+            raise ValueError(f"late_blocks too long: (late_blocks // commit_every + 1) * max_validators "
+                             f"must be at most {MAX_LATE_SLOTS}")
         if self.evidence_max_age_time and self.unbond_time <= self.evidence_max_age_time:
             # V-104, the time form of the rule above. The release clock of an unbonded amount starts
             # at the time mark after the set change that stops it voting: no earlier than the mark of
@@ -196,6 +218,18 @@ RC7_CHAIN_REFUSED = ("this chain database was written by RC7 software (its param
                      "corr_window); the correlated double-sign penalty changed in RC8 and this software "
                      "cannot run that chain. Relaunch the network (docs/NODE.md, \"Upgrading: correlated "
                      "penalty by inclusion\")")
+# Added in RC8 (W-4, released with the halt of W-1 and the pro-rata entry cap of W-2): refused the same way.
+RC8_FIELDS = ("late_blocks",)
+
+MAX_LATE_BLOCKS = 1_000         # bounds the votes a node keeps for late precommits (proto.bft_net)
+MAX_LATE_SLOTS = 512            # bounds the open absences: the state value (about 100 bytes each) and the
+                                # late precommits one block may carry (about 7.5 KB each on the wire)
+LATE_RECORDS = 4                # a network file's default: absences stay open for 4 commit records
+
+def late_slots(p) -> int:
+    """Most absences open at once: records open at once times validators each can miss. Also the most
+    late precommits one block may carry (all open absences, so an honest proposer never falls behind)."""
+    return (p.late_blocks // p.commit_every + 1) * p.max_validators
 
 # V-104: a network file's time periods. Each may be stated (whole seconds, > 0); one left out (or 0) is derived
 # from its block count and the file's block_interval, rounded so that the derived values always meet
@@ -227,6 +261,12 @@ def network_params(admission: dict, block_interval) -> AdmissionParams:
         d[f] = max(1, -(-x.numerator // x.denominator) if rnd == "up" else x.numerator // x.denominator)
     if not admission.get("unbond_time") and d["unbond_time"] <= d["evidence_max_age_time"]:
         d["unbond_time"] = d["evidence_max_age_time"] + 1        # only with a block_interval below 1 s
+    if d.get("late_blocks", 0) != 0:                             # RC8 (W-4): stated, at least 1
+        if type(d["late_blocks"]) is not int or d["late_blocks"] < 1:
+            raise ValueError("admission.late_blocks must be a whole number of blocks, at least 1")
+    else:                    # left out (or 0): the next LATE_RECORDS commit records, as far as
+        ce, k = base.commit_every, MAX_LATE_SLOTS // base.max_validators       # MAX_LATE_SLOTS allows
+        d["late_blocks"] = min(MAX_LATE_BLOCKS, LATE_RECORDS * ce, (k - 1) * ce + ce - 1) if k else 0
     return AdmissionParams(**d).validate()
 
 
@@ -442,6 +482,25 @@ def is_jailed(state, addr) -> bool:
     return bool(until or tomb)          # `until` stays set until an UNJAIL tx clears it
 def _set_jail(state, addr, until, tomb, until_t=0):
     state._w(K_JAIL + addr.encode(), codec.encode([until, tomb, until_t] if until_t else [until, tomb]))
+
+def eligible(state, addr, p, cands=None) -> bool:
+    """A candidate that may be selected: in the candidate list, not jailed or tombstoned, and with at
+    least min_bond of stake. `cands`: the candidate list as a set, when the caller already read it."""
+    if addr not in (cands if cands is not None else set(candidates(state))): return False
+    return not is_jailed(state, addr) and state._get_acct(addr)["stake"] >= p.min_bond
+
+# ---- halted chain (RC8, W-1) ----
+# When no member of the most recently scheduled set is eligible any more (all tombstoned, jailed, unbonded
+# or below min_bond), the chain HALTS: the block that found it records [its height, the reason], and no
+# later block is valid (consensus_min.execute_block). Before, the old set kept voting with nothing at stake
+# (tombstoned keys cannot be punished again) and the next epoch admitted any min_bond candidate as the
+# whole set, past the entry cap. Halting is the honest outcome: the Cosmos SDK also stops when its set
+# empties. Only a coordinated release leaves it (docs/UPGRADES.md, "Emergencies").
+HALT_NO_ELIGIBLE = "no member of the validator set is eligible any more (tombstoned, jailed, unbonded or below min_bond)"
+
+def halted(state):
+    """[height of the halting block, reason] if the chain has halted, else None."""
+    return _get(state, K_HALT, None)
 
 # ---- genesis stake locks ----
 # A lock is part of the genesis and nothing else can create, change or remove one. It limits only
@@ -964,42 +1023,126 @@ def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set
                    sum(here.values()), done, 0]
             recs = _get(state, K_CORR, []) + [rec]
             state._w(K_CORR, codec.encode(sorted(recs, key=lambda x: (x[R_X], x[R_ADDR]))))
+    # liveness (V-030; RC8 W-4: absences stay open for late_blocks, and later blocks may close them)
+    late = getattr(blk, "late", None) or []
     target = commit_target(h, p)
-    if not target:
+    pend = _get(state, K_LATE, []) if p.late_blocks else []
+    if not (late or target or pend):
+        if blk.commit: raise AdmissionError("unexpected commit record")
+        state._w(K_BIDS, codec.encode((_get(state, K_BIDS, []) + [[h, bid]])[-p.commit_lag:]))
+        return out
+    live = liveness(state)
+    need = -(-p.live_window * p.min_signed_bps // 10_000)              # ceil
+    def tally(v, miss, w):
+        """One more record for v (a miss or not); jail it if it can no longer reach the minimum."""
+        seen, missed = live.get(v, [0, 0])
+        seen += 1; missed += miss
+        live.pop(v, None)
+        if missed > p.live_window - need:                # can no longer reach the minimum
+            burn_bonded(state, v, w * p.downtime_bps // 10_000, p)
+            now = bt.median_time_past(state)             # V-104: unjail also waits jail_time
+            _set_jail(state, v, h + p.jail_blocks, 0,
+                      now + p.jail_time if p.jail_time and now is not None else 0); out.add(v)
+        elif seen < p.live_window:
+            live[v] = [seen, missed]                     # a full window starts afresh
+    if late:                                             # 1. precommits earlier records left out
+        _check_late(reg, state, late, pend, p)
+        for m in late:
+            if not is_jailed(state, m["v"]): tally(m["v"], 0, 0)
+    if not target:                                       # 2. this block's own record
         if blk.commit: raise AdmissionError("unexpected commit record")
     else:
         want = next((b for x, b in _get(state, K_BIDS, []) if x == target), None)
-        vset = set_at(state, target)
-        signed = evd.check_commit(reg, blk.commit, target, want, vset, chain_id(state), keys_at(state, target))
-        old = liveness(state); new = {}
-        need = -(-p.live_window * p.min_signed_bps // 10_000)          # ceil
+        vset = set_at(state, target); keys = keys_at(state, target)
+        signed = evd.check_commit(reg, blk.commit, target, want, vset, chain_id(state), keys)
+        live = {v: c for v, c in live.items() if v in vset and not is_jailed(state, v)}   # the current set
+        absent = []
         for v in sorted(vset):
             if is_jailed(state, v): continue             # on its way out: nothing more to count
-            seen, missed = old.get(v, [0, 0])
-            seen += 1; missed += v not in signed
-            if missed > p.live_window - need:            # can no longer reach the minimum
-                burn_bonded(state, v, vset[v] * p.downtime_bps // 10_000, p)
-                now = bt.median_time_past(state)         # V-104: unjail also waits jail_time
-                _set_jail(state, v, h + p.jail_blocks, 0,
-                          now + p.jail_time if p.jail_time and now is not None else 0); out.add(v)
-            elif seen < p.live_window:
-                new[v] = [seen, missed]                  # a full window starts afresh
-        state._w(K_LIVE, codec.encode(new))
+            if v in signed: tally(v, 0, vset[v])
+            elif p.late_blocks: absent.append([v, keys.get(v, ""), vset[v]])
+            else: tally(v, 1, vset[v])
+        if absent: pend = pend + [[h, target, want, absent]]
+    if p.late_blocks:                                    # 3. records whose late time is over: misses
+        keep = []
+        for e in pend:
+            if e[0] + p.late_blocks > h:
+                if e[3]: keep.append(e)                  # (one whose absences were all filled closes)
+                continue
+            for v, _k, w in e[3]:
+                if not is_jailed(state, v): tally(v, 1, w)
+        enc = codec.encode(keep)
+        if state.t.get(K_LATE) != enc and (keep or state.t.get(K_LATE) is not None): state._w(K_LATE, enc)
+    state._w(K_LIVE, codec.encode(live))
     state._w(K_BIDS, codec.encode((_get(state, K_BIDS, []) + [[h, bid]])[-p.commit_lag:]))
     return out
 
 
+def late_pending(state) -> list:
+    """RC8 (W-4): the open commit records, oldest first: [[record height, target height, block id,
+    [[validator, consensus key address or "", weight], ...]], ...]: who is still counted absent."""
+    return _get(state, K_LATE, [])
+
+def _check_late(reg, state, late, pend, p):
+    """Raise unless every vote in `late` is a valid precommit for the block an open record certified,
+    by a validator that record still counts absent, with the key in force at that height; strictly
+    sorted by (height, validator), so none counts twice. Closes each absence it fills (in `pend`)."""
+    if not isinstance(late, list) or len(late) > late_slots(p):
+        raise AdmissionError("late precommits: not a list, or more than can be open at once")
+    by_t = {e[1]: e for e in pend}; prev = None; chain = chain_id(state)
+    for m in late:
+        if not isinstance(m, dict) or type(m.get("h")) is not int or not isinstance(m.get("v"), str):
+            raise AdmissionError("late precommit: wrong fields")
+        k = (m["h"], m["v"])
+        if prev is not None and k <= prev: raise AdmissionError("late precommits not strictly sorted")
+        prev = k
+        e = by_t.get(m["h"])
+        if e is None: raise AdmissionError(f"late precommit for height {m['h']}: no open commit record")
+        hit = next((x for x in e[3] if x[0] == m["v"]), None)
+        if hit is None: raise AdmissionError("late precommit of a validator that record does not count absent")
+        if m.get("s") != PRECOMMIT_STEP or m.get("b") != e[2]:
+            raise AdmissionError("late precommit for another step or block")
+        evd.check_vote(reg, m, chain, {hit[0]: hit[1]} if hit[1] else None)
+        e[3] = [x for x in e[3] if x[0] != m["v"]]
+
+
 # ---- set selection ----
+def _prorata(w0: dict, want: dict, budget: int) -> dict:
+    """RC8 (W-2): share `budget` among incumbents' wanted increases in proportion to their current
+    weight `w0` (water-filling: one that wants less than its share gets all it wants, and the rest is
+    shared again among the others). Integer shares are rounded down, and the pebbles left over go one
+    each to the smallest (then lowest address), so rounding never favours a large holder. Returns
+    {addr: increase}; each increase <= want, and the sum <= budget."""
+    inc = {}; want = {a: x for a, x in want.items() if x > 0}
+    while want and budget > 0:
+        tw = sum(w0[a] for a in want)
+        small = [a for a in sorted(want) if want[a] * tw <= budget * w0[a]]
+        if not small: break
+        for a in small:
+            inc[a] = want.pop(a); budget -= inc[a]
+    if want and budget > 0:              # everyone left wants more than its share
+        tw = sum(w0[a] for a in want)
+        for a in want: inc[a] = budget * w0[a] // tw
+        dust = budget - sum(inc[a] for a in want)          # < len(want); each want > its floor
+        for a in sorted(want, key=lambda a: (w0[a], a))[:dust]: inc[a] += 1
+    return {a: x for a, x in inc.items() if x > 0}
+
+
 def select(state, current: dict, p: AdmissionParams) -> dict:
-    """The deterministic set function. `current` is the set most recently scheduled.
+    """The deterministic set function. `current` is the set most recently scheduled ({} at genesis).
 
     V-103: an incumbent starts from min(stake, its weight in `current`): a fall in stake applies at
-    once, so weight never exceeds stake. Then every candidate is taken in rank order (stake
-    descending, then address): an incumbent's increase (stake - weight) is granted as far as the entry
-    cap allows, possibly in part; a newcomer enters whole if the cap allows. `came` is all weight that
-    entered in this transition, newcomers' and increases alike, and came * 3 < total holds after
-    every step, so it holds for the result. Members are ranked by stake, not weight: a member whose
-    increase waits is not displaced by a newcomer with less stake."""
+    once, so weight never exceeds stake. RC8 (W-2): the incumbents' increases (stake - weight) then
+    share the entry budget, the largest B with B * 3 < total + B, IN PROPORTION TO THEIR CURRENT
+    WEIGHT (_prorata). Before, increases were granted in rank order, so one large identity took the
+    whole budget every epoch while honest top-ups waited, and a minority of the stake could hold most
+    of the weight. Now increases cannot raise a holder's share of the weight while others still wait
+    (up to one pebble of rounding per member). Then newcomers, in rank order (stake descending, then
+    address), each whole if the cap still allows: `came` is all weight that entered, increases and
+    newcomers alike, and came * 3 < total holds for the result. Members are ranked by stake, not
+    weight: a member whose increase waits is not displaced by a newcomer with less stake.
+    Returns {} when `current` is not empty but none of its members is eligible: end_block halts the
+    chain then (W-1). Only genesis (`current` empty) takes the ranked set without a cap."""
     stake, ranked = {}, []
     for addr in candidates(state):
         if is_jailed(state, addr): continue
@@ -1007,20 +1150,19 @@ def select(state, current: dict, p: AdmissionParams) -> dict:
         if s >= p.min_bond: ranked.append((-s, addr)); stake[addr] = s
     ranked.sort()
     ranked = [addr for _ns, addr in ranked]
-    stay = [a for a in ranked if a in current][:p.max_validators]
-    if not stay:                     # no incumbent left: the cap cannot apply (documented)
+    if not current:                  # genesis: no incumbents, so no cap to apply
         return {a: stake[a] for a in ranked[:p.max_validators]}
+    stay = [a for a in ranked if a in current][:p.max_validators]
+    if not stay:                     # no eligible incumbent: never admit a set uncapped (W-1)
+        return {}
     out = {a: min(stake[a], current[a]) for a in stay}
-    rank = lambda x: (-stake[x], x)
-    inc = {}; came = 0; total = sum(out.values()); blocked = False
-    for a in ranked:                 # rank order
-        if a in out:                 # an incumbent: its increase, as far as the cap allows
-            want = stake[a] - out[a]
-            x = min(want, (total - 3 * came - 1) // 2)      # largest x with (came + x) * 3 < total + x
-            if x > 0:
-                out[a] += x; inc[a] = x; came += x; total += x
-            continue
-        if a in current or blocked: continue   # an incumbent beyond max_validators; or nobody can enter
+    base = sum(out.values())
+    inc = _prorata(dict(out), {a: stake[a] - out[a] for a in out}, (base - 1) // 2)
+    for a, x in inc.items(): out[a] += x
+    came = sum(inc.values()); total = base + came
+    rank = lambda x: (-stake[x], x); blocked = False
+    for a in ranked:                 # newcomers, in rank order
+        if a in out or a in current or blocked: continue   # incumbents; or nobody further can enter
         w = stake[a]
         if len(out) < p.max_validators:
             if (came + w) * 3 < total + w:
@@ -1029,7 +1171,7 @@ def select(state, current: dict, p: AdmissionParams) -> dict:
         # full: take the lowest-ranked member's place, if this newcomer outranks it and the cap holds
         low = max(out, key=rank)
         if rank(a) > rank(low):
-            blocked = True           # nobody further down outranks it either; increases still apply
+            blocked = True           # nobody further down outranks it either
             continue
         came_after = came - inc.get(low, 0) + w
         if came_after * 3 < total - out[low] + w:
@@ -1042,18 +1184,24 @@ def end_block(state, height: int, p: AdmissionParams, removed=()):
     """Run after a block's transactions and accountability: release matured unbonding, then schedule
     the next set at an epoch boundary, or at once if validators were `removed`. At most one entry per
     block, and the activation delay is constant, so effective heights are strictly increasing.
-    Deterministic in (state, height, params)."""
+    RC8 (W-1): at those blocks, if no member of the latest set is eligible any more, the chain halts
+    instead (see "halted chain"). Deterministic in (state, height, params)."""
     _record_mark(state, height, p)                               # V-104
     _settle_correlated(state, height, p)                         # V-107: before any release
     _queue_release(state, height, p)
     if height % p.epoch != 0 and not removed:
-        return
+        return                   # nobody became ineligible but by unbonding, which the exit limit
+                                 # keeps below a third of the latest set: someone eligible remains
     current = latest_set(state)
+    cands = set(candidates(state))
+    if not any(a not in removed and eligible(state, a, p, cands) for a in current):
+        state._w(K_HALT, codec.encode([height, HALT_NO_ELIGIBLE]))      # W-1: never hand over the
+        return                                                         # set, never vote on unbacked
     if height % p.epoch == 0:
         new = select(state, current, p)
     else:
         new = {a: w for a, w in current.items() if a not in removed}
-    if not new: return
+    if not new: return           # (unreachable: someone eligible remains)
     # keep every set (and key map) that evidence or a commit record can still refer to, plus anything
     # pending; one new entry per change, whatever the window (see "validator-set history" above)
     horizon = evidence_horizon(state, height, p)                 # V-104: blocks or time, the older

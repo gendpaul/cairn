@@ -181,6 +181,13 @@ class Node:
                              "periods and the correlated double-sign penalty; this software cannot run that chain. "
                              "Relaunch the network (docs/NODE.md, \"Upgrading: security periods in time, entry cap "
                              "and correlated penalty\")")
+        if params is not None and not all(k in params for k in adm.RC8_FIELDS):
+            # RC8: late precommits (W-4), the halt (W-1) and the pro-rata entry cap (W-2) are other rules
+            self.db.close()
+            raise ValueError("this chain database was written by older software, before late precommits, the "
+                             "halt without eligible validators and the pro-rata entry cap; this software cannot run "
+                             "that chain. Relaunch the network (docs/NODE.md, \"Upgrading: halt, pro-rata entry "
+                             "cap and late precommits\")")
         if adm.legacy_history(self.state):
             self.db.close()
             raise ValueError("this chain database was written by older software that stored the validator-set "
