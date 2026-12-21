@@ -105,6 +105,22 @@ shorten them:
 The epoch stays in blocks. It sets how often the validator set can change; it does not protect
 anything by lasting long.
 
+### Liveness
+
+Every `commit_every`-th block records who precommitted the block `commit_lag` heights earlier. A
+validator that appears in fewer than `min_signed_bps` (in 1/10,000) of its last `live_window`
+records is jailed. The code's default is 500 (5 %, the Cosmos Hub's value).
+
+A proposer chooses which precommits its record carries, so a validator missing from a record is
+not counted absent at once. For `late_blocks` blocks any later block may carry its precommit for
+that height, and it then counts as present. Only an absence still open after `late_blocks`
+counts as a miss. A file that leaves `late_blocks` out (or sets 0) gets the next 4 commit records
+(`4 × commit_every` blocks), as far as a limit allows: `(late_blocks // commit_every + 1) ×
+max_validators` may be at most 512, the number of absences that can be open at once (also the
+most late precommits one block may carry). For 103 to 512 validators the default is shorter; for
+more than 512 it is 0 (no late precommits). A stated value must be at least 1 and keep that
+limit.
+
 ### Double-sign penalty
 
 `double_sign_bps` (in 1/10,000) of the offender's voting weight at the infraction burns when the

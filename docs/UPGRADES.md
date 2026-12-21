@@ -100,6 +100,56 @@ exploit publicly.
 5. **Disclose.** Once most nodes have upgraded, publish what happened, the fix, and credit for
    the person who reported it. Bitcoin Core handles serious bugs the same way.
 
+### If the chain halts because no validator is eligible
+
+The chain halts on its own in one case: when no member of the validator set is eligible any more
+(every one tombstoned for double signing, jailed, unbonded, or below the minimum bond). Typical
+causes are a software defect that makes every validator double-sign, a validator run twice by a
+failover setup when one operator runs every validator, or the validators that did not double-sign
+withdrawing in the same epoch. Before release candidate 8 the old validators then kept voting
+with nothing at stake, and at the next epoch anyone who bonded the minimum became the whole
+validator set.
+
+**What happens, exactly:**
+
+- The check runs at every epoch boundary and in every block that removes validators (a jailing
+  or a tombstone). The block that finds no eligible member, at height X, is an ordinary block:
+  the set in force at X finalized it, as any other. Its state records the halt (`[X, reason]`), so
+  every node agrees on it.
+- **No block after X is valid**, whoever signs it. Validators stop proposing and voting at
+  height X + 1. The node log says `CHAIN HALTED at height X: ...` once, and `status` shows
+  `chain_halted` with the height and the reason. Nodes keep running and keep serving the blocks
+  up to X, so a node that was behind can still catch up to the halt.
+- What block X did stays done: the 5 % double-sign burn and the tombstones. The correlated part of
+  the double-sign penalty is never settled on this chain, because no later block runs.
+- Nothing inside the chain can restart it: no key, vote or transaction. That is deliberate.
+
+**How it is left: a coordinated release, decided in public.** There are two ways:
+
+1. **Relaunch from the halted state.** Every node holds the same final state at X. The release
+   publishes a new network file (a new network name and genesis message, so a new chain ID)
+   whose balances and stakes are those of the state at X, and whose validators are the operators
+   who agreed to run it. The decisions to publish with it: what happens to tombstoned and held
+   stake, and who validates. This is how test networks are restarted anyway. **Not built yet:** a
+   tool that writes a network file from a node's state at the halt; until it exists, this is
+   done by hand from the state, and checked by at least two people.
+2. **A chain-rule upgrade at X + 1.** The release adds a rule that applies only on this chain ID,
+   after this halting block: from X + 1 the validator set is one named in the release (keys and
+   weights agreed in public), and the halt is cleared. The chain then continues with the same ID
+   and history. **Not built yet:** the code for such a rule. It would be written for the case at
+   hand, as Bitcoin's 2010 fix was.
+
+Before a main network launches, test networks use the first way. A main network should prefer the
+second, which keeps its history, once the code for it exists.
+
+**Prevention.** Do not run a network with one validator, or with one operator running every
+validator. Never run two copies of one validator key. Keep each validator's signing log (the
+double-sign guard) on the machine that signs.
+
+Other chains: a Cosmos SDK chain also stops when its validator set becomes empty. Ethereum keeps
+slashed validators counted in its total and stops finalizing instead of handing over. Bitcoin has
+no validator set; its nearest case is a bug that needed a release to repair, as in 2010.
+
 ### What cannot be done
 
 **Finalized blocks cannot be undone.** Bitcoin's 2010 overflow bug was repaired by abandoning

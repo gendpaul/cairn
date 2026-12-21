@@ -79,7 +79,7 @@ class TestModelEquivalence(unittest.TestCase):
         first = adm.genesis_set(st, p, "cairn-dev", "model test")
         model = OldHistory(first, adm._set_keys(st, first))
         wraps = 0
-        for h in range(1, 400):
+        for h in range(1, 520):                                     # RC8: longer (fewer set changes without W-1)
             for _ in range(rnd.randint(0, 2)):                      # stake changes (incl. leaving the race)
                 a = rnd.choice(holders); acct = st._get_acct(a)
                 acct["stake"] = rnd.choice([0, rnd.randrange(p.min_bond, 5 * p.min_bond)]); st._put_acct(a, acct)
@@ -87,10 +87,16 @@ class TestModelEquivalence(unittest.TestCase):
                 a = rnd.choice(holders); st._w(adm.K_CKEY + a.encode(), codec.encode(rnd.choice(keys + [a])))
             cur = model.sched[-1][1]
             removed = set(rnd.sample(sorted(cur), 1)) if h % epoch and rnd.random() < 0.25 and len(cur) > 1 else set()
+            rest = sorted(a for a in cur if a not in removed)
+            if (h % epoch == 0 or removed) and not any(st._get_acct(a)["stake"] >= p.min_bond for a in rest):
+                # RC8 (W-1): no eligible member left would halt the chain; this test is about storage,
+                # so one member gets stake back and the history goes on (same random draws as before)
+                acct = st._get_acct(rest[0]); acct["stake"] = (1 + h % 4) * p.min_bond; st._put_acct(rest[0], acct)
             if h % epoch == 0 or removed:
                 new = adm.select(st, cur, p) if h % epoch == 0 else {a: w for a, w in cur.items() if a not in removed}
                 if new: model.end_block(new, adm._set_keys(st, new), h, p)
             adm.end_block(st, h, p, removed)
+            self.assertIsNone(adm.halted(st))
             self.assertEqual(adm.schedule(st), model.sched, f"seed {seed} h {h}")
             self.assertEqual(adm.key_schedule(st), model.ks, f"seed {seed} h {h}")
             self.assertEqual(adm.latest_set(st), model.sched[-1][1])

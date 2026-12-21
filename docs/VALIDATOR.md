@@ -142,9 +142,17 @@ follow the voting weight.
 ### Liveness
 
 Some blocks carry a record of which validators signed an earlier block. Over a window of
-these records, each validator must appear in a minimum share of them (by default 10 % of the
+these records, each validator must appear in a minimum share of them (by default 5 % of the
 last 100 records). A validator below that is **jailed**: removed from the set. By default no
-stake is burned for downtime. After the jail period (600 blocks by default, and on networks
+stake is burned for downtime.
+
+The proposer of a record chooses which signatures it carries, and could leave yours out. So a
+missing signature is not counted at once: for `late_blocks` blocks any later block may carry it,
+and other validators' nodes add it when they propose (they received it when you sent it). Only a
+signature still missing after that counts as a miss. Your node does not have to do anything for
+this; it only has to be online and signing. A proposer that left you out of every record and
+also stopped every block that would add you back needs a third or more of the voting weight
+and slows the chain visibly; with a 5 % minimum it must keep that up for 95 % of the window. After the jail period (600 blocks by default, and on networks
 with a `jail_time`, also that many seconds of chain time) send:
 
 ```sh
@@ -237,7 +245,9 @@ python -m proto.wallet unbond my-wallet.json ~/cairn-validator <amount> <fee>
   from which height. Stake you bonded above your current voting weight is not counted. In
   a small set this can mean leaving over several epochs: the last validator can never
   withdraw everything, and in a set of three equal validators none can leave fully until
-  others join. This keeps the set from being emptied or swapped out at once.
+  others join. This keeps unbonding from emptying the set at once. It does not stop the set
+  changing in other ways: validators jailed or tombstoned, or replaced by larger newcomers in a
+  full set, leave without counting.
 - Unbonded CRN returns to your balance after the unbonding delay: `unbond_delay` blocks (300
   by default) and, on networks with an `unbond_time`, that many seconds of chain time counted
   from the set change that stops it voting. Both must pass, so faster blocks cannot shorten it.
@@ -257,7 +267,8 @@ its network file; `stake` shows the ones in force.
 | `min_bond` | 1,000 CRN (100,000,000,000 pebbles) |
 | `max_validators` | 100 |
 | `epoch` / `delay` | 100 / 2 blocks |
-| `live_window` / `min_signed_bps` | 100 records / 10 % |
+| `live_window` / `min_signed_bps` | 100 records / 5 % |
+| `late_blocks` | 0 in the code (for tests). A network file always has it: left out, the next 4 commit records ([Network files](NETWORK_FILE.md#liveness)) |
 | `jail_blocks` | 600 |
 | `downtime_bps` | 0 (no burn) |
 | `double_sign_bps` | 500 (5 %) |

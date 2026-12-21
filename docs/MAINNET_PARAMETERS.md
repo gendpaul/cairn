@@ -27,14 +27,15 @@ bond of 1,000 CRN is already the owner's decision.
     "commit_every": 10,
     "commit_lag": 2,
     "live_window": 720,
-    "min_signed_bps": 5000,
+    "min_signed_bps": 500,
     "downtime_bps": 0,
     "jail_blocks": 720,
     "unbond_time": 1814400,
     "evidence_max_age_time": 1810800,
     "jail_time": 3600,
     "corr_mult": 3,
-    "corr_window": 17280
+    "corr_window": 17280,
+    "late_blocks": 40
   }
 }
 ```
@@ -57,7 +58,8 @@ refuses (below) with them.
 | `double_sign_bps` | 500 | 5 % | Burned from the offender's weight at the infraction; the key is also tombstoned for good. |
 | `commit_every` / `commit_lag` | 10 / 2 | every 50 s | One block in ten records who signed the block two heights earlier. |
 | `live_window` | 720 records | 7,200 blocks, 10 hours | The liveness window. Long enough that a restart, an upgrade or a short outage is never punished. |
-| `min_signed_bps` | 5,000 | 50 % | A validator missing more than half the window (about 5 hours down) is jailed. That frees its weight before dead validators approach the third that would stop the chain. |
+| `min_signed_bps` | 500 | 5 % | Owner's decision (RC8), the Cosmos Hub's value. A validator absent from more than 95 % of a window is jailed: after 9.5 to 19 hours down, depending on where in its window the outage starts. RC7 proposed 50 %; a coalition proposing more than half of the records could then leave online validators' precommits out until they were jailed (review finding W-4). Now it would have to keep them out of more than 95 % of the records, and late precommits (next row) take even that away from it unless it also stops every honest block. The cost: a dead validator keeps its weight longer before it is removed (with 50 %: 5 to 10 hours). |
+| `late_blocks` | 40 | 200 s, 4 records | A validator missing from a commit record counts as absent only if no block in the next 40 carries its precommit for that height (RC8). Honest proposers add the precommits they hold. Also what a network file gets if it leaves the field out. |
 | `downtime_bps` | 0 | | Downtime burns nothing; the validator only leaves the set. A Bitcoin miner that goes offline loses nothing but the blocks it does not find. |
 | `jail_blocks` | 720 | 1 hour | Earliest `unjail` after a downtime jailing. |
 | `unbond_time` | 1,814,400 s | 21 days | The unbonding delay in time. Stake comes back when both 362,880 blocks and 21 days of median time past have passed, so faster blocks cannot shorten it. The days count from the set change that stops the stake voting, so at 5 s blocks the release comes up to an hour after the block count. |

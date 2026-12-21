@@ -108,8 +108,11 @@ also shows the account (`validator_account`), the key the chain has registered f
 (`registered_key`), the key that signs at the next height (`key_in_force`), and whether the
 registered key is this node's (`key_matches`). It also shows `latest_block` (the newest
 finalized block it holds, as `HEIGHT:BLOCKID`), the checkpoints in force, the newest one the
-node has passed, and the weak-subjectivity check (below). The node updates `status.json` in its
-folder every 5 seconds.
+node has passed, and the weak-subjectivity check (below). `halted` names a reason if this node
+stopped itself (for example its disk is full); `chain_halted` shows the height and the reason if
+the chain itself has halted because no validator is eligible any more (see "If the chain halts"
+in [Upgrades and emergencies](UPGRADES.md#if-the-chain-halts-because-no-validator-is-eligible)).
+The node updates `status.json` in its folder every 5 seconds.
 
 ## Block times
 
@@ -709,6 +712,43 @@ What to do:
 - Old and new nodes cannot follow the same chain: the rules for releasing stake, accepting
   evidence, choosing the set and burning differ, so their states would split.
 - No transaction, vote or block format changed.
+
+## Upgrading: halt, pro-rata entry cap and late precommits
+
+Three consensus changes (release candidate 8, review findings W-1, W-2 and W-4), released
+together. All validators of a network upgrade together, and every network relaunches.
+
+**The chain halts when no validator is eligible (W-1).** At an epoch boundary, or in a block that
+removes validators, if no member of the latest set is eligible any more (tombstoned, jailed,
+unbonded or below `min_bond`), that block records a halt and no later block is valid. Before, the
+old set kept voting with nothing at stake, and the next epoch made any account with `min_bond` the
+whole set, past the entry cap. Validators stop signing at the halt; `status` shows
+`chain_halted`. Only a coordinated release restarts the chain
+([Upgrades and emergencies](UPGRADES.md#if-the-chain-halts-because-no-validator-is-eligible)).
+
+**Increases share the entry cap by weight (W-2).** Sitting validators' increases now share the
+room under the entry cap in proportion to their current voting weight, before newcomers. Before,
+they were granted largest stake first, so one large holder took the whole room each epoch and a
+minority of the stake could hold most of the weight. The entry cap itself (entering weight below
+a third of the new total) and "weight never above stake" are unchanged.
+
+**Late precommits and a 5 % minimum (W-4).** A validator left out of a commit record is no longer
+counted absent at once. For `late_blocks` blocks any later block may carry its precommit for
+that height, in a new block field, `late`, and it then counts as present. Validators add the
+precommits they hold when they propose. The code's default `min_signed_bps` is now 500 (5 %);
+the main-network proposal uses it too.
+
+What changed for operators:
+
+- Blocks may carry the new field `late` (covered by the block ID; left out when empty, so other
+  blocks are encoded as before). A node from before this change cannot read a block that has it.
+- New network-file parameter `late_blocks`. A file that leaves it out gets the next 4 commit
+  records ([Network files](NETWORK_FILE.md#liveness)). A file that leaves out `min_signed_bps`
+  now gets 5 % instead of 10 %. Both enter the starting state, so **the same network file gives a
+  different chain ID**: compute it again with `network-id` and publish the new file and ID.
+- Start every node from a fresh directory. The new software refuses to open a chain database
+  made by older software, with a message that names this section.
+- Transactions and votes are unchanged.
 
 ## What a node does not do yet
 

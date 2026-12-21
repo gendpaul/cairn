@@ -12,14 +12,17 @@ The chain is driven at the level of proto.consensus_min.execute_block steps 2-5,
      through evidence.check_commit / check_evidence; only evidence.check_vote is replaced, by a
      check that the vote names the signing key the chain must expect at that height)
   -> proto.admission.end_block -> blocktime.record_time.
-A block is produced only if validators holding more than 2/3 of the set in force are online; a
-proposer that belongs to the attacker may leave honest precommits out of its commit record.
+A block is produced only if validators holding more than 2/3 of the set in force are online, and
+never after the chain halted (RC8, W-1: consensus_min.execute_block refuses every later block); a
+proposer that belongs to the attacker may leave honest precommits out of its commit record, and an
+honest proposer adds the precommits it holds that open records still count absent (RC8, W-4: the
+block's `late` field; honest nodes hold every precommit gossiped while the validator was online).
 
 Parts:
   Chain              the driver and the invariant checker (every block, every height)
   TestScenarios      deterministic multi-epoch scenarios (combined mechanisms)
   TestTakeoverSpeed  how fast a stake-rich attacker's share of the voting weight can grow
-  TestFindings       W-* findings of the review, each @unittest.expectedFailure (see REPORT)
+  TestFindings       W-* findings of the review (expected failures on RC7; pass with the RC8 fixes)
   VsetMachine        hypothesis RuleBasedStateMachine over all mechanisms at once
   explore()          bounded exhaustive explorer (python -m proto.test_vset_transitions explore)
 
@@ -89,7 +92,7 @@ class Chain:
         self.violations = []; self.frozen = {}; self.jailed_at = {}
         self.exit_used = {}
         self.signed = {}                 # height -> validators that precommitted it (online then)
-        self.halted = 0                  # blocks that could not be produced (no 2/3 online)
+        self.halted = 0                  # blocks that could not be produced (no 2/3 online, or chain halted)
         self.transitions = []            # [eff, kind, old set, new set]
         self.tx_log = []                 # (height, kind, addr, amount, error or None)
         self.w1_seen = False             # W-1 precondition reached (see TestFindings)
@@ -163,10 +166,23 @@ class Chain:
                 if (sum(vs[x] for x in signers) - vs[v]) * 3 > 2 * tot: signers.discard(v)
         return [vote(t, v, km.get(v, v), f"b{t}") for v in sorted(signers)]
 
+    def _late(self, h, proposer):
+        """RC8 (W-4): an honest proposer adds the precommits that open commit records still count
+        absent, for every validator that did precommit (it holds them from gossip). A censoring
+        attacker proposer adds none."""
+        if not self.p.late_blocks or (self.censor and proposer in self.attacker): return []
+        out = []
+        for _rh, t, b, absent in adm.late_pending(self.st):
+            km = self.key_model_at(t)
+            out += [vote(t, v, km.get(v, v), b) for v, _k, _w in absent if v in self.signed.get(t, ())]
+        return sorted(out, key=lambda m: (m["h"], m["v"]))
+
     def step(self, dt=None):
         """Produce the next block if > 2/3 of the set in force is online. Returns True if produced."""
         p, st = self.p, self.st
         h = self.h + 1
+        if adm.halted(st) is not None:                         # RC8 (W-1): no block after the halt
+            self.halted += 1; return False
         vs = self.set_at(h); tot = sum(vs.values())
         if sum(w for v, w in vs.items() if v not in self.offline) * 3 <= 2 * tot:
             self.halted += 1; return False
@@ -189,21 +205,28 @@ class Chain:
                     evs.append(e); seen.add(e["a"]["v"])
             self.ev = [e for e in self.ev if e not in evs and adm.evidence_error(None, st, e, h + 1, p) is None
                        and e["a"]["v"] not in seen]
-            blk = SimpleNamespace(height=h, evidence=evs, commit=self._commit_record(h, proposer))
+            blk = SimpleNamespace(height=h, evidence=evs, commit=self._commit_record(h, proposer),
+                                  late=self._late(h, proposer))
             prev = adm.latest_set(st)
             removed = adm.process_accountability(None, st, blk, f"b{h}", p)
-        if prev and all(adm.is_jailed(st, v) or st.stake(v) < p.min_bond or v not in adm.candidates(st) for v in prev):
+        nobody = bool(prev) and all(adm.is_jailed(st, v) or st.stake(v) < p.min_bond or v not in adm.candidates(st)
+                                    for v in prev)
+        if nobody:
             self.w1_seen = True               # W-1 precondition: no member of the latest set can stay
         sel = adm.select(st, prev, p) if h % p.epoch == 0 else None
         adm.end_block(st, h, p, removed)
+        # INV H1 (RC8, W-1): the chain halts exactly when a set change finds no eligible member
+        if (h % p.epoch == 0 or removed) and nobody != (adm.halted(st) is not None):
+            self.fail("HALT" if nobody else "HALT_WITH_ELIGIBLE", {"prev": prev, "removed": sorted(removed)})
         self.t += self.dt if dt is None else dt
         bt.record_time(st, max(self.t, bt.median_time_past(st) + 1))
         self.h = h
         self.signed[h] = {v for v in vs if v not in self.offline}
         self.signed.pop(h - 64, None)
         # model of the consensus keys: refreshed where end_block refreshes them (boundary with a
-        # non-empty selection, or a removal that leaves someone)
-        if (h % p.epoch == 0 and sel) or (h % p.epoch and removed and any(v not in removed for v in prev)):
+        # non-empty selection, or a removal that leaves someone; RC8: never in the block that halts)
+        if adm.halted(st) is None and ((h % p.epoch == 0 and sel)
+                                       or (h % p.epoch and removed and any(v not in removed for v in prev))):
             new = adm.latest_set(st)
             self.kmodel.append((h + p.delay, {v: self.reg[v] for v in new if self.reg.get(v, v) != v}))
         for a in self.accts:
@@ -216,9 +239,10 @@ class Chain:
         for _ in range(n): self.step(dt)
 
     def to_boundary(self, extra=0):
-        """Step to just after the next epoch boundary, then `extra` blocks (delay+1 puts the new set in force)."""
+        """Step to just after the next epoch boundary, then `extra` blocks (delay+1 puts the new set in force).
+        Stops early on a halted chain (nothing can be produced any more)."""
         self.step()
-        while self.h % self.p.epoch: self.step()
+        while self.h % self.p.epoch and adm.halted(self.st) is None: self.step()
         self.run(extra)
 
     # ------------------------------------------------------------------ invariants
@@ -264,9 +288,10 @@ class Chain:
             if not (set(new) < set(prev) and all(prev[a] == w for a, w in new.items())):
                 self.fail("REMOVAL_CHANGED_WEIGHTS", (prev, new))
             self.transitions.append([h + p.delay, "removal", dict(prev), dict(new)])
-        # INV J1: nobody jailed or tombstoned stays in the set beyond the activation delay
+        # INV J1: nobody jailed or tombstoned stays in the set beyond the activation delay, at any
+        # height that can still have a block (RC8: after a halt none can)
         nxt = self.set_at(h + 1)
-        for v in nxt:
+        for v in (nxt if adm.halted(st) is None else ()):
             j = self.jailed_at.get(v)
             if j is not None and j + p.delay <= h + 1:
                 self.fail("JAILED_IN_SET", {"v": v, "jailed_at": j, "height": h + 1,
@@ -456,8 +481,7 @@ class TestScenarios(unittest.TestCase):
             elif r < 0.30: c.offline.clear()
             elif r < 0.31 and c.h > 2: c.double_sign(a, c.h - rnd.randrange(1, 3))
             c.step()
-        known = {"JAILED_IN_SET", "ENTRY_CAP_NO_INCUMBENT"}             # W-1 (see TestFindings)
-        self.assertEqual([v for v in c.violations if v[0] not in known], [])
+        self.assertEqual(c.violations, [])                              # RC8: W-1 no longer excused
 
 
 # =========================================================================== takeover speed
@@ -573,15 +597,14 @@ class TestLivenessLimits(unittest.TestCase):
 
 # =========================================================================== findings (expected failures)
 class TestFindings(unittest.TestCase):
-    @unittest.expectedFailure
     def test_W1_tombstoned_whole_set_keeps_voting_then_uncapped_takeover(self):
         """W-1. Every member of the set double-signs (shared software defect, or a sole validator's
-        failover running two signers). end_block refuses the removal (it would empty the set), so the
-        tombstoned validators keep voting: further double-signs by them are refused as 'already
-        tombstoned' (nothing at stake), the correlated penalty burns 100 % of their stake while their
-        weight stays, and at the next boundary select() has no incumbent and admits ANY candidate with
-        min_bond, uncapped, as the whole set. Invariants J1 (tombstoned out after delay), W1 (weight
-        backed by stake) and E1 (entry cap) all fail."""
+        failover running two signers). On RC7 end_block refused the removal (it would empty the set), so
+        the tombstoned validators kept voting with nothing at stake, and at the next boundary select()
+        had no incumbent and admitted ANY candidate with min_bond, uncapped, as the whole set (J1, W1
+        and E1 failed). RC8 (owner decision 4): the block that tombstones the last eligible member HALTS
+        the chain; no later block is valid, so the tombstoned keys decide nothing more and nobody is
+        admitted."""
         p = params(delay=1, corr_window=2, evidence_max_age=3, unbond_delay=6 + 1 + 3 + 1)
         g = honest(2, 10**6) + [(addr("cheap"), 10**9, 0)]
         H = [a for a, _b, _s in g[:2]]; cheap = addr("cheap")
@@ -590,21 +613,24 @@ class TestFindings(unittest.TestCase):
         for v in H: c.double_sign(v, 2)                             # both, same height
         c.step()                                                    # evidence included: both tombstoned
         self.assertTrue(all(adm.jail_info(c.st, v)[1] for v in H))
+        self.assertEqual(adm.halted(c.st), [c.h, adm.HALT_NO_ELIGIBLE])   # RC8: halted at that block
+        halt_h = c.h
         c.bond(cheap, p.min_bond)                                   # 100 pebbles vs 2,000,000
         c.to_boundary(p.delay + 1)
         codes = {v[0] for v in c.violations}
         print("\n  W-1 violations:", sorted(codes), "| set now:",
               {a[:14]: w for a, w in c.set_at(c.h + 1).items()}, "| H0 stake:", c.stake(H[0]))
+        self.assertEqual(c.h, halt_h, "no block after the halt")
+        self.assertNotIn(cheap, adm.latest_set(c.st), "nobody is admitted uncapped")
         self.assertEqual(c.violations, [])
 
-    @unittest.expectedFailure
     def test_W1b_two_thirds_double_sign_while_the_rest_unbonds_leaves_an_unstaked_set(self):
         """W-1, second route (found by the state machine): the members that did NOT double-sign unbond
         everything in the same block, which the exit limit allows because it is measured against the
-        latest set while the offenders are still in it (transactions run before evidence). The removal
-        then leaves a set of validators with no stake; after the unbonding delay their queue is
-        released and they keep voting with nothing at stake (W1), and the next boundary has no
-        eligible incumbent (uncapped entry, E1)."""
+        latest set while the offenders are still in it (transactions run before evidence). On RC7 the
+        removal then left a set of validators with no stake, which kept voting after its queue was
+        released (W1), and the next boundary had no eligible incumbent (uncapped entry, E1). RC8: the
+        removal finds no eligible member left and halts the chain in that block."""
         p = params(delay=1)
         g = [(addr("A"), 10**6, 100), (addr("B"), 10**6, 300), (addr("C"), 10**6, 300)]
         A, B, C = addr("A"), addr("B"), addr("C")
@@ -613,27 +639,27 @@ class TestFindings(unittest.TestCase):
         c.unbond(A, 100)                                            # 100 of 700: below a third
         c.double_sign(B, c.h); c.double_sign(C, c.h)
         c.step()
+        self.assertEqual(adm.halted(c.st), [c.h, adm.HALT_NO_ELIGIBLE])
+        self.assertEqual((c.stake(A), c.unb(A)), (0, 100), "A's weight is still backed by its queue")
         c.run(p.unbond_delay + 2 * p.epoch)
         s = c.set_at(c.h + 1)
         print("\n  W-1b: set", {a[:12]: w for a, w in s.items()}, "| A stake", c.stake(A), "queue", c.unb(A),
               "| violations", sorted({v[0] for v in c.violations}))
         self.assertEqual(c.violations, [])
 
-    @unittest.expectedFailure
     def test_W2_cap_order_lets_a_minority_of_stake_hold_two_thirds_of_weight(self):
         """W-2. The entry cap is granted in rank order (stake descending). An attacker with ONE large
         identity outranks every honest validator, so its increase takes the whole cap each epoch while
         honest top-ups wait. With 28 % of the eligible bonded stake it holds more than 1/3, then more
         than 2/3, of the voting weight. Intended invariant (WHITEPAPER 'safe while less than one third
         of the bonded stake' ...): a coalition's share of voting weight never exceeds 1/3 (2/3) while its
-        share of eligible bonded stake is below 1/3."""
+        share of eligible bonded stake is below 1/3. RC8: increases share the cap pro rata to weight."""
         out, c = takeover(9, n_honest=20, honest_stake=1000, honest_topup=49_000, topup_at=1, budget=410_000)
         print("\n  W-2 attacker share (weight, bonded stake) per transition:",
               [(round(a, 3), round(s, 3)) for a, s in out])
         for a, s in out:
             if s < 1 / 3: self.assertLess(a, 1 / 3, out)
 
-    @unittest.expectedFailure
     def test_W4_censoring_proposers_jail_online_honest_validators(self):
         """W-4. The proposer chooses which precommits its commit record carries (any subset above 2/3).
         A coalition proposing more than (1 - min_signed) of the records (stake-weighted proposer: more
@@ -641,9 +667,11 @@ class TestFindings(unittest.TestCase):
         online honest validators, up to just under a third of the weight, until they are jailed for
         'downtime'. Their weight leaves without any limit, so 55 % of the weight becomes more than 2/3
         within one liveness window, with no further stake. Intended invariant J2: a validator whose
-        precommits reached every proposer is never jailed."""
+        precommits reached every proposer is never jailed. RC8: absences stay open for late_blocks and
+        honest proposers add the precommits left out (here with RC7's 50 % minimum, so this checks the
+        late precommits alone; the 5 % minimum is checked separately below)."""
         p = params(epoch=60, unbond_delay=60 + 2 + 6, live_window=10, min_signed_bps=5000, commit_every=1,
-                   commit_lag=1, max_validators=12, max_candidates=14)
+                   commit_lag=1, max_validators=12, max_candidates=14, late_blocks=4)
         X = addr("X-censor")
         g = [(X, 10**9, 5500)] + honest(9, 500)
         H = [a for a, _b, _s in g[1:]]
@@ -654,6 +682,365 @@ class TestFindings(unittest.TestCase):
         jailed = [a for a in H if adm.is_jailed(c.st, a)]
         print(f"\n  W-4: attacker share {a0:.3f} -> {c.alpha():.3f}; online honest validators jailed: {len(jailed)} of {len(H)}")
         self.assertEqual(jailed, [], "online honest validators were jailed")
+
+
+# =========================================================================== RC8 fixes
+class TestRC8Halt(unittest.TestCase):
+    """W-1 / S-5 (owner decision 4): when no member of the latest set is eligible any more, the chain
+    halts in that block; no later block is valid and nobody is admitted."""
+
+    def test_halt_at_an_epoch_boundary(self):
+        p = params(delay=1)
+        g = honest(1, 1000) + [(addr("N"), 10**9, 0)]
+        c = Chain(p, g); H0, N = g[0][0], addr("N")
+        c.run(p.epoch - 1)
+        c.bond(N, 100); c.double_sign(H0, c.h)
+        c.step()                                                    # the boundary block: evidence + bond
+        self.assertEqual(c.h % p.epoch, 0)
+        self.assertEqual(adm.halted(c.st), [c.h, adm.HALT_NO_ELIGIBLE])
+        self.assertNotIn(N, adm.latest_set(c.st))
+        self.assertFalse(c.step())
+        self.assertEqual(c.violations, [])
+
+    def test_no_halt_while_one_eligible_member_remains(self):
+        p = params(delay=1)
+        g = honest(3, 1000); H = [a for a, _b, _s in g]
+        c = Chain(p, g)
+        c.run(2); c.double_sign(H[1], c.h); c.double_sign(H[2], c.h); c.step()
+        self.assertIsNone(adm.halted(c.st))
+        self.assertEqual(adm.latest_set(c.st), {H[0]: 1000})
+        c.run(3 * p.epoch)
+        self.assertEqual(c.set_at(c.h + 1), {H[0]: 1000})
+        self.assertEqual(c.violations, [])
+
+    def test_select_is_uncapped_only_at_genesis(self):
+        p = params()
+        g = honest(2, 1000) + [(addr("N"), 10**9, 500)]
+        c = Chain(p, g)
+        st = overlay(c.st); cur = {a: w for a, w in adm.latest_set(c.st).items() if a != addr("N")}
+        self.assertEqual(len(adm.select(st, {}, p)), 3)            # genesis: the ranked set
+        for a in cur: adm._set_jail(st, a, 0, 1)                    # every incumbent tombstoned
+        self.assertEqual(adm.select(st, cur, p), {})               # never the newcomer, uncapped
+        self.assertEqual(len(adm.select(st, {}, p)), 1)
+
+    def test_execute_block_refuses_after_the_halt(self):
+        from .consensus_min import execute_block, Block
+        p = params(delay=1)
+        g = honest(1, 1000)
+        c = Chain(p, g); c.run(2); c.double_sign(g[0][0], c.h); c.step()
+        blk = Block(c.h + 1, b"", g[0][0], 0, time=c.t + 5)
+        with self.assertRaises(ValueError) as cm:
+            execute_block(None, overlay(c.st), blk, {g[0][0]}, None, p)
+        self.assertIn(f"chain halted at height {c.h}", str(cm.exception))
+
+
+class TestRC8ProRata(unittest.TestCase):
+    """W-2: incumbents' increases share the entry budget in proportion to their current weight."""
+
+    def test_shares_with_water_filling_and_dust_to_the_smallest(self):
+        inc = adm._prorata({"a": 300, "b": 100, "c": 100}, {"a": 10**6, "b": 10, "c": 10**6}, 100)
+        self.assertEqual(inc, {"a": 67, "b": 10, "c": 23})        # b: all it wants; a, c: 3:1 of 90
+        self.assertEqual(adm._prorata({"a": 5}, {"a": 3}, 100), {"a": 3})
+        self.assertEqual(adm._prorata({"a": 5, "b": 5}, {"a": 0, "b": 0}, 100), {})
+
+    def test_properties(self):
+        import random
+        rnd = random.Random(7)
+        for _ in range(3000):
+            n = rnd.randint(1, 8)
+            w0 = {f"v{i}": rnd.choice([1, 2, 3, 7, 100, 1000, 10**6]) for i in range(n)}
+            want = {a: rnd.choice([0, 1, 5, 50, 10**4, 10**9]) for a in w0}
+            budget = rnd.choice([0, 1, 3, 10, 999, 10**5, 10**8])
+            inc = adm._prorata(dict(w0), dict(want), budget)
+            self.assertLessEqual(sum(inc.values()), budget)
+            for a, x in inc.items(): self.assertTrue(0 < x <= want[a])
+            if sum(inc.values()) < budget:                          # budget left: everyone satisfied
+                self.assertEqual({a: x for a, x in want.items() if x}, inc)
+            if all(want[a] * sum(w0.values()) > budget * w0[a] for a in w0) and budget:
+                # everyone wants more than its share: the (first) largest holder's share does not rise
+                big = max(w0, key=lambda a: (w0[a], [-ord(ch) for ch in a]))
+                if sum(1 for a in w0 if w0[a] == w0[big]) == 1:
+                    W0 = sum(w0.values())
+                    self.assertLessEqual((w0[big] + inc.get(big, 0)) * W0, w0[big] * (W0 + sum(inc.values())))
+
+    def test_honest_top_ups_keep_pace(self):
+        """The W-2 scenario with the real select: the attacker's weight share stays at its entry share
+        (below a third) while the honest validators top up."""
+        out, c = takeover(9, n_honest=20, honest_stake=1000, honest_topup=49_000, topup_at=1, budget=410_000)
+        a = [x for x, _s in out]
+        print("\n  W-2 (RC8 select) attacker share per transition:", [round(x, 4) for x in a])
+        self.assertTrue(all(x <= a[0] for x in a), a)
+        self.assertEqual(c.violations, [])
+
+    def test_residual_honest_stake_arriving_only_as_newcomers(self):
+        """Residual (recorded in the report): an incumbent's increase still takes the budget that no
+        other INCUMBENT wants, before newcomers. If honest new stake arrives only as newcomers, an
+        attacker incumbent grows at the unopposed rate limit T1 (alpha' < (1 + 2 alpha)/3), not at its
+        stake share. The defence is the incumbents' own top-ups (test above)."""
+        p = params(epoch=4, delay=1, max_validators=40, max_candidates=80, commit_every=10**6, unbond_delay=4 + 1 + 6 + 1)
+        X = addr("X"); NH = [addr(f"NH{i}") for i in range(20)]
+        g = honest(10, 1000, bal=10**15) + [(X, 10**15, 0)] + [(a, 10**15, 0) for a in NH]
+        c = Chain(p, g, attacker=[X])
+        c.bond(X, 4999); c.to_boundary(p.delay)
+        c.bond(X, 410_000)
+        for a in NH: c.bond(a, 49_000)
+        shares = []; bound = c.alpha(c.h + 1)
+        for _ in range(5):
+            c.to_boundary(p.delay); x = c.alpha(c.h + 1)
+            bound = (1 + 2 * bound) / 3; self.assertLess(x, bound + 1e-9)
+            shares.append(round(x, 3))
+        print("\n  residual: attacker incumbent vs honest newcomers, share per transition:", shares)
+        self.assertEqual(c.violations, [])
+
+
+class TestRC8LatePrecommits(unittest.TestCase):
+    """W-4 (owner decision 2): min_signed_bps 500, and later blocks may carry precommits a proposer
+    left out of its commit record (block field `late`)."""
+
+    def _censor(self, attacker_stake, **kw):
+        d = dict(epoch=60, unbond_delay=60 + 2 + 6, live_window=10, commit_every=1, commit_lag=1,
+                 max_validators=12, max_candidates=14)
+        d.update(kw)
+        p = params(**d)
+        X = addr("X-censor")
+        g = [(X, 10**9, attacker_stake)] + honest(9, 500)
+        c = Chain(p, g, attacker=[X]); c.censor = True
+        c.run(3 * p.live_window + p.late_blocks + p.delay + 2)
+        return c, [a for a, _b, _s in g[1:] if adm.is_jailed(c.st, a)]
+
+    def test_five_percent_minimum_alone_stops_a_majority_censor(self):
+        c, jailed = self._censor(5500, min_signed_bps=500)        # 55 %, no late precommits
+        self.assertEqual(jailed, []); self.assertEqual(c.violations, [])
+
+    def test_late_precommits_stop_a_censor_below_two_thirds(self):
+        for stake in (5500, 8500):                                  # 55 % and 65 % of the weight
+            c, jailed = self._censor(stake, min_signed_bps=9000, late_blocks=4)
+            self.assertEqual(jailed, [], stake); self.assertEqual(c.violations, [])
+
+    def test_without_both_the_censor_wins(self):
+        """Control: RC7's rule (50 %, no late precommits) still lets the 55 % censor jail."""
+        c, jailed = self._censor(5500, min_signed_bps=5000)
+        self.assertGreater(len(jailed), 0)
+
+    def test_a_validator_really_offline_is_still_jailed(self):
+        p = params(epoch=60, unbond_delay=60 + 2 + 6, live_window=6, min_signed_bps=500, late_blocks=3)
+        g = honest(6); H = [a for a, _b, _s in g]
+        c = Chain(p, g)
+        c.offline.add(H[5])
+        while not adm.is_jailed(c.st, H[5]): self.assertTrue(c.step())
+        # it missed all 6 records of its window; each miss counted late_blocks after its record
+        self.assertGreaterEqual(c.h, p.live_window * p.commit_every + p.late_blocks)
+        self.assertEqual([a for a in H[:5] if adm.is_jailed(c.st, a)], [])
+        self.assertEqual(c.violations, [])
+
+    def test_network_files_get_late_precommits_and_bounds(self):
+        q = adm.network_params({"epoch": 720, "commit_every": 10, "max_validators": 100, "unbond_delay": 2000,
+                                "evidence_max_age": 1000}, 5.0)
+        self.assertEqual(q.late_blocks, 40)                         # 4 records; (4 + 1) * 100 <= 512
+        self.assertEqual(q.min_signed_bps, 500)
+        q = adm.network_params({"commit_every": 10, "max_validators": 300, "max_candidates": 301}, 5.0)
+        self.assertEqual(q.late_blocks, 9)                          # (0 + 1) * 300 <= 512
+        q = adm.network_params({"max_validators": 600, "max_candidates": 601}, 5.0)
+        self.assertEqual(q.late_blocks, 0)                          # too many validators: off
+        q = adm.network_params({"late_blocks": 7}, 5.0)
+        self.assertEqual(q.late_blocks, 7)
+        with self.assertRaises(ValueError): adm.network_params({"late_blocks": -1}, 5.0)
+        with self.assertRaises(ValueError): params(late_blocks=adm.MAX_LATE_BLOCKS + 1)
+        with self.assertRaises(ValueError): params(late_blocks=100, commit_every=1)      # 101 * 6 slots
+
+
+class TestRC8LateOnRealNode(unittest.TestCase):
+    """Late precommits through proto.node.Node.apply_block with real ML-DSA-44 signatures."""
+    P = AdmissionParams(epoch=50, delay=2, min_bond=100, max_validators=10, unbond_delay=60, evidence_max_age=8,
+                        commit_every=1, commit_lag=1, live_window=4, min_signed_bps=10_000, jail_blocks=12,
+                        late_blocks=3).validate()
+
+    def _net(self, d, p=None):
+        from .test_rc7_rules import Net, K8, W
+        return Net(d, K8[:4], [W] * 4, p or self.P), K8[:4]
+
+    def _late(self, net, k, t, b=None):
+        from .test_rc7_rules import _vote
+        return strict_vote_(_vote(k, t, 0, PRECOMMIT, b or net.ids[t], net.n.chain_id))
+
+    def _try(self, net, late, apply=False):
+        net.t += 5
+        b = net.block(); b.late = late
+        if not apply:
+            try: return net.n.block_error(b)
+            finally: net.t -= 5
+        from .evidence import block_id
+        from .p2p import block_to_dict
+        net.ids[b.height] = block_id(b); net.items.append(block_to_dict(b)); net.n.apply_block(b)
+
+    def test_a_left_out_precommit_is_credited_once(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            net, K = self._net(d); gone = K[3]
+            net.to(2)
+            net.up.remove(gone[0]); net.step(); net.up.append(gone[0])     # its precommit left out
+            t = net.n.height() - 1
+            self.assertEqual([[e[1], [x[0] for x in e[3]]] for e in adm.late_pending(net.n.state)], [[t, [gone[0]]]])
+            ok = [self._late(net, gone, t)]
+            self.assertIsNone(self._try(net, ok))
+            self.assertIn("does not count absent", self._try(net, [self._late(net, K[0], t)]) or "")
+            self.assertIn("bad signature", self._try(net, [dict(ok[0], sig=self._late(net, K[0], t)["sig"])]) or "")
+            self.assertIn("another step or block", self._try(net, [self._late(net, gone, t, "ab" * 32)]) or "")
+            self.assertIn("no open commit record", self._try(net, [self._late(net, gone, t - 1)]) or "")
+            self._try(net, ok, apply=True)
+            self.assertEqual(adm.late_pending(net.n.state), [])
+            self.assertEqual(adm.liveness(net.n.state)[gone[0]], [3, 0])     # present at all three records
+            self.assertIn("no open commit record", self._try(net, ok) or "")   # never twice
+            net.to(net.n.height() + 2 * self.P.late_blocks)
+            self.assertFalse(adm.is_jailed(net.n.state, gone[0]))
+            m, roots = net.replay(d)                                         # the field survives the wire
+            self.assertEqual(roots[-1], net.n.state.root())
+
+    def test_an_absence_left_open_counts_as_a_miss_after_late_blocks(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            net, K = self._net(d); gone = K[3]
+            net.to(2)
+            net.up.remove(gone[0]); net.step(); net.up.append(gone[0])
+            rec = net.n.height(); t = rec - 1
+            for _ in range(self.P.late_blocks - 1): net.step()
+            self.assertFalse(adm.is_jailed(net.n.state, gone[0]))
+            net.step()                                                      # rec + late_blocks: settled
+            self.assertEqual(net.n.height(), rec + self.P.late_blocks)
+            self.assertTrue(adm.is_jailed(net.n.state, gone[0]))            # min_signed 100 %: one miss jails
+            self.assertIn("no open commit record", self._try(net, [self._late(net, gone, t)]) or "")
+
+    def test_unsorted_or_too_many_or_off(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            net, K = self._net(d)
+            net.to(2)
+            net.up = [K[0][0], K[1][0], K[2][0]]; net.step()
+            net.up = [K[0][0], K[1][0], K[3][0]]; net.step()                # two open records
+            net.up = [k[0] for k in K]
+            t2 = net.n.height() - 1; t1 = t2 - 1
+            a, b = self._late(net, K[3], t1), self._late(net, K[2], t2)
+            self.assertIsNone(self._try(net, [a, b]))
+            self.assertIn("not strictly sorted", self._try(net, [b, a]) or "")
+            self.assertIn("not strictly sorted", self._try(net, [a, a]) or "")
+        with tempfile.TemporaryDirectory() as d:
+            import dataclasses
+            net, K = self._net(d, dataclasses.replace(self.P, late_blocks=0).validate())
+            net.to(2)
+            net.up.remove(K[3][0]); net.step(); net.up.append(K[3][0])
+            self.assertEqual(adm.late_pending(net.n.state), [])
+            self.assertIn("no open commit record", self._try(net, [self._late(net, K[3], net.n.height() - 1)]) or "")
+
+
+class TestRC8LateInEngine(unittest.TestCase):
+    """bft_net: what an honest proposer adds, and that a halted chain makes a validator silent."""
+
+    def test_late_votes_from_held_precommits(self):
+        import tempfile
+        from .bft_net import ConsensusValidator
+        from .test_rc7_rules import _vote
+        P = TestRC8LateOnRealNode.P
+        with tempfile.TemporaryDirectory() as d:
+            net, K = TestRC8LateOnRealNode()._net(d); gone = K[3]
+            net.to(2)
+            net.up.remove(gone[0]); net.step(); net.up.append(gone[0])
+            t = net.n.height() - 1
+            pc = _vote(gone, t, 1, PRECOMMIT, net.ids[t], net.n.chain_id)
+            held = {(gone[0], 1, PRECOMMIT): pc,
+                    (gone[0], 0, "prevote"): _vote(gone, t, 0, "prevote", net.ids[t], net.n.chain_id),
+                    (gone[0], 2, PRECOMMIT): _vote(gone, t, 2, PRECOMMIT, "cd" * 32, net.n.chain_id),
+                    (K[0][0], 0, PRECOMMIT): _vote(K[0], t, 0, PRECOMMIT, net.ids[t], net.n.chain_id)}
+            fake = SimpleNamespace(node=net.n, _votes={t: held})
+            late = ConsensusValidator._late_votes(fake, net.n.height() + 1)
+            self.assertEqual(late, [strict_vote_(pc)])               # only the absent one's, for the block
+            self.assertIsNone(TestRC8LateOnRealNode()._try(net, late))
+            fake.node = SimpleNamespace(admission=dataclass_replace(P, late_blocks=0), state=net.n.state)
+            self.assertEqual(ConsensusValidator._late_votes(fake, net.n.height() + 1), [])
+
+    def test_halted_chain_signs_nothing(self):
+        import asyncio
+        from .bft_net import ConsensusValidator
+        from .bft import Vote
+        p = params(delay=1); g = honest(1, 1000)
+        c = Chain(p, g); c.run(2); c.double_sign(g[0][0], c.h); c.step()
+        sent = []
+        fake = SimpleNamespace(halted=None, _shut=False, me=g[0][0], stakes={g[0][0]: 1000},
+                               node=SimpleNamespace(admission=p, state=c.st), _vote_msg=lambda *a: sent.append(a))
+        fake._chain_halted = lambda: ConsensusValidator._chain_halted(fake)
+        fake._can_sign = lambda h: True
+        asyncio.run(ConsensusValidator._emit_vote(fake, Vote(c.h + 1, 0, PRECOMMIT, None, g[0][0])))
+        self.assertEqual(sent, [])
+        self.assertEqual(ConsensusValidator._chain_halted(fake), [c.h, adm.HALT_NO_ELIGIBLE])
+
+
+class TestRC8LiveCensor(unittest.TestCase):
+    """A real 5-validator network (ports 9320-9329). Three validators propose commit records without
+    one honest validator's precommit (keeping a quorum) and never add late precommits; the other two
+    are honest. min_signed_bps 10,000: a single miss would jail. With late precommits the victim is
+    never jailed; without them (control) it is."""
+
+    def _run(self, port, late_blocks, dur=18.0):
+        import asyncio, os, tempfile
+        from .bft_net import ConsensusValidator
+        from .monetary import ScheduleGPolicy, PEB
+        from .node import Node
+        from .test_rc7_rules import K8, reg, W
+        keys = K8[:5]; victim = keys[4][0]
+        P = AdmissionParams(epoch=1000, delay=2, min_bond=100, max_validators=10, unbond_delay=1000 + 2 + 30,
+                            evidence_max_age=30, commit_every=2, commit_lag=2, live_window=10,
+                            min_signed_bps=10_000, jail_blocks=1000, late_blocks=late_blocks).validate()
+
+        class Censor(ConsensusValidator):
+            def _commit_record(self, height):
+                rec = super()._commit_record(height)
+                if not rec: return rec
+                vs = self.node.validator_set_at(adm.commit_target(height, self.node.admission))
+                keep = [m for m in rec if m["v"] != victim]
+                return keep if sum(vs[m["v"]] for m in keep) * 3 > sum(vs.values()) * 2 else rec
+            def _late_votes(self, height): return []
+
+        gen = [(k[0], 1000 * PEB, W) for k in keys]
+        async def go(d):
+            cvs = []
+            for i, k in enumerate(keys):
+                n = Node(os.path.join(d, f"{i}"), {}, reg, policy=ScheduleGPolicy(sum(b + s for _, b, s in gen)))
+                n.genesis(gen, admission=P)
+                cls = Censor if i < 3 else ConsensusValidator
+                cvs.append(cls(n, *k, n.validator_set_at(1), "127.0.0.1", port + i,
+                               [("127.0.0.1", port + j) for j in range(i)], reg, block_interval=0.1))
+            await asyncio.gather(*(cv.serve(dur) for cv in cvs))
+            return cvs
+        with tempfile.TemporaryDirectory() as d:
+            cvs = asyncio.run(go(d))
+            st = cvs[0].node.state
+            hs = [cv.node.height() for cv in cvs]
+            info = (hs, adm.jail_info(st, victim), adm.liveness(st).get(victim),
+                    sum(cv.stats.get("late_included", 0) for cv in cvs))
+            print(f"\n  live censor, late_blocks={late_blocks}: heights {hs}, victim jail {info[1]}, "
+                  f"liveness {info[2]}, late precommits included {info[3]}")
+            return cvs, victim, info
+
+    def test_late_precommits_keep_an_online_validator_in(self):
+        cvs, victim, (hs, jail, _live, late_n) = self._run(9320, late_blocks=8)
+        self.assertGreater(min(hs), 40)
+        self.assertEqual(jail, (0, 0), "online validator jailed despite late precommits")
+        self.assertGreater(late_n, 0)
+
+    def test_control_without_late_precommits_the_censor_jails(self):
+        cvs, victim, (hs, jail, _live, late_n) = self._run(9325, late_blocks=0)
+        self.assertGreater(min(hs), 40)
+        self.assertGreater(jail[0], 0)
+        self.assertEqual(late_n, 0)
+
+
+def dataclass_replace(p, **kw):
+    import dataclasses
+    return dataclasses.replace(p, **kw).validate()
+
+
+def strict_vote_(m):
+    from .evidence import strict_vote
+    return strict_vote(m)
 
 
 # =========================================================================== proposed fix model (W-2)
@@ -724,14 +1111,19 @@ class TestProposedFixModel(unittest.TestCase):
 
 class TestFindingsOnRealNode(unittest.TestCase):
     """W-1 again, through proto.node.Node.apply_block with real ML-DSA-44 signatures (the harness of
-    proto.test_rc7_rules): not an artefact of the simulation above."""
+    proto.test_rc7_rules): not an artefact of the simulation above.
+
+    RC8 changed what these check. On RC7 they showed the sole validator staying in the set after its
+    tombstone, and a 100-pebble bond taking the whole set at the next boundary. With the halt (owner
+    decision 4) the validator-set map is not rewritten; instead no block after the halting block is
+    valid, so the tombstoned key decides nothing more and nobody is admitted. The original assertions
+    are kept where they still apply (the entry cap); J1's is replaced by "no block after the halt"."""
 
     def _net(self, d):
         from .test_rc7_rules import Net, K8, OUT, PC, W
         net = Net(d, K8[:1], [W], PC, extra=OUT[:1])                     # a sole validator
         return net, K8[0], OUT[0], PC
 
-    @unittest.expectedFailure
     def test_W1_sole_validator_tombstoned_stays_and_cannot_be_punished_again(self):
         import tempfile
         from .test_rc7_rules import _ev
@@ -740,30 +1132,46 @@ class TestFindingsOnRealNode(unittest.TestCase):
             net.to(3); net.step(ev=[_ev(v, 3, net.n.chain_id)])
             tomb_h = net.n.height()
             self.assertTrue(adm.jail_info(net.n.state, v[0])[1])
-            net.to(tomb_h + 3 * p.corr_window + p.evidence_max_age + 2)      # past settlement and boundaries
-            st = net.n.state
-            print("\n  W-1 (node): set", {a[:14]: w for a, w in net.n.validator_set_at(net.n.height() + 1).items()},
-                  "| stake", st.stake(v[0]), "| burned", adm.burned(st),
-                  "| new evidence:", net.error(ev=[_ev(v, net.n.height() - 1, net.n.chain_id)]))
-            # intended (J1): a tombstoned validator leaves the set `delay` blocks after the evidence
-            self.assertNotIn(v[0], net.n.validator_set_at(net.n.height() + 1))
+            self.assertEqual(adm.halted(net.n.state), [tomb_h, adm.HALT_NO_ELIGIBLE])
+            err = net.error()
+            print("\n  W-1 (node, RC8): next block refused:", err)
+            self.assertIn(f"chain halted at height {tomb_h}", err or "")
+            with self.assertRaises(ValueError): net.step()
+            self.assertEqual(net.n.height(), tomb_h)
+            # intended (J1): the tombstoned validator decides no height after its tombstone + delay;
+            # here no later height can be decided at all, by anyone
+            self.assertFalse(any(net.n.block_error(net.block()) is None for _ in range(3)))
+            # the halt is part of the state: a restarted node still refuses
+            path = net.n.path; params = net.n.admission; net.n.close()
+            from .node import Node
+            from .test_rc7_rules import reg
+            from .monetary import ScheduleGPolicy
+            m = Node(path, {}, reg, policy=ScheduleGPolicy(net.sup)); net.n = m; m.clock = lambda: net.t
+            self.assertEqual(adm.halted(m.state), [tomb_h, adm.HALT_NO_ELIGIBLE])
+            self.assertIn("chain halted", net.error() or "")
+            from . import cairn_node as CN
+            self.assertEqual(CN._chain_halted(m), {"height": tomb_h, "reason": adm.HALT_NO_ELIGIBLE})
 
-    @unittest.expectedFailure
     def test_W1_any_min_bond_candidate_takes_the_whole_set_uncapped(self):
         import tempfile
         from .test_rc7_rules import _ev
         with tempfile.TemporaryDirectory() as d:
             net, v, out, p = self._net(d)
             net.to(3); net.step(ev=[_ev(v, 3, net.n.chain_id)])
-            net.step([net.tx(out, "bond", p.min_bond, 1)])               # 100 pebbles
+            halt_h = net.n.height()
+            bond = net.tx(out, "bond", p.min_bond, 1)                    # 100 pebbles
+            self.assertIn("chain halted", net.error([bond]) or "")
+            with self.assertRaises(ValueError): net.step([bond])
             net.up.append(out[0])                                         # its node runs
-            while net.n.height() % p.epoch: net.step()
-            net.to(net.n.height() + p.delay)
+            for _ in range(2 * p.epoch):                                 # nothing can reach a boundary
+                self.assertIsNotNone(net.error())
+            self.assertEqual(net.n.height(), halt_h)
             s = net.n.validator_set_at(net.n.height() + 1)
-            print("\n  W-1 (node): set after the boundary", {a[:14]: w for a, w in s.items()})
+            print("\n  W-1 (node, RC8): set after the halt", {a[:14]: w for a, w in s.items()})
             # intended (E1): weight entering in one transition stays below a third of the new total
             entering = sum(w for a, w in s.items() if a != v[0])
             self.assertLess(entering * 3, sum(s.values()))
+            self.assertNotIn(out[0], adm.latest_set(net.n.state))
 
 
 # =========================================================================== state machine
@@ -775,7 +1183,7 @@ try:
 except ImportError:                                                   # pragma: no cover
     HAVE_HYPOTHESIS = False
 
-KNOWN = {"JAILED_IN_SET", "ENTRY_CAP_NO_INCUMBENT", "WEIGHT_NOT_BACKED"}   # only together with W-1 (below)
+KNOWN = set()          # RC7 excused {"JAILED_IN_SET", "ENTRY_CAP_NO_INCUMBENT", "WEIGHT_NOT_BACKED"} under W-1
 
 if HAVE_HYPOTHESIS:
     NA = 7
@@ -806,7 +1214,8 @@ if HAVE_HYPOTHESIS:
                 corr_window=data.draw(st.integers(0, 6), "corr_window"),
                 unbond_time=(60 * (epoch + delay + ema) + 61) if times else 0,
                 evidence_max_age_time=60 * ema if times else 0,
-                jail_time=30 if times else 0).validate()
+                jail_time=30 if times else 0,
+                late_blocks=data.draw(st.sampled_from([0, 0, 1, 2, 4]), "late_blocks")).validate()
             stakes = data.draw(st.lists(st.sampled_from([0, 100, 150, 300, 1000, 1000]), min_size=NA, max_size=NA), "stakes")
             if sum(1 for s in stakes if s >= 100) < 2: stakes[0] = stakes[1] = 1000
             self.A = [addr(f"m{i}") for i in range(NA)]
@@ -879,6 +1288,8 @@ if HAVE_HYPOTHESIS:
             S["tombstoned"] += sum(adm.jail_info(c.st, a)[1] for a in c.accts)
             S["burned_pebbles"] += adm.burned(c.st)
             S["full_set_boundaries"] += sum(1 for t in c.transitions if len(t[3]) == self.p.max_validators)
+            S["chain_halted"] += adm.halted(c.st) is not None
+            S["late_on"] += bool(self.p.late_blocks)
 
         @invariant()
         def no_unexpected_violation(self):

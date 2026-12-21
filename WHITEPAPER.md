@@ -311,14 +311,24 @@ The selection rule:
   (100 by default).
 - **Entry cap.** Voting weight entering the set in one step must stay below one third of the new
   total. Entering weight is a newcomer's whole stake **and** every sitting validator's increase:
-  a validator already in the set that bonds more does not get all of it at once. Increases are
-  granted in order of stake, largest first, and may be granted in part; a newcomer enters whole
-  or waits. What does not fit joins at the following epochs. A large newcomer on a young network
-  is deferred until the set has grown. This keeps one epoch's arrivals, new or topped up, from
-  taking over the quorum at once.
+  a validator already in the set that bonds more does not get all of it at once. Sitting
+  validators' increases come first and share the room **in proportion to their current voting
+  weight**: one that wants less than its share gets all it wants, and the rest is shared among
+  the others. Then newcomers, largest stake first, each whole or not at all. What does not fit
+  joins at the following epochs. A large newcomer on a young network is deferred until the set
+  has grown. This keeps one epoch's arrivals, new or topped up, from taking over the quorum at
+  once. Sharing by weight matters: when increases were granted largest stake first, one large
+  holder took the whole room every epoch while everyone else's increases waited, and with 29 %
+  of the bonded stake could hold more than two thirds of the voting weight for several epochs.
+  Now an increase cannot raise a validator's share of the weight while others are still waiting
+  for theirs (up to a pebble of rounding).
 - **Full sets.** When the set is full, a newcomer that outbids the smallest member replaces it only
   if the entry cap still holds. A bond never pushes a sitting validator out of the candidate list.
-- An empty selection never replaces a set.
+- **No eligible validator left.** If at an epoch boundary, or when validators are removed, no
+  member of the latest set is still eligible (all tombstoned, jailed, unbonded or below the
+  minimum bond), the chain **halts** in that block: no later block is valid. It does not keep
+  the old validators voting with nothing at stake, and it never admits a new set without the
+  entry cap. Only a coordinated release restarts it (Section 14.4).
 
 **Voting weight and stake.** A newcomer's voting weight is its bonded stake. A sitting validator's
 weight rises towards its stake only as fast as the entry cap allows, so for a while it can be
@@ -338,7 +348,13 @@ seven withdrawals pending.
 **Exit limit.** Within one epoch, unbonds may lower the validator set's voting weight by less than
 one third of its total. When that much has already left, the chain refuses further unbonds from
 validators until the next epoch. Stake bonded above a validator's current voting weight is not
-counted. This keeps the set from being emptied, or swapped out, within one epoch.
+counted. This keeps unbonding from emptying the set within one epoch. It does not bound how much
+of the set can change in one epoch: validators removed for downtime or double signing, and
+members replaced by newcomers in a full set, leave without counting (they cannot be refused). A
+set can therefore be completely replaced within a few epochs. That does not weaken finality:
+every block's certificate is checked against the set the chain itself scheduled for that height,
+and a checkpoint's protection comes from the unbonding delay (Section 11.2), not from overlap
+between consecutive sets.
 
 ### 7.3 Rewards
 
@@ -351,7 +367,14 @@ validator's ordinary balance; they are not bonded automatically.
 
 Every tenth block (`commit_every`) carries a **commit record**: the precommits of the block two
 heights earlier (`commit_lag`). Over a window of these records, each validator must appear in a
-minimum share. A validator below it is **jailed**: it leaves the set a few blocks later. By default
+minimum share. A validator below it is **jailed**: it leaves the set a few blocks later.
+
+The proposer of a record chooses which precommits it carries, and could leave out an online
+validator's. So an absence is not counted at once: for `late_blocks` blocks (40 in the
+main-network proposal) any later block may carry the missing precommit, checked against the
+key in force at that height, and the validator then counts as present. Honest proposers add
+those they hold. Only an absence still open after that counts as a miss, and each absence can
+be filled once. By default
 no stake is burned for downtime; the validator only stops earning, much as a Bitcoin miner that
 goes offline loses only the blocks it does not find. Once the jail period has passed, both in
 blocks (`jail_blocks`) and in seconds of median time past (`jail_time`), it may send an `unjail`
@@ -362,8 +385,12 @@ precommits it knows are on their way, so a validator that is slow but online is 
 absent. This is a node policy; it changes no chain rule.
 
 The main-network proposal sets the window to 720 records (7,200 blocks, about 10 hours at 5 s
-blocks) and the minimum to 50 %, so a validator is jailed only after about five hours offline. A
-restart or a short outage is not punished.
+blocks) and the minimum to 5 %, the Cosmos Hub's value, so a validator is jailed only after
+9.5 hours or more offline. A restart or a short outage is not punished. To get an online
+validator jailed, a coalition would have to keep it out of more than 95 % of the records and stop
+every honest block that would add it back. Stopping honest blocks takes a third or more of the
+voting weight and visibly slows the chain, which is already the bound on liveness (Section 11.1).
+With a 50 % minimum, a coalition with just over half of the weight could do it by proposing alone.
 
 ### 7.5 Double signing
 
@@ -648,12 +675,24 @@ and a per-peer budget.
 
 ### 11.1 Assumptions
 
-Cairn is safe while less than one third of the bonded stake is controlled by validators that break
-the rules, and live while more than two thirds is online and communicating. Validators holding
-one third or more can halt the chain. To finalize two conflicting blocks, validators holding more
+Cairn is safe while less than one third of the **voting weight** is held by validators that break
+the rules, and live while more than two thirds of it is online and communicating. Validators
+holding one third or more of it can halt the chain. To finalize two conflicting blocks, validators holding more
 than one third would have to sign both. Once the evidence is included, the correlated penalty
 (Section 7.5) burns all of the voting weight that signed. These bounds are inherent to BFT
 finality.
+
+The assumption is on voting weight, not on bonded stake. New stake counts as weight only as fast
+as the entry cap allows (Section 7.1), so the two differ while bonds wait. The cap shares the room
+among sitting validators by weight, so a coalition's increases cannot outpace those of the other
+validators. It is still only a rate limit. A coalition that bonds a large amount while no other
+validator in the set bonds more can grow from under a third of the weight to more than two thirds
+in three epochs (at most 1/3, 5/9 and 19/27 of the weight after one, two and three; three hours
+on the main-network proposal). Honest stake that arrives only as new validators waits behind
+sitting validators' increases. The defence is that sitting honest validators bond more too.
+Weight that never signs also counts toward the third that halts the chain: a newcomer that enters
+just under the cap and stays silent can use up the margin for honest outages until it is jailed,
+a liveness window later.
 
 ### 11.2 Long-range attacks
 
@@ -828,6 +867,13 @@ and a critical problem is handled in five steps:
 5. **Disclose** what happened, the fix and credit to the reporter, once most nodes have upgraded.
    Bitcoin Core handles serious bugs the same way.
 
+**If no validator is eligible any more** (all tombstoned, jailed or withdrawn; for example after a
+software defect made every validator double-sign), the chain halts by its own rule: the block that
+finds it is the last valid block, and nodes stop proposing and voting and show the halt in their
+status. Only a coordinated release restarts it: a relaunch from the final state with a new chain
+ID, or a rule that names a new validator set from the next block. The procedure is in the
+repository's upgrades document.
+
 **Finalized blocks cannot be undone.** Bitcoin's 2010 value-overflow bug, which created 184
 billion BTC, was repaired by abandoning the chain that contained the bad block. Cairn has no such
 option: finality means no node will switch to another chain. If an exploit is finalized, the only
@@ -890,6 +936,10 @@ published key, and reproducible builds that anyone can check byte for byte.
 - **Throughput has not been measured on a real network.** No figure is claimed.
 - **Upgrades depend on people.** There is no on-chain readiness signal, releases are not yet
   signed with a published key, and builds are not yet reproducible.
+- **A halted chain needs a release.** If no validator remains eligible (Section 7.1), the chain
+  halts. With one operator running every validator, a defect that makes them all double-sign does
+  this. The tools to restart from the final state, or to name a new set from the next block, are
+  not built yet.
 - **No privacy.** Transactions and balances are public.
 
 ## 16. Proposed main-network parameters
@@ -911,7 +961,8 @@ chain ID commits to them. Where a period has a length in blocks and one in time,
 | Correlation multiplier | 3 | total = min(100 %, max(5 %, 3 × share slashed in the window)) |
 | Correlation window | 17,280 blocks | 1 day; settled about 22 days after the offence |
 | Commit record | every 10 blocks, for the block 2 earlier | |
-| Liveness window | 720 records, 50 % required | about 10 hours |
+| Liveness window | 720 records, 5 % required | about 10 hours |
+| Late precommits | 40 blocks | 200 s; an absence counts only if no later block fills it |
 | Downtime penalty | none (jailing only) | |
 | Earliest unjail | 720 blocks and 3,600 s | 1 hour |
 

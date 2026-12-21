@@ -11,7 +11,7 @@ Votes are signed with the 'vote' domain (binds network/version/suite), and the s
 include height+round+step+block_hash, so votes cannot be confused across heights/rounds/nets.
 """
 from __future__ import annotations
-import asyncio, json, os, random, sqlite3, threading, time, hashlib, zlib
+import asyncio, json, os, random, sqlite3, sys, threading, time, hashlib, zlib
 from collections import OrderedDict
 from collections.abc import Mapping
 from . import codec
@@ -277,7 +277,10 @@ class ConsensusValidator:
         self.chain = getattr(node, "chain_id", None)
         self._votes = {}; self._vsets = {}; self._vkeys = {}; self._vids = set()
         lag = node.admission.commit_lag if node.admission is not None else 0
-        self.VOTE_KEEP = 8 + lag     # heights of votes retained for evidence and commit records
+        late = node.admission.late_blocks if node.admission is not None else 0
+        self._vote_full = 8 + lag    # heights of votes retained whole, for evidence and commit records
+        self.VOTE_KEEP = 8 + lag + late  # RC8 (W-4): and commit targets' precommits for late inclusion
+        self._chain_halt_logged = False
         self._lag_window = (0.0, 0)  # V-074: (start, lag serves) of the current one-second window
         self._evpath = node.path + ".evidence"; self._evpool = self._load_evidence()
         self.round_deadline = 0
@@ -681,6 +684,26 @@ class ConsensusValidator:
                 out.append(self._evpool[v])
         return out
 
+    def _late_votes(self, height) -> list:
+        """RC8 (W-4): the precommits we hold that open commit records (adm.late_pending) still count
+        absent, for the block at `height` (each the lowest round we hold; never more than are open). So a
+        proposer that left an online validator's precommit out of its record cannot get it jailed: the
+        next honest proposer adds it."""
+        p = self.node.admission
+        if p is None or not p.late_blocks: return []
+        out = []
+        for _rh, t, bid, absent in adm.late_pending(self.node.state):
+            held = self._votes.get(t, {})
+            for v, _k, _w in absent:
+                best = min((m for (x, _r, s), m in held.items() if x == v and s == PRECOMMIT and m.get("b") == bid
+                            and wire_vote_ok(m)), key=lambda m: m["r"], default=None)
+                if best is not None: out.append(strict_vote(best))
+        return sorted(out, key=lambda m: (m["h"], m["v"]))
+
+    def _chain_halted(self):
+        """RC8 (W-1): [height, reason] once the chain has halted (no member of the set is eligible)."""
+        return adm.halted(self.node.state) if self.node.admission is not None else None
+
     def _commit_record(self, height):
         """The commit record the block at `height` must carry: [] if none, None if we cannot supply
         it. Prefers the round with a quorum and every vote we hold for it, late ones included, so slow
@@ -707,7 +730,7 @@ class ConsensusValidator:
         proposed. Every validator's own precommit IS durable, in its signing log, so when a round fails
         at such a height each validator signs that same vote again and gossips it."""
         e = self.engine
-        if self.node.admission is None or self.halted or e is None: return
+        if self.node.admission is None or self.halted or e is None or self._chain_halted(): return
         t = adm.commit_target(e.height, self.node.admission)
         if not t or self.me not in self.node.validator_set_at(t) or not self._can_sign(t): return
         for (h, r, s), b in list(self.guard.signed.items()):
@@ -743,7 +766,18 @@ class ConsensusValidator:
         self._vids = set(self._keys_at(h).values())      # V-094: validators' consensus keys (peer slots)
         if self.node.admission is not None:
             for k in [k for k in self._votes if k <= h - self.VOTE_KEEP]: del self._votes[k]
+            for k in [k for k in self._votes if k <= h - self._vote_full]:     # RC8 (W-4): beyond that,
+                if adm.commit_target(k + self.node.admission.commit_lag, self.node.admission) != k:
+                    del self._votes[k]                   # only commit targets' precommits matter
+                else:
+                    self._votes[k] = {x: m for x, m in self._votes[k].items() if x[2] == PRECOMMIT}
             if self._evpool: self._prune_evidence()
+            ch = self._chain_halted()
+            if ch and not self._chain_halt_logged:      # RC8 (W-1): say so once; sign nothing more
+                self._chain_halt_logged = True
+                print(f"[{self.me[:8]}] CHAIN HALTED at height {ch[0]}: {ch[1]}. No further block is valid; "
+                      "only a coordinated release can restart the chain (docs/UPGRADES.md, Emergencies)",
+                      file=sys.stderr, flush=True)
         self.signed_pv = {}                              # QC evidence is per-height
         self.signed_pc = {}                              # finality-cert evidence is per-height
         # bound memory: drop stale candidate blocks, timing marks, finalized window, guard, dedup
@@ -798,6 +832,7 @@ class ConsensusValidator:
         e = self.engine
         if self.halted or e is None or e.step != PROPOSE or e.proposer(e.round) != self.me:
             return
+        if self._chain_halted(): return                  # RC8 (W-1): no block after the halt is valid
         if not self._can_sign(e.height):                 # V-094: not (yet) our account's key
             self.stats["prop_key_inactive"] = self.stats.get("prop_key_inactive", 0) + 1; return
         if self.block_interval > 0 and e.round == 0:
@@ -807,7 +842,7 @@ class ConsensusValidator:
                     self._paced_for = e.height
                     asyncio.get_running_loop().call_later(wait, self._paced_propose, e.height)
                 return
-        commit = []; evid = []
+        commit = []; evid = []; late = []
         if self.node.admission is not None:
             commit = self._commit_record(e.height)
             if commit is None:                           # cannot build a valid block: let the round pass
@@ -815,15 +850,21 @@ class ConsensusValidator:
             if commit and e.round == 0 and self._commit_grace(e.height, commit):
                 return                                   # a late precommit is in flight: wait briefly
             evid = self._select_evidence(e.height)
+            late = self._late_votes(e.height)            # RC8 (W-4)
         # block time (proto.blocktime): our clock, at least the median time past + 1
-        mk = lambda txs, ev: Block(e.height, self.node.stored_root(), self.me,
-                                   reward=self.node.policy.permitted_reward(e.height), txs=txs,
-                                   commit=commit, evidence=ev, time=self.node.next_block_time())
-        blk = mk(self._select_txs(), evid); bid = block_id(blk)
+        mk = lambda txs, ev, lt=(): Block(e.height, self.node.stored_root(), self.me,
+                                          reward=self.node.policy.permitted_reward(e.height), txs=txs,
+                                          commit=commit, evidence=ev, time=self.node.next_block_time(),
+                                          late=list(lt))
+        blk = mk(self._select_txs(), evid, late); bid = block_id(blk)
+        if late and not self._proposal_valid(bid, blk):  # never let a late precommit cost us the slot
+            self.stats["prop_late_invalid"] = self.stats.get("prop_late_invalid", 0) + 1
+            blk = mk(self._select_txs(), evid); bid = block_id(blk)
         if evid and not self._proposal_valid(bid, blk):  # never let bad evidence cost us the slot
             self.stats["prop_self_invalid"] = self.stats.get("prop_self_invalid", 0) + 1
             self._evpool.clear(); self._save_evidence()
             blk = mk(self._select_txs(), []); bid = block_id(blk)
+        if blk.late: self.stats["late_included"] = self.stats.get("late_included", 0) + len(blk.late)
         self.blocks[bid] = blk
         e.propose(bid)
 
@@ -911,6 +952,8 @@ class ConsensusValidator:
         bh = v.block_hash
         if self.halted or self._shut:
             return                                         # V-044: a halted (or stopped) validator never signs
+        if self._chain_halted():
+            return                                         # RC8 (W-1): the chain halted; nothing to vote on
         if self.me not in self.stakes:
             return                                         # V-046: non-validators never sign or gossip votes
         if not self._can_sign(v.height):

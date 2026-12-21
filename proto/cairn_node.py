@@ -471,10 +471,17 @@ def _status(cv, nd, me, net, t0) -> dict:
             "inbound": sum(1 for (_w, q) in list(cv.peers.values()) if getattr(q, "inbound", False)),
             "validator": me in cv.stakes, "validators": len(cv.stakes),
             "jailed_until": (adm.jail_info(nd.state, me)[0] or None),
-            "halted": cv.halted, "uptime_s": int(time.monotonic() - t0),
+            "halted": cv.halted, "chain_halted": _chain_halted(nd), "uptime_s": int(time.monotonic() - t0),
             "min_fee_per_byte": cv.mempool.min_fee_per_byte, "latest_block": _latest_block(cv),
             "history": "archive" if not cv.cert_retain else f"pruned {cv.cert_retain}",
             **cv.ws_status(), **key_status(cv, nd)}
+
+
+def _chain_halted(nd):
+    """RC8 (W-1): {"height", "reason"} once the chain has halted for lack of an eligible validator, else
+    None. Unlike "halted" (this node stopped itself), this is the chain's own state: every node shows it."""
+    h = adm.halted(nd.state) if nd.admission is not None else None
+    return {"height": h[0], "reason": h[1]} if h else None
 
 
 def _latest_block(cv):
@@ -614,7 +621,7 @@ def cmd_status(datadir):
     print(f"state          : {'RUNNING' if running else 'NOT RUNNING'} (status {int(age)} s old)")
     for k in ("network", "chain_id", "node", "software", "height", "block_time_utc", "median_time_past_utc",
               "finalized", "best_peer_height", "syncing",
-              "peers", "inbound", "validator", "validators", "jailed_until", "halted", "latest_block", "history",
+              "peers", "inbound", "validator", "validators", "jailed_until", "halted", "chain_halted", "latest_block", "history",
               "checkpoints", "checkpoint_passed", "checkpoint_next",
               "validator_account", "registered_key", "key_in_force", "key_matches"):
         print(f"{k:<15}: {st.get(k)}")
