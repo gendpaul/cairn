@@ -130,7 +130,9 @@ def load_network(path) -> dict:
     except ValueError as e:
         raise NodeError(f"network file: {e}")
     try:
-        AdmissionParams(**n["admission"]).validate()
+        # V-104: time periods left out derive from the block counts and block_interval; the resolved
+        # values are what the genesis records (and the chain id commits to)
+        n["admission"] = adm.network_params(n["admission"], n.get("block_interval", 1.0)).to_dict()
         alloc, locks = [], []
         for e in n["alloc"]:
             if len(e) not in (3, 4): raise ValueError("alloc entries are [address, balance, stake(, lock)]")

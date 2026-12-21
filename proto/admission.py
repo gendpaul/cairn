@@ -17,13 +17,18 @@ harness) chooses it:
 
 Selection (deterministic, no randomness):
   - candidates with stake >= min_bond, ranked by (-stake, address); at most max_validators;
-  - voting weight = stake at the boundary;
-  - ENTRY CAP: stake entering in one transition must stay < 1/3 of the new total, so newcomers
-    alone can never hold a blocking third in the epoch they arrive (deferred ones wait, in rank
-    order, for later epochs). When the set is full, a newcomer takes the place of the lowest-ranked
-    member only if it outranks it AND the cap still holds (V-085: newcomers that outbid every member
-    can no longer replace the whole set in one step). If no incumbent remains, the cap cannot apply
-    and the ranked set is taken as is;
+  - voting weight: a newcomer's is its stake; an incumbent keeps its weight, lowered at once to its
+    stake if the stake fell, raised towards its stake only as far as the entry cap allows (V-103).
+    So weight <= stake holds at every boundary, and weight < stake while an increase waits;
+  - ENTRY CAP: weight entering in one transition must stay < 1/3 of the new total. Entering weight is
+    a newcomer's whole weight AND every incumbent's increase (V-103: before, an incumbent could bond
+    any amount and hold all of it one epoch later, because the cap counted only newcomers). Entries
+    are taken in rank order (stake descending, then address): an incumbent's increase may be granted
+    in part (the rest waits for later boundaries); a newcomer enters whole or waits. When the set is
+    full, a newcomer takes the place of the lowest-ranked member only if it outranks it AND the cap
+    still holds (V-085: newcomers that outbid every member can no longer replace the whole set in one
+    step). The cap bounds the speed of change (entering weight < half the old total per transition),
+    not where it ends. If no incumbent remains, the cap cannot apply and the ranked set is taken as is;
   - EXIT LIMIT (V-085): UNBOND txs may lower the voting weight of the most recently scheduled set by
     less than 1/3 of its total within one epoch window; beyond that they are refused until the next
     window. Together with the entry cap, the set can never be swapped out at once, and its last stake
@@ -42,9 +47,35 @@ Accountability (V-030, all inside block execution, so every node applies it at t
     of the offender's VOTING WEIGHT AT THE INFRACTION, burned from its stake and then from its
     unbonding queue, so unbonding first does not escape it. The key is tombstoned: it never
     validates again and can be punished only once.
+    CORRELATED PENALTY (V-107, after Ethereum's proportional slashing): the base fraction
+    (double_sign_bps) burns when the evidence is included. Later, once no more evidence for
+    infractions near this one can be included, the total becomes min(100 %, max(base,
+    corr_mult * S / T)) of that weight, where S is the weight of every validator punished for an
+    infraction within corr_window blocks of this one (itself included) and T the set's total weight
+    at this infraction. One small validator's accident stays cheap; a third of the stake
+    double-signing together loses all of its weight. Until then the offender's stake is held: its
+    unbonding entries return to its stake and it cannot unbond.
   - DOWNTIME: every `commit_every`-th block must carry the precommit certificate of the block
     `commit_lag` heights earlier. A validator absent from too many of these in its window is jailed:
-    out of the set until it sends an UNJAIL tx after `jail_blocks`. No stake is burned by default.
+    out of the set until it sends an UNJAIL tx after `jail_blocks` AND `jail_time`. No stake is
+    burned by default.
+
+Security periods in time as well as blocks (V-104). Nothing makes blocks come every 5 s, so periods
+counted only in blocks shrink in real time when blocks come faster. Like Bitcoin's relative lock times
+(BIP68, judged by the median time past since BIP113), each period also has a length in seconds of
+median time past (proto.blocktime), and the stricter of the two applies:
+  - an unbonded amount is released only after unbond_delay blocks (from the unbond) AND unbond_time
+    seconds (from the time mark after the set change that stops the amount voting);
+  - evidence is refused only when BOTH evidence_max_age blocks and evidence_max_age_time seconds have
+    passed since the infraction (its time is read from the time marks, rounded up: in favour of
+    accepting);
+  - unjail needs jail_blocks AND jail_time.
+TIME MARKS: at every height k*epoch + delay the parent's median time past is recorded in a ring of
+marks (bounded, see _mark_ring). The mark k is an upper bound of the median time past seen by every
+block from (k-1)*epoch + delay + 1 to k*epoch + delay.
+Epochs stay in blocks: they are a cadence of set changes, not a protection period. A time parameter
+of 0 turns that time condition off (the library default, for tests); a network file always has them
+(proto.cairn_node derives missing ones from the block counts and block_interval).
   - A jailed or tombstoned validator leaves the set `delay` blocks later, without waiting for the
     epoch boundary. Other validators' weights do not change.
 
@@ -59,8 +90,9 @@ from . import blocktime as bt
 from .crypto_core import is_address, parse_address, is_consensus_suite
 
 K_CANDS = b"sys:adm:cands"      # sorted list of addresses with stake > 0
-K_UNB_SLOT = b"sys:adm:unb@"     # + str(release_h % unbond_delay) -> [[release_h, addr, amount], ...]
-K_UNB_OF = b"sys:adm:unbof:"     # + addr -> [[release_h, amount], ...] ascending
+K_UNBQ = b"sys:adm:unbq"        # [first pending batch, next batch number] (V-104: FIFO of unbond batches)
+K_UNB_B = b"sys:adm:unbb@"       # + str(n % ring) -> [n, unbond_h, release_h, mark k, [[addr, amount], ...]]
+K_UNB_OF = b"sys:adm:unbof:"     # + addr -> [[release_h, amount, batch n], ...] ascending
 K_UNB_TOT = b"sys:adm:unbtot"    # total amount waiting in the queue
 K_VSET = b"sys:adm:vset"        # LEGACY (before the history rings): the whole set history in one value
 H_VSET = b"sys:adm:vset"        # history ring of scheduled sets (see "validator-set history" below)
@@ -70,7 +102,9 @@ K_CHAIN = b"sys:adm:chain"      # chain id (hash of genesis), bound into every v
 K_GINFO = b"sys:adm:genesis"    # [chain id version, network name, genesis message] (V-081)
 K_BIDS = b"sys:adm:bids"        # [[height, block id], ...] for the last commit_lag blocks
 K_LIVE = b"sys:adm:live"        # {addr: [samples seen, samples missed]} for the current set
-K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1]
+K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1, until median time (V-104, 0 = none)]
+K_TMARK = b"sys:adm:tmark"      # newest time mark k (V-104); + b"@" + str(k % ring) -> [k, median time past]
+K_CORR = b"sys:adm:corr"        # V-107: [[addr, infraction h, weight, set total, burned, settled 0/1], ...] by h
 K_BURN = b"sys:adm:burned"      # total burned by slashing
 K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end] (Unix seconds): genesis stake lock (written at genesis only)
 K_EXIT = b"sys:adm:exit"        # [epoch window, voting weight unbonded from the scheduled set in it] (V-085)
@@ -104,6 +138,13 @@ class AdmissionParams:
     min_signed_bps: int = 1000  # must appear in at least this fraction of the window
     downtime_bps: int = 0       # stake burned on jailing (default: none, only removal)
     jail_blocks: int = 600      # earliest unjail after this many blocks
+    # V-104: the same periods in seconds of median time past; 0 = no time condition (module docstring)
+    unbond_time: int = 0            # s from the time mark after the stake stopped voting to its release
+    evidence_max_age_time: int = 0  # s after the infraction during which evidence stays acceptable
+    jail_time: int = 0              # s after a downtime jailing before unjail
+    # V-107: correlated double-sign penalty (Ethereum: PROPORTIONAL_SLASHING_MULTIPLIER = 3)
+    corr_mult: int = 3              # total = min(1, max(base, corr_mult * S / T)) of the weight; 0 = base only
+    corr_window: int = 100          # blocks: infractions at most this far apart count together in S
 
     def validate(self):
         if self.epoch < 2: raise ValueError("epoch must be >= 2")
@@ -123,11 +164,51 @@ class AdmissionParams:
             if not 0 <= getattr(self, k) <= 10_000: raise ValueError(f"{k} must be in 0..10000")
         if self.commit_every < 1 or self.commit_lag < 1: raise ValueError("commit_every/commit_lag must be >= 1")
         if self.live_window < 1 or self.jail_blocks < 1: raise ValueError("live_window/jail_blocks must be >= 1")
+        for k in ("unbond_time", "evidence_max_age_time", "jail_time", "corr_mult", "corr_window"):
+            if type(getattr(self, k)) is not int or getattr(self, k) < 0:
+                raise ValueError(f"{k} must be a whole number >= 0")
+        if self.evidence_max_age_time and self.unbond_time <= self.evidence_max_age_time:
+            # V-104, the time form of the rule above. The release clock of an unbonded amount starts
+            # at the time mark after the set change that stops it voting: no earlier than the mark of
+            # any infraction it can still commit. Evidence of that infraction is then refused before
+            # the release. Strictly greater: the median time past may stay equal over several blocks.
+            raise ValueError("unbond_time must be > evidence_max_age_time")
         return self
 
     def to_dict(self): return asdict(self)
     @staticmethod
     def from_dict(d): return AdmissionParams(**d).validate()
+
+
+# Parameters added in RC7 (V-104, V-107). A chain whose stored parameters lack them was made by older
+# software, with another unbonding-queue layout and other rules: proto.node refuses to open it.
+RC7_FIELDS = ("unbond_time", "evidence_max_age_time", "jail_time", "corr_mult", "corr_window")
+
+# V-104: a network file's time periods. Each may be stated (whole seconds, > 0); one left out (or 0) is derived
+# from its block count and the file's block_interval, rounded so that the derived values always meet
+# the rule unbond_time > evidence_max_age_time (unbond and jail times up, the evidence time down). The
+# result enters the genesis state, so the chain id commits to the values actually used.
+TIME_FIELDS = (("unbond_time", "unbond_delay", "up"), ("evidence_max_age_time", "evidence_max_age", "down"),
+               ("jail_time", "jail_blocks", "up"))
+
+def network_params(admission: dict, block_interval) -> AdmissionParams:
+    from fractions import Fraction
+    if not isinstance(admission, dict): raise ValueError("admission must be an object of parameters")
+    d = dict(admission)
+    base = AdmissionParams(**{k: v for k, v in d.items() if k not in {f for f, _b, _r in TIME_FIELDS}})
+    for f, blocks, rnd in TIME_FIELDS:
+        if d.get(f, 0) != 0:                     # stated. Left out or 0: derived (a network cannot turn it off)
+            if type(d[f]) is not int or d[f] < 1:
+                raise ValueError(f"admission.{f} must be a whole number of seconds, at least 1")
+            continue
+        if isinstance(block_interval, bool) or not isinstance(block_interval, (int, float)) or not block_interval > 0:
+            raise ValueError(f"admission.{f} is not stated and cannot be derived: block_interval must be "
+                             "a number of seconds above 0")
+        x = getattr(base, blocks) * Fraction(str(block_interval))
+        d[f] = max(1, -(-x.numerator // x.denominator) if rnd == "up" else x.numerator // x.denominator)
+    if not admission.get("unbond_time") and d["unbond_time"] <= d["evidence_max_age_time"]:
+        d["unbond_time"] = d["evidence_max_age_time"] + 1        # only with a block_interval below 1 s
+    return AdmissionParams(**d).validate()
 
 
 # ---- trie helpers (work on State and on an overlay State alike) ----
@@ -136,8 +217,81 @@ def _get(state, key, default):
     return codec.decode(raw) if raw is not None else default
 
 def candidates(state) -> list:  return _get(state, K_CANDS, [])
-def unbonding_of(state, addr) -> list: return _get(state, K_UNB_OF + addr.encode(), [])
+def _unb_entries(state, addr) -> list: return _get(state, K_UNB_OF + addr.encode(), [])
+def unbonding_of(state, addr) -> list:
+    """[[release height, amount], ...] (earliest first). With unbond_time the release also waits for
+    the time (unbonding_detail)."""
+    return [[r, a] for r, a, _n in _unb_entries(state, addr)]
 def unbonding_total(state) -> int:     return _get(state, K_UNB_TOT, 0)
+
+
+# ---- time marks (V-104) ----
+MAX_BLOCKS_PER_MTP_SECOND = bt.MTP_WINDOW // 2 + 1     # 6: the median time past rises >= 1 s per 6 blocks
+
+def times_on(p) -> bool: return bool(p.unbond_time or p.evidence_max_age_time)
+
+def _mark_ring(p) -> int:
+    """Marks kept. Enough for every block whose evidence the time window can still accept, at the
+    fastest pace the chain rules allow (6 blocks per second of median time past), plus rounding."""
+    if not times_on(p): return 0
+    return MAX_BLOCKS_PER_MTP_SECOND * (p.evidence_max_age_time + 1) // p.epoch + 3
+
+def mark_index(h: int, p) -> int:
+    """The first time mark at or after height h (marks are at heights k*epoch + delay)."""
+    return max(0, -(-(h - p.delay) // p.epoch))
+
+def marks_last(state) -> int: return _get(state, K_TMARK, -1)
+
+def _mark_key(k, p): return K_TMARK + b"@" + str(k % _mark_ring(p)).encode()
+
+def _mark(state, k, p) -> int:
+    e = _get(state, _mark_key(k, p), None)
+    if e is None or e[0] != k: raise AdmissionError("time-mark ring is inconsistent")
+    return e[1]
+
+def mark_upper(state, k: int, p, now: int) -> int:
+    """An upper bound of the median time past at mark k: the mark itself, the oldest one kept if it is
+    gone (a later, so larger, value), or `now` if it is not recorded yet."""
+    last = marks_last(state)
+    if k > last: return now
+    return _mark(state, max(k, last - _mark_ring(p) + 1, 0), p)
+
+def _record_mark(state, height, p):
+    """end_block: at heights k*epoch + delay, record the parent's median time past."""
+    if not times_on(p) or height < p.delay or (height - p.delay) % p.epoch: return
+    now = bt.median_time_past(state)
+    if now is None: return
+    k = (height - p.delay) // p.epoch
+    state._w(_mark_key(k, p), codec.encode([k, now]))
+    state._w(K_TMARK, codec.encode(k))
+
+def evidence_fresh(state, h: int, height: int, p) -> bool:
+    """Whether evidence of an infraction at height h is still within the age limit in the block at
+    `height` on this state: within evidence_max_age blocks, OR within evidence_max_age_time seconds by
+    the time marks (V-104). Accepting is a suffix of heights, and it only shrinks as the chain grows."""
+    if h >= height - p.evidence_max_age: return True
+    if not p.evidence_max_age_time: return False
+    now = bt.median_time_past(state)
+    if now is None: return False
+    k, last = mark_index(h, p), marks_last(state)
+    if k > last: return True                              # its mark is not written yet: at most `now`
+    if k < last - _mark_ring(p) + 1: return False         # older than the kept marks
+    return now - _mark(state, k, p) <= p.evidence_max_age_time
+
+def evidence_horizon(state, height: int, p) -> int:
+    """The lowest infraction height that evidence (or a commit record) in a block at `height` or later
+    can still refer to on this chain. The validator-set history is kept back to it."""
+    hz = height - max(p.evidence_max_age, p.commit_lag)
+    now = bt.median_time_past(state)
+    if not p.evidence_max_age_time or now is None: return hz
+    last = marks_last(state)
+    lo, hi = max(0, last - _mark_ring(p) + 1), last + 1          # first fresh mark in [lo, last], else last + 1
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if now - _mark(state, mid, p) <= p.evidence_max_age_time: hi = mid
+        else: lo = mid + 1
+    first = 1 if lo == 0 else (lo - 1) * p.epoch + p.delay + 1
+    return min(hz, first)
 
 
 # ---- validator-set history (bounded per-change cost) ----
@@ -154,7 +308,12 @@ def unbonding_total(state) -> int:     return _get(state, K_UNB_TOT, 0)
 # R = max(evidence_max_age, commit_lag) + delay + 1 suffices: entries are written at most one per block,
 # so the live ones (the one in force at the horizon, and those effective after it, up to height + delay)
 # number at most R, and a new entry only overwrites one that is already dead.
-def _ring_size(p) -> int: return max(p.evidence_max_age, p.commit_lag) + p.delay + 1
+# V-104: with evidence_max_age_time the horizon (evidence_horizon) can lie further back, by at most the
+# blocks the kept time marks span, (marks + 1) * epoch; R covers that too. R is only a modulus: keys
+# exist for entries actually written.
+def _ring_size(p) -> int:
+    n = _mark_ring(p) if p.evidence_max_age_time else 0
+    return max(p.evidence_max_age, p.commit_lag, (n + 1) * p.epoch if n else 0) + p.delay + 1
 
 def _hk(H, tag, s, R): return H + tag + str(s % R).encode()
 
@@ -252,11 +411,18 @@ def stored_params(state):
     return AdmissionParams.from_dict(d) if d else None
 def burned(state) -> int:       return _get(state, K_BURN, 0)
 def liveness(state) -> dict:    return _get(state, K_LIVE, {})
-def jail_info(state, addr):     return tuple(_get(state, K_JAIL + addr.encode(), [0, 0]))
+def jail_info(state, addr):
+    """(jailed until height, tombstoned 0/1)."""
+    return tuple(_get(state, K_JAIL + addr.encode(), [0, 0])[:2])
+def jail_until_time(state, addr) -> int:
+    """V-104: the median time past an unjail also needs (0: none)."""
+    j = _get(state, K_JAIL + addr.encode(), [0, 0])
+    return j[2] if len(j) > 2 else 0
 def is_jailed(state, addr) -> bool:
     until, tomb = jail_info(state, addr)
     return bool(until or tomb)          # `until` stays set until an UNJAIL tx clears it
-def _set_jail(state, addr, until, tomb): state._w(K_JAIL + addr.encode(), codec.encode([until, tomb]))
+def _set_jail(state, addr, until, tomb, until_t=0):
+    state._w(K_JAIL + addr.encode(), codec.encode([until, tomb, until_t] if until_t else [until, tomb]))
 
 # ---- genesis stake locks ----
 # A lock is part of the genesis and nothing else can create, change or remove one. It limits only
@@ -370,42 +536,99 @@ def exit_leaving(cur: dict, addr: str, before: int, after: int) -> int:
     w = cur.get(addr, 0)
     return max(0, min(before, w) - min(after, w))
 
-# The withdrawal queue (bounded work per block). Pending release heights lie in (h, h + unbond_delay],
-# so they are distinct modulo unbond_delay: a ring of unbond_delay slots holds them, each block touches
-# only the slot that matures, and no key is left behind (the trie cannot delete). Each account also has
-# its own list, capped at max_unbonding, which slashing reads.
-def _slot_key(rel, p): return K_UNB_SLOT + str(rel % p.unbond_delay).encode()
+# The withdrawal queue (V-104: bounded work per block, release by blocks AND time). The unbonds of one
+# block form a BATCH, numbered in order; a ring of batches holds the pending ones (the trie cannot
+# delete: a released slot is overwritten with its number only, and slots are reused as the ring
+# wraps). Each batch records its release height (unbond height + unbond_delay) and the time mark whose
+# median time past starts its release clock: the first mark after the set change that stops the
+# unbonded stake voting (mark ceil(u / epoch), at height b + delay for the boundary b >= u). Release
+# heights rise with the batch number and marks never fall, so batches mature in order: each block
+# reads only the oldest pending batch, and releases at most UNBOND_RELEASES_PER_BLOCK of them.
+# Each account also has its own list, capped at max_unbonding, which slashing reads.
+UNBOND_RELEASES_PER_BLOCK = 64
 
-def _queue_add(state, addr, rel, amount, p):
-    mine = unbonding_of(state, addr)
-    if mine and mine[-1][0] == rel: mine[-1][1] += amount            # same block: one entry
-    else: mine.append([rel, amount])
+def _unb_ring(p) -> int: return 2 * p.unbond_delay     # pending batches; more waits (_queue_room)
+
+def unbond_mark(u: int, p) -> int:
+    """The time mark from which an amount unbonded at height u counts its unbond_time."""
+    return -(-u // p.epoch)
+
+def _batch_key(n, p): return K_UNB_B + str(n % _unb_ring(p)).encode()
+
+def _batch(state, n, p):
+    b = _get(state, _batch_key(n, p), None)
+    if b is None or b[0] != n or len(b) < 5: raise AdmissionError("unbonding queue is inconsistent")
+    return b
+
+def _queue_room(state, height, p):
+    """Raise if an unbond at `height` would need a new batch and the ring is full (only with a backlog
+    of about twice unbond_delay blocks that each carried an unbond)."""
+    head, nxt = _get(state, K_UNBQ, [0, 0])
+    if nxt > head and _batch(state, nxt - 1, p)[1] == height: return
+    if nxt - head >= _unb_ring(p):
+        raise AdmissionError("the unbonding queue is full; try again in a later block")
+
+def _queue_add(state, addr, height, amount, p):
+    head, nxt = _get(state, K_UNBQ, [0, 0])
+    b = _batch(state, nxt - 1, p) if nxt > head else None
+    if b is None or b[1] != height:
+        b = [nxt, height, height + p.unbond_delay, unbond_mark(height, p), []]; nxt += 1
+        state._w(K_UNBQ, codec.encode([head, nxt]))
+    for e in b[4]:
+        if e[0] == addr: e[1] += amount; break
+    else: b[4].append([addr, amount])
+    state._w(_batch_key(b[0], p), codec.encode(b))
+    mine = _unb_entries(state, addr)
+    if mine and mine[-1][2] == b[0]: mine[-1][1] += amount            # same block: one entry
+    else: mine.append([b[2], amount, b[0]])
     state._w(K_UNB_OF + addr.encode(), codec.encode(mine))
-    slot = _get(state, _slot_key(rel, p), [])
-    for e in slot:
-        if e[0] == rel and e[1] == addr: e[2] += amount; break
-    else: slot.append([rel, addr, amount])
-    state._w(_slot_key(rel, p), codec.encode(slot))
     state._w(K_UNB_TOT, codec.encode(unbonding_total(state) + amount))
 
-def _queue_take(state, addr, rel, amount, p):
-    """Remove `amount` of addr's entry maturing at `rel` (slashing)."""
-    mine = [[r, a - (amount if r == rel else 0)] for r, a in unbonding_of(state, addr)]
+def _queue_take(state, addr, n, amount, p):
+    """Remove `amount` of addr's entry in batch n (slashing)."""
+    mine = [[r, a - (amount if m == n else 0), m] for r, a, m in _unb_entries(state, addr)]
     state._w(K_UNB_OF + addr.encode(), codec.encode([e for e in mine if e[1] > 0]))
-    slot = [[r, v, a - (amount if (r, v) == (rel, addr) else 0)] for r, v, a in _get(state, _slot_key(rel, p), [])]
-    state._w(_slot_key(rel, p), codec.encode([e for e in slot if e[2] > 0]))
+    b = _batch(state, n, p)
+    b[4] = [[v, a - (amount if v == addr else 0)] for v, a in b[4]]
+    b[4] = [e for e in b[4] if e[1] > 0]
+    state._w(_batch_key(n, p), codec.encode(b))
     state._w(K_UNB_TOT, codec.encode(unbonding_total(state) - amount))
 
+def batch_due(state, b, height, p, now) -> bool:
+    """Whether batch `b` may be released in the block at `height` (`now`: the parent's median time past)."""
+    if height < b[2]: return False
+    if not p.unbond_time: return True
+    return now is not None and now >= mark_upper(state, b[3], p, now) + p.unbond_time
+
 def _queue_release(state, height, p):
-    key = _slot_key(height, p); slot = _get(state, key, [])
-    due = [e for e in slot if e[0] == height]
-    if not due: return
-    for rel, addr, amt in due:
-        a = state._get_acct(addr); a["bal"] += amt; state._put_acct(addr, a)
-        state._w(K_UNB_OF + addr.encode(),
-                 codec.encode([e for e in unbonding_of(state, addr) if e[0] != rel]))
-    state._w(key, codec.encode([e for e in slot if e[0] != height]))
-    state._w(K_UNB_TOT, codec.encode(unbonding_total(state) - sum(e[2] for e in due)))
+    q = _get(state, K_UNBQ, None)
+    if not q: return
+    head, nxt = q; done = 0; now = bt.median_time_past(state); gone = 0
+    while head < nxt and done < UNBOND_RELEASES_PER_BLOCK:
+        b = _batch(state, head, p)
+        if not batch_due(state, b, height, p, now): break
+        for addr, amt in b[4]:
+            a = state._get_acct(addr); a["bal"] += amt; state._put_acct(addr, a)
+            state._w(K_UNB_OF + addr.encode(),
+                     codec.encode([e for e in _unb_entries(state, addr) if e[2] != head]))
+            gone += amt
+        state._w(_batch_key(head, p), codec.encode([head]))         # released: only its number stays
+        head += 1; done += 1
+    if done:
+        state._w(K_UNBQ, codec.encode([head, nxt]))
+        if gone: state._w(K_UNB_TOT, codec.encode(unbonding_total(state) - gone))
+
+def unbonding_detail(state, addr, p) -> list:
+    """[{"amount", "height": release height, "not_before": median time past it also needs, or None if
+    there is no time condition, "mark_height": where that time is read if it is not known yet}, ...]."""
+    out = []
+    for rel, amt, n in _unb_entries(state, addr):
+        b = _batch(state, n, p); t = None
+        if p.unbond_time and b[3] <= marks_last(state):
+            t = mark_upper(state, b[3], p, 0) + p.unbond_time
+        out.append({"amount": amt, "height": rel, "not_before": t,
+                    "mark_height": b[3] * p.epoch + p.delay if p.unbond_time else None})
+    return out
 
 def _add_candidate(state, addr, p):
     """Keep the candidate list bounded. When full, a tombstoned candidate (it can never be selected
@@ -472,11 +695,18 @@ def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
     if 0 < left < p.min_bond: raise AdmissionError("remaining stake below min_bond (unbond all or less)")
     if left and amount < p.min_bond:
         raise AdmissionError(f"unbond below min_bond ({p.min_bond}); unbond at least that, or everything")
+    held = slash_pending(state, frm)
+    if held is not None:                                 # V-107: held until the penalty is settled
+        raise AdmissionError(f"stake is held until the correlated double-sign penalty for height {held[1]} "
+                             "is settled (when evidence of infractions near it can no longer be included)")
     rel = height + p.unbond_delay
-    mine = unbonding_of(state, frm)
-    if len(mine) >= p.max_unbonding and mine[-1][0] != rel:
+    mine = _unb_entries(state, frm)
+    head, nxt = _get(state, K_UNBQ, [0, 0])
+    same = bool(mine) and nxt > head and mine[-1][2] == nxt - 1 and _batch(state, nxt - 1, p)[1] == height
+    if len(mine) >= p.max_unbonding and not same:
         raise AdmissionError(f"too many pending withdrawals ({p.max_unbonding}); "
                              f"wait for one to be released (next at height {mine[0][0]})")
+    _queue_room(state, height, p)
     room, cur, used = exit_room(state, height, p)
     leaving = exit_leaving(cur, frm, a["stake"], left)
     if leaving > room:
@@ -490,7 +720,7 @@ def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
     state._put_acct(frm, a)
     if fee:
         f = state._get_acct(fee_to); f["bal"] += fee; state._put_acct(fee_to, f)
-    _queue_add(state, frm, rel, amount, p)
+    _queue_add(state, frm, height, amount, p)
     if left == 0:
         _set_cands(state, [x for x in candidates(state) if x != frm])
 
@@ -502,6 +732,12 @@ def apply_unjail(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
     if tomb: raise AdmissionError("tombstoned for double-signing: cannot unjail")
     if not until: raise AdmissionError("not jailed")
     if height < until: raise AdmissionError(f"jailed until height {until}")
+    until_t = jail_until_time(state, frm)                # V-104: and until a median time past
+    if until_t:
+        now = bt.median_time_past(state)
+        if now is None or now < until_t:
+            raise AdmissionError(f"jailed until chain time {bt.iso(until_t)} (median time past; now "
+                                 f"{bt.iso(now) if now is not None else 'unknown'})")
     if a["stake"] < p.min_bond: raise AdmissionError("stake below min_bond")
     a["bal"] -= fee; a["nonce"] = nonce; state._put_acct(frm, a)
     if fee:
@@ -534,9 +770,9 @@ def burn_bonded(state, addr, amount: int, p: "AdmissionParams") -> int:
     if take:
         a["stake"] -= take; state._put_acct(addr, a); left -= take
         if a["stake"] == 0: _set_cands(state, [x for x in candidates(state) if x != addr])
-    for rel, amt in reversed(unbonding_of(state, addr)):
+    for _rel, amt, n in reversed(_unb_entries(state, addr)):
         if not left: break
-        t = min(left, amt); _queue_take(state, addr, rel, t, p); left -= t
+        t = min(left, amt); _queue_take(state, addr, n, t, p); left -= t
     done = max(0, amount) - left
     if done:
         state._set_supply(state.supply() - done)
@@ -553,13 +789,62 @@ def evidence_error(reg, state, ev, height, p: AdmissionParams):
 def _check_evidence(reg, state, ev, height, p):
     if not isinstance(ev, dict) or not isinstance(ev.get("a"), dict): raise AdmissionError("evidence: wrong fields")
     h, v = ev["a"].get("h"), ev["a"].get("v")            # cheap state checks before any signature work
-    if not isinstance(h, int) or not height - p.evidence_max_age <= h < height:
+    # V-104: within evidence_max_age blocks OR evidence_max_age_time seconds (evidence_fresh)
+    if type(h) is not int or not 1 <= h < height or not evidence_fresh(state, h, height, p):
         raise AdmissionError("evidence outside the accepted age")
     vset = set_at(state, h)
     if not isinstance(v, str) or v not in vset: raise AdmissionError("evidence against a non-validator")
     if jail_info(state, v)[1]: raise AdmissionError("already tombstoned")
     evd.check_evidence(reg, ev, chain_id(state), keys_at(state, h))
-    return v, vset[v]
+    return v, vset[v], h, sum(vset.values())
+
+# ---- correlated double-sign penalty (V-107) ----
+# Ethereum's proportional slashing, kept integer-only and deterministic. Each offender gets a record
+# [addr, infraction height, weight at it, set total at it, burned so far, settled] in K_CORR (sorted by
+# infraction height). A record SETTLES at the first block where evidence of an infraction at its height
+# + corr_window can no longer be included (evidence_fresh: blocks and time), so no other offender
+# within the window can still join S. Then the offender's total penalty becomes
+#     min(weight, max(weight * double_sign_bps / 10000, weight * corr_mult * S / T))
+# (S: the weights of every record within corr_window of its height, its own included; T: the set's
+# total at its infraction), and the part not yet burned is burned from what is left of its stake.
+# Records stay while an unsettled record within corr_window may still count them. Tombstoned offenders
+# are rare and each is recorded once, so the list stays small.
+def slash_pending(state, addr):
+    """addr's unsettled correlation record, or None."""
+    return next((r for r in _get(state, K_CORR, []) if r[0] == addr and not r[5]), None)
+
+def correlation_records(state) -> list: return _get(state, K_CORR, [])
+
+def _hold_for_penalty(state, addr, p):
+    """Return addr's unbonding entries to its stake: they stay until the penalty is settled."""
+    back = 0
+    for _rel, amt, n in _unb_entries(state, addr):
+        _queue_take(state, addr, n, amt, p); back += amt
+    if back:
+        a = state._get_acct(addr); a["stake"] += back; state._put_acct(addr, a)
+
+def correlated_target(rec, recs, p) -> int:
+    """The total penalty of record `rec` given the records `recs` (integer pebbles)."""
+    v, h, w, total, _b, _s = rec
+    s = sum(x[2] for x in recs if abs(x[1] - h) <= p.corr_window)
+    base = w * p.double_sign_bps // 10_000
+    corr = w * p.corr_mult * s // total if total else w
+    return min(w, max(base, corr))
+
+def _settle_correlated(state, height, p):
+    recs = _get(state, K_CORR, None)
+    if not recs: return
+    changed = False
+    for r in recs:                                        # by infraction height: settles in order
+        if r[5]: continue
+        if evidence_fresh(state, r[1] + p.corr_window, height, p): break
+        extra = correlated_target(r, recs, p) - r[4]
+        if extra > 0: r[4] += burn_bonded(state, r[0], extra, p)
+        r[5] = 1; changed = True
+    if changed:
+        live = [x for x in recs if not x[5]]
+        state._w(K_CORR, codec.encode([x for x in recs if not x[5] or
+                                       any(abs(y[1] - x[1]) <= p.corr_window for y in live)]))
 
 def commit_target(height: int, p: AdmissionParams) -> int:
     """The height whose precommits the block at `height` must record, or 0 if it must carry none."""
@@ -572,9 +857,13 @@ def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set
     out = set(); h = blk.height
     if len(blk.evidence) > evd.MAX_EVIDENCE_PER_BLOCK: raise AdmissionError("too much evidence")
     for ev in blk.evidence:
-        v, weight = _check_evidence(reg, state, ev, h, p)
-        burn_bonded(state, v, weight * p.double_sign_bps // 10_000, p)
+        v, weight, at, total = _check_evidence(reg, state, ev, h, p)
+        done = burn_bonded(state, v, weight * p.double_sign_bps // 10_000, p)
         _set_jail(state, v, h, 1); out.add(v)            # a repeat in this block now fails the check
+        if p.corr_mult:                                  # V-107: the rest once the window is closed
+            _hold_for_penalty(state, v, p)
+            recs = _get(state, K_CORR, []) + [[v, at, weight, total, done, 0]]
+            state._w(K_CORR, codec.encode(sorted(recs, key=lambda x: (x[1], x[0]))))
     target = commit_target(h, p)
     if not target:
         if blk.commit: raise AdmissionError("unexpected commit record")
@@ -590,7 +879,9 @@ def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set
             seen += 1; missed += v not in signed
             if missed > p.live_window - need:            # can no longer reach the minimum
                 burn_bonded(state, v, vset[v] * p.downtime_bps // 10_000, p)
-                _set_jail(state, v, h + p.jail_blocks, 0); out.add(v)
+                now = bt.median_time_past(state)         # V-104: unjail also waits jail_time
+                _set_jail(state, v, h + p.jail_blocks, 0,
+                          now + p.jail_time if p.jail_time and now is not None else 0); out.add(v)
             elif seen < p.live_window:
                 new[v] = [seen, missed]                  # a full window starts afresh
         state._w(K_LIVE, codec.encode(new))
@@ -600,31 +891,50 @@ def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set
 
 # ---- set selection ----
 def select(state, current: dict, p: AdmissionParams) -> dict:
-    """The deterministic set function. `current` is the set most recently scheduled."""
-    ranked = []
+    """The deterministic set function. `current` is the set most recently scheduled.
+
+    V-103: an incumbent starts from min(stake, its weight in `current`): a fall in stake applies at
+    once, so weight never exceeds stake. Then every candidate is taken in rank order (stake
+    descending, then address): an incumbent's increase (stake - weight) is granted as far as the entry
+    cap allows, possibly in part; a newcomer enters whole if the cap allows. `came` is all weight that
+    entered in this transition, newcomers' and increases alike, and came * 3 < total holds after
+    every step, so it holds for the result. Members are ranked by stake, not weight: a member whose
+    increase waits is not displaced by a newcomer with less stake."""
+    stake, ranked = {}, []
     for addr in candidates(state):
         if is_jailed(state, addr): continue
         s = state._get_acct(addr)["stake"]
-        if s >= p.min_bond: ranked.append((-s, addr))
+        if s >= p.min_bond: ranked.append((-s, addr)); stake[addr] = s
     ranked.sort()
-    ranked = [(addr, -ns) for ns, addr in ranked]
-    stay = [(a, w) for a, w in ranked if a in current][:p.max_validators]
-    if not stay:
-        return dict(ranked[:p.max_validators])     # no incumbent left: the cap cannot apply (documented)
-    out = dict(stay); entering = set()
-    for a, w in ranked:              # rank order
-        if a in current: continue
-        came = sum(out[x] for x in entering)
+    ranked = [addr for _ns, addr in ranked]
+    stay = [a for a in ranked if a in current][:p.max_validators]
+    if not stay:                     # no incumbent left: the cap cannot apply (documented)
+        return {a: stake[a] for a in ranked[:p.max_validators]}
+    out = {a: min(stake[a], current[a]) for a in stay}
+    rank = lambda x: (-stake[x], x)
+    inc = {}; came = 0; total = sum(out.values()); blocked = False
+    for a in ranked:                 # rank order
+        if a in out:                 # an incumbent: its increase, as far as the cap allows
+            want = stake[a] - out[a]
+            x = min(want, (total - 3 * came - 1) // 2)      # largest x with (came + x) * 3 < total + x
+            if x > 0:
+                out[a] += x; inc[a] = x; came += x; total += x
+            continue
+        if a in current or blocked: continue   # an incumbent beyond max_validators; or nobody can enter
+        w = stake[a]
         if len(out) < p.max_validators:
-            if (came + w) * 3 < sum(out.values()) + w:
-                out[a] = w; entering.add(a)
+            if (came + w) * 3 < total + w:
+                out[a] = w; inc[a] = w; came += w; total += w
             continue
         # full: take the lowest-ranked member's place, if this newcomer outranks it and the cap holds
-        low = max(out, key=lambda x: (-out[x], x))
-        if (-w, a) > (-out[low], low): break        # nobody further down outranks it either
-        came_after = came - (out[low] if low in entering else 0) + w
-        if came_after * 3 < sum(out.values()) - out[low] + w:
-            del out[low]; entering.discard(low); out[a] = w; entering.add(a)
+        low = max(out, key=rank)
+        if rank(a) > rank(low):
+            blocked = True           # nobody further down outranks it either; increases still apply
+            continue
+        came_after = came - inc.get(low, 0) + w
+        if came_after * 3 < total - out[low] + w:
+            total += w - out[low]; came = came_after
+            del out[low]; inc.pop(low, None); out[a] = w; inc[a] = w
     return out
 
 
@@ -633,6 +943,8 @@ def end_block(state, height: int, p: AdmissionParams, removed=()):
     the next set at an epoch boundary, or at once if validators were `removed`. At most one entry per
     block, and the activation delay is constant, so effective heights are strictly increasing.
     Deterministic in (state, height, params)."""
+    _record_mark(state, height, p)                               # V-104
+    _settle_correlated(state, height, p)                         # V-107: before any release
     _queue_release(state, height, p)
     if height % p.epoch != 0 and not removed:
         return
@@ -644,7 +956,7 @@ def end_block(state, height: int, p: AdmissionParams, removed=()):
     if not new: return
     # keep every set (and key map) that evidence or a commit record can still refer to, plus anything
     # pending; one new entry per change, whatever the window (see "validator-set history" above)
-    horizon = height - max(p.evidence_max_age, p.commit_lag)
+    horizon = evidence_horizon(state, height, p)                 # V-104: blocks or time, the older
     if new != current:
         _hist_append(state, H_VSET, height + p.delay, new, horizon, p)
     keys = _set_keys(state, new)                                 # V-094: rotations apply here

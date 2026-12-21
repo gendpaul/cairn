@@ -658,7 +658,8 @@ class ConsensusValidator:
     def _prune_evidence(self):
         """After a block: drop evidence that can no longer be included (punished or expired)."""
         p = self.node.admission; h = self.node.height() + 1
-        drop = [v for v, e in self._evpool.items() if e["a"]["h"] < h - p.evidence_max_age
+        drop = [v for v, e in self._evpool.items()      # V-104: the age rule counts time as well
+                if not adm.evidence_fresh(self.node.state, e["a"]["h"], h, p)
                 or adm.jail_info(self.node.state, v)[1]]
         if drop:
             for v in drop: del self._evpool[v]

@@ -193,11 +193,22 @@ class TestAdmissionRules(unittest.TestCase):
             _advance(n, 1, [_tx(u, 500 * PEB, 1, kind="bond")])   # would be > 1/3 of the new total
             _advance(n, 3)
             self.assertNotIn(u[0], n.validator_set_at(6), "newcomer alone may not hold a blocking third")
-            # incumbents bond more over time; once the newcomer is < 1/3 of the total it is admitted
+            # incumbents bond more over time; once the newcomer is < 1/3 of the total it is admitted.
+            # Changed with V-103: the incumbents' increases now count toward the same entry cap, so
+            # their weight grows by less than half the total per boundary, and the newcomer is
+            # admitted only after several boundaries (it used to be admitted at the first one).
             for i, v in enumerate(VALS):
                 _advance(n, 1, [_tx(v, 400 * PEB, 1, kind="bond")])
-            while n.height() % P.epoch != 0: _advance(n)
-            self.assertIn(u[0], n.validator_set_at(n.height() + P.delay))
+            boundaries = 0
+            while u[0] not in n.validator_set_at(n.height() + P.delay):
+                _advance(n); boundaries += n.height() % P.epoch == 0
+                self.assertLess(boundaries, 200)
+                if n.height() % P.epoch == 0:
+                    s = n.validator_set_at(n.height() + P.delay)
+                    self.assertTrue(all(w <= n.state.stake(a) for a, w in s.items()), "weight never above stake")
+            self.assertGreater(boundaries, 3, "the incumbents' 1,600 CRN could not all count at once")
+            s = n.validator_set_at(n.height() + P.delay)
+            self.assertEqual(s[u[0]], 500 * PEB)
 
     def test_min_bond_and_dust(self):
         with tempfile.TemporaryDirectory() as d:
@@ -379,8 +390,11 @@ class TestWithdrawalQueue(unittest.TestCase):
             n, _ = self._rich(d); u = USERS[0]; nonce = 2
             for i in range(60):
                 _advance(n, 1, [_tx(u, 100, nonce, kind="unbond")] if i % 3 == 0 else []); nonce += i % 3 == 0
-            slots = [k for k in n.state.t.leaves() if k.startswith(adm.K_UNB_SLOT)]
-            self.assertLessEqual(len(slots), P.unbond_delay, "ring slots are reused")
+            # V-104: the queue is a ring of per-block batches (2 * unbond_delay slots) instead of a ring
+            # of unbond_delay release-height slots; the bound is what this test keeps checking
+            slots = [k for k in n.state.t.leaves() if k.startswith(adm.K_UNB_B)]
+            self.assertLessEqual(len(slots), 2 * P.unbond_delay, "ring slots are reused")
+            self.assertEqual(adm.unbonding_total(n.state), sum(a for _r, a in adm.unbonding_of(n.state, u[0])))
 
     def test_matches_a_simple_model(self):
         """Random bonds, unbonds and slashes over 150 blocks, against a plain list with the old meaning."""

@@ -140,9 +140,27 @@ block it sees as early, and a validator whose clock is behind votes against hone
 A clock that runs ahead makes a validator propose blocks that others refuse until their clocks
 catch up.
 
-Heights still measure the security windows: `unbond_delay`, `evidence_max_age`, `jail_blocks`,
-the epoch and a transaction's `exp`. Like Bitcoin's coinbase maturity (100 blocks), these count
-blocks because they protect consensus, which happens per block, not per second.
+**Security periods count blocks and time.** Nothing makes blocks come every 5 seconds. If the
+periods that protect the chain counted only blocks, faster blocks would shorten them: at one
+block a second, 21 days of unbonding would last 4.2 days. So each of them also has a length in
+seconds of median time past, like Bitcoin's relative lock times (BIP68, judged by the median
+since BIP113), and the longer of the two applies:
+
+- Unbonded stake comes back after `unbond_delay` blocks and `unbond_time` seconds. The seconds
+  count from the first time mark after the set change that stops the stake voting (see below).
+- Proof of double-signing is accepted for `evidence_max_age` blocks or `evidence_max_age_time`
+  seconds after the infraction, whichever lasts longer.
+- A jailed validator can unjail after `jail_blocks` blocks and `jail_time` seconds.
+
+The chain reads these times from **time marks**: at every height `k × epoch + delay` it records
+the median time past in its state. The time of an infraction is taken as the next mark after
+it, which is never earlier than the real time, so evidence is never refused too early. The
+marks kept cover the evidence window even at the fastest pace the rules allow (the median rises
+at least one second every six blocks), so the state stays bounded.
+
+Other things still count blocks: the epoch (how often the set can change, not a protection
+period), `delay`, the liveness window, the exit limit's window, and a transaction's `exp`. Like
+Bitcoin's coinbase maturity (100 blocks), they follow the chain's own steps.
 
 ## Checkpoints and the weak-subjectivity period
 
@@ -204,9 +222,13 @@ and says what a new node's operator must do.
   history only when it reaches the checkpoint height. Until then its balances may be false.
 - The tip is what peers report. A node connected only to attackers can be shown a low tip.
 - The chain accepts proof of double-signing only for `evidence_max_age` blocks (100 by
-  default). A false history older than that goes unpunished even while its signers are still
-  bonded. A main network should raise `evidence_max_age` together with `unbond_delay` (the
-  proposal sets it to 21 days less one epoch).
+  default) or `evidence_max_age_time` seconds, whichever lasts longer. A false history older
+  than that goes unpunished even while its signers are still bonded. A main network should
+  raise both together with `unbond_delay` and `unbond_time` (the proposal sets the evidence
+  window to 21 days less one epoch, and 21 days less one hour).
+- The window above is counted in blocks. Unbonded stake now also waits `unbond_time`, so it
+  stays slashable at least that long; when blocks come faster than planned, the protection
+  lasts longer than the window in blocks suggests, never shorter.
 
 **Not a chain rule.** Checkpoints and this check change only what your node accepts. They do
 not change the chain ID, blocks or messages, and nodes from before them ignore the network
@@ -584,6 +606,49 @@ This is a chain rule, and every network relaunches:
 - Start every node from a fresh directory. The new software refuses to open a chain database
   made before block times, with a message that names this section.
 - Before starting, make sure every validator's clock is right (NTP).
+
+## Upgrading: security periods in time, entry cap and correlated penalty
+
+Three consensus changes, released together. All validators of a network upgrade together, and
+every network relaunches.
+
+**Security periods in time (V-104).** Unbonding, evidence age and jailing now count seconds of
+median time past as well as blocks ([Block times](#block-times)). Faster blocks can no longer
+shorten them.
+
+- New network-file parameters: `unbond_time`, `evidence_max_age_time` and `jail_time`, in
+  seconds. A file that leaves one out (or sets it to 0) gets it from the block count times
+  `block_interval`. The values used enter the starting state, so the chain ID commits to them.
+- A new rule: `unbond_time` must be greater than `evidence_max_age_time`.
+- Unbonded stake comes back when both its blocks and its time have passed. At the planned pace
+  that is about one epoch later than before (the time counts from the set change that stops
+  the stake voting). The wallet's `stake` shows both.
+
+**Entry cap counts top-ups (V-103).** A validator already in the set that bonds more no longer
+gets all of it as voting weight at the next set change. Its increase counts toward the same
+limit as newcomers: weight entering the set in one change stays below a third of the new total.
+The rest joins over the following epochs. A validator's voting weight can therefore be below its
+stake for a while; it is never above it. Rewards and proposer turns follow the voting weight.
+
+**Correlated double-sign penalty (V-107).** A double-sign still burns the base fraction
+(`double_sign_bps`, 5 %) of the offender's voting weight at once and tombstones the key. Later,
+when no more evidence of infractions near it can be included, the total penalty becomes
+`corr_mult` (3) times the share of the stake punished for infractions within `corr_window`
+blocks of it, at least the base and at most 100 %. A small validator's single mistake still
+costs about 5 %. A third of the stake double-signing together loses all of its weight. Until
+then the offender's stake is held: anything it was unbonding returns to its stake, and it cannot
+unbond. New network-file parameters: `corr_mult` and `corr_window`.
+
+What to do:
+
+- Write a new network file (the new parameters are optional; see
+  [Network files](NETWORK_FILE.md)), compute the chain ID again with `network-id`, and publish
+  the file and ID.
+- Start every node from a fresh directory. The new software refuses to open a chain database
+  made by older software, with a message that names this section.
+- Old and new nodes cannot follow the same chain: the rules for releasing stake, accepting
+  evidence, choosing the set and burning differ, so their states would split.
+- No transaction, vote or block format changed.
 
 ## What a node does not do yet
 

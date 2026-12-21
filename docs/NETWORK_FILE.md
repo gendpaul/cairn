@@ -38,7 +38,7 @@ connect. Whoever launches a network publishes it; node operators pass it to
 | `genesis_message` | required: one line of printable ASCII text, at most 256 characters, unique to this launch. It enters the chain ID and is recorded in the starting state, like the newspaper headline in Bitcoin's first block. Use the launch date and a headline from that day |
 | `genesis_time` | required: when the chain starts, as Unix seconds or a UTC date written `YYYY-MM-DDTHH:MM:SSZ`. Block 1's time must be after it, and stake locks cannot start before it. It enters the chain ID, like the timestamp in Bitcoin's first block. Set it to the planned launch moment; blocks follow the validators' clocks from then on ([Block times](NODE.md#block-times)) |
 | `chain_id` | the ID the file produces ([below](#the-chain-id)). Required: `init` refuses a file without it, or one whose contents produce a different ID |
-| `block_interval` | target seconds between blocks (a pace honest validators keep, not a chain rule) |
+| `block_interval` | target seconds between blocks (a pace honest validators keep, not a chain rule). Also used to fill in the admission time periods a file leaves out (below) |
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
 | `admission` | validator-admission parameters (any field of `AdmissionParams` in `proto/admission.py`; omitted fields take the defaults listed in [Becoming a validator](VALIDATOR.md#defaults), which are test-network values; [Main network parameters](MAINNET_PARAMETERS.md) proposes a main network's) |
 | `consensus_keys` | optional: `{account: consensus key address}` for starting validators, so their nodes never hold account keys ([details](VALIDATOR.md#genesis-validators)). It changes the chain ID |
@@ -79,10 +79,39 @@ Rules checked when the file is loaded:
 - `admission` is required. The node program runs only networks with on-chain validator
   admission.
 - The parameters must be consistent, for example `unbond_delay ≥ epoch + delay +
-  evidence_max_age`, so stake cannot leave before misbehaviour can still be punished.
+  evidence_max_age` and `unbond_time > evidence_max_age_time`, so stake cannot leave before
+  misbehaviour can still be punished.
+- The time periods `unbond_time`, `evidence_max_age_time` and `jail_time` (seconds) may be
+  stated as whole numbers of 1 or more. One left out, or set to 0, is filled in from its block
+  count times `block_interval`: `unbond_delay` and `jail_blocks` rounded up,
+  `evidence_max_age` rounded down. A network file cannot turn these time limits off. The values
+  used are part of the starting state, so the chain ID commits to them.
 - The total of balances and stakes must not exceed the 100,000,000 CRN cap.
 - Each checkpoint must be a height of 1 or more and a 64-character lowercase hex block ID, and
   one height may not name two blocks.
+
+### Security periods: blocks and time
+
+Three periods protect the chain. Each has a length in blocks and a length in seconds of median
+time past ([Block times](NODE.md#block-times)), so blocks that come faster than planned cannot
+shorten them:
+
+| Blocks | Seconds | Rule |
+|---|---|---|
+| `unbond_delay` | `unbond_time` | unbonded stake comes back when both have passed. The seconds count from the first time mark after the set change that stops the stake voting |
+| `evidence_max_age` | `evidence_max_age_time` | proof of double-signing is refused only when both have passed since the infraction |
+| `jail_blocks` | `jail_time` | a jailed validator can unjail when both have passed |
+
+The epoch stays in blocks. It sets how often the validator set can change; it does not protect
+anything by lasting long.
+
+### Double-sign penalty
+
+`double_sign_bps` (in 1/10,000) of the offender's voting weight at the infraction burns when the
+evidence is included. Later, once no more evidence of infractions within `corr_window` blocks of
+it can be included, the total penalty becomes `corr_mult` times the share of the stake punished
+for infractions within that window, at least `double_sign_bps` and at most all of the weight.
+`corr_mult` 0 keeps only the first part. See [Becoming a validator](VALIDATOR.md#penalties).
 
 ## The chain ID
 

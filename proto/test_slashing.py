@@ -99,8 +99,20 @@ class TestDoubleSign(unittest.TestCase):
             self.assertNotIn(bad[0], n.validator_set_at(99), "the epoch selection does not bring it back")
             for t in (_tx(bad, "bond", 100, 1), _tx(bad, "unjail", 0, 1)):
                 self.assertIn("tombstoned", n.block_error(c.block([t])))
-            self.assertIsNone(n.block_error(c.block([_tx(bad, "unbond", W - W * 5 // 100, 1)])),
-                              "the rest of the stake can still be withdrawn")
+            # Changed with V-107: the rest of the stake is held until the correlated penalty is settled
+            # (it used to be withdrawable at once). Settled at the first height where evidence of an
+            # infraction at 3 + corr_window can no longer be included: 3 + 100 + 8 + 1 = 112. Alone,
+            # this validator holds 1/4 of the stake, so its total penalty is 3 * 1/4 = 75 % of its weight.
+            self.assertIn("held until the correlated double-sign penalty",
+                          n.block_error(c.block([_tx(bad, "unbond", W - W * 5 // 100, 1)])))
+            c.to(111)
+            self.assertEqual(n.state.stake(bad[0]), W - W * 5 // 100, "nothing more before the window closes")
+            c.to(112)
+            self.assertEqual(n.state.stake(bad[0]), W - W * 3 // 4)
+            self.assertEqual(adm.burned(n.state), W * 3 // 4)
+            self.assertEqual(_held(n), n.state.supply())
+            self.assertIsNone(n.block_error(c.block([_tx(bad, "unbond", W - W * 3 // 4, 1)])),
+                              "the rest of the stake can be withdrawn once the penalty is settled")
             self.assertTrue(n.recover_and_verify())
 
     def test_punished_once(self):
@@ -119,8 +131,19 @@ class TestDoubleSign(unittest.TestCase):
             c.step([_tx(bad, "unbond", W, 1)])                               # h=4, release at 24
             self.assertEqual(n.state.stake(bad[0]), 0)
             c.step(ev=[_ev(bad, 3, n.chain_id)])
-            self.assertEqual(adm.unbonding_of(n.state, bad[0]), [[24, W - W * 5 // 100]])
-            self.assertEqual(adm.unbonding_total(n.state), W - W * 5 // 100)
+            # Changed with V-107: the base penalty still comes out of the unbonding queue, and what is
+            # left of the queue returns to the stake, held until the correlated penalty is settled (it
+            # used to stay in the queue and be released at 24, before that penalty could be known)
+            self.assertEqual(adm.unbonding_of(n.state, bad[0]), [])
+            self.assertEqual(adm.unbonding_total(n.state), 0)
+            self.assertEqual(n.state.stake(bad[0]), W - W * 5 // 100)
+            self.assertEqual(_held(n), n.state.supply())
+            bal = n.state.balance(bad[0])
+            c.up = [k[0] for k in K[:3]]; c.to(30)
+            self.assertEqual(n.state.balance(bad[0]), bal, "nothing released at 24")
+            self.assertIn("held", n.block_error(c.block([_tx(bad, "unbond", W - W * 5 // 100, 2)])))
+            c.to(112)
+            self.assertEqual(n.state.stake(bad[0]), W - W * 3 // 4, "the delayed part reached it")
             self.assertEqual(_held(n), n.state.supply())
 
     def test_worst_case_window_is_covered(self):
