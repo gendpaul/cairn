@@ -53,8 +53,8 @@ class Node:
         self._explicit_policy = policy
         self.policy = policy or self._policy_from_meta()
         a = self._meta("admission", None)                  # V-031: on-chain admission, fixed at genesis
+        if a: self._refuse_legacy_state(a)                  # before parsing: RC7 parameters do not parse
         self.admission = adm.AdmissionParams.from_dict(a) if a else None
-        if self.admission is not None: self._refuse_legacy_state(a)
         self.chain_id = adm.chain_id(self.state) if self.admission else None   # bound into votes (V-058)
         if self.admission is not None:
             self.adopt_set_for(self.height() + 1)
@@ -171,6 +171,9 @@ class Node:
             self.finality = FinalityTracker(self.validators)
 
     def _refuse_legacy_state(self, params: dict | None = None):
+        if params is not None and any(k in params for k in adm.RC7_ONLY_FIELDS):
+            self.db.close()                              # RC8 (S-1): another correlated-penalty rule
+            raise ValueError(adm.RC7_CHAIN_REFUSED)
         if params is not None and not all(k in params for k in adm.RC7_FIELDS):
             # V-103/V-104/V-107: new parameters and queue layout; an older chain would run other rules
             self.db.close()

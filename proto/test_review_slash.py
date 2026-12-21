@@ -11,7 +11,11 @@ Findings demonstrated here (S- ids from the review report):
   S-3  the denominator T (the set in force at the infraction) shrinks when an earlier offender's
        evidence was included and removed it before the infraction: the same infractions give
        different burns depending on when the evidence was included.
-Tests that show a bug assert the intended behaviour and are marked @unittest.expectedFailure.
+Tests that showed a bug assert the intended behaviour; they were marked @unittest.expectedFailure
+until RC8 fixed it (S-1: correlation by inclusion height, peak weight; S-2: the pool keeps the newest
+evidence; S-3: correlated offenders that already left the set still count in T). The "measured" tests
+now assert the RC8 outcome, and the properties check the RC8 specification (proto/admission.py,
+"correlated double-sign penalty").
 
 Two harnesses:
   * Model: proto.txmodel.State driven through admission.process_accountability and end_block, with
@@ -49,11 +53,32 @@ def fev(v, h):
     return {"a": {"h": h, "v": v}, "b": {"h": h, "v": v}}
 
 
-def spec_target(w, T, S, p):
-    """The specification (REPORT.md, section 2.1), written independently of admission.py."""
-    base = w * p.double_sign_bps // 10_000
-    corr = (w * p.corr_mult * S) // T
-    return min(w, max(base, corr))
+def spec_burns(m, p, addrs, w0):
+    """The RC8 specification (docs/VALIDATOR.md, penalties), written independently of admission.py
+    from what the model observed: each offender's infraction h and inclusion block x, the set and the
+    median time past seen by every block, and the time marks (the median time past seen by each block
+    k * epoch + delay). w0: the offenders' peak weights (their genesis weights in these scenarios,
+    where weights only fall). Returns ({v: total penalty}, {v: offenders counted with v})."""
+    X = p.evidence_max_age + p.epoch + p.delay; emt = p.evidence_max_age_time
+    inc = {v: m.inc[v] for v in addrs}
+    def mark(x):                                   # the mark at or after x + delay - 1
+        k = max(0, -(-(x - 1) // p.epoch))
+        return m.mtp_at.get(k * p.epoch + p.delay)
+    def corr(a, b):
+        e, l = (a, b) if inc[a][1] <= inc[b][1] else (b, a)
+        if inc[l][1] - inc[e][1] <= X: return True
+        te, tl = mark(inc[e][1]), m.mtp_at[inc[l][1]]
+        return bool(emt) and te is not None and tl is not None and tl - te <= emt
+    out, groups = {}, {}
+    for v in addrs:
+        g = [u for u in addrs if corr(u, v)]; groups[v] = g
+        S = sum(w0[u] for u in g)
+        back = lambda y: sum(m.sets[inc[u][1]].get(u, 0) for u in g if inc[u][1] + p.delay <= y)
+        h, x = inc[v]
+        T = min(m.tot[h] + back(h), m.tot[x] + back(x))
+        w = w0[v]
+        out[v] = min(w, max(w * p.double_sign_bps // 10_000, w * p.corr_mult * S // T))
+    return out, groups
 
 
 def held(state) -> int:
@@ -73,12 +98,16 @@ class Model:
             bt.set_genesis_time(self.st, T0); self.t = T0
         for a, amt, cliff, end in locks: adm.set_genesis_lock(self.st, a, amt, cliff, end)
         adm.genesis_set(self.st, p, "cairn-review", "correlated slashing review model")
-        self.h = 0; self.seen = {}          # v -> (h, w, T) as recorded at inclusion
+        self.h = 0; self.seen = {}          # v -> its correlation record as written at inclusion
+        self.inc = {}                       # v -> (infraction h, inclusion block x)
+        self.tot = {}; self.sets = {}; self.mtp_at = {}     # per block: the set in force, the MTP it saw
 
     def mtp(self): return bt.median_time_past(self.st)
 
     def block(self, ev=(), txs=(), dt=5):
         h = self.h + 1
+        s = adm.set_at(self.st, h); self.sets[h] = dict(s); self.tot[h] = sum(s.values())
+        self.mtp_at[h] = bt.median_time_past(self.st)
         for f in txs: f(self.st, h)
         blk = SimpleNamespace(height=h, evidence=list(ev), commit=[])
         with mock.patch.object(adm.evd, "check_evidence", _fake_check):
@@ -89,7 +118,8 @@ class Model:
             bt.record_time(self.st, self.t)
         self.h = h
         for r in adm.correlation_records(self.st):
-            self.seen.setdefault(r[0], (r[1], r[2], r[3]))
+            self.seen.setdefault(r[adm.R_ADDR], list(r))
+            self.inc.setdefault(r[adm.R_ADDR], (r[adm.R_H], r[adm.R_X]))
         assert self.st.supply() == held(self.st), "supply != balances + stake + queue"
 
     def error(self, ev):
@@ -103,7 +133,7 @@ class Model:
 
     def settle_all(self, limit=20_000, dt=5):
         n = 0
-        while any(not r[5] for r in adm.correlation_records(self.st)):
+        while any(not r[adm.R_SETTLED] for r in adm.correlation_records(self.st)):
             self.block(dt=dt); n += 1
             assert n < limit, "never settled"
 
@@ -118,7 +148,7 @@ def scenario(draw, interleave=False):
     n = draw(st.integers(3, 8), "validators")
     stakes = draw(st.lists(st.sampled_from([100, 150, 300, 1000, 5000, 77_777]), min_size=n, max_size=n), "stakes")
     epoch = draw(st.integers(2, 8), "epoch"); delay = draw(st.integers(1, epoch - 1), "delay")
-    W_ = draw(st.integers(0, 6), "corr_window")
+    W_ = draw(st.integers(0, 6), "corr_window")        # RC7's window; now only a lower bound for the age
     ema = draw(st.integers(max(2, W_), 30), "evidence_max_age")
     times = draw(st.booleans(), "times")
     emt = draw(st.integers(1, 200), "evidence_max_age_time") if times else 0
@@ -126,7 +156,7 @@ def scenario(draw, interleave=False):
                         unbond_delay=epoch + delay + ema + draw(st.integers(0, 5), "extra"),
                         evidence_max_age=ema, commit_every=10**6, max_unbonding=3,
                         double_sign_bps=draw(st.sampled_from([0, 1, 500, 3333, 10_000]), "bps"),
-                        corr_mult=draw(st.sampled_from([1, 2, 3, 7]), "corr_mult"), corr_window=W_,
+                        corr_mult=draw(st.sampled_from([1, 2, 3, 7]), "corr_mult"),
                         unbond_time=emt + draw(st.integers(1, 50), "ut") if times else 0,
                         evidence_max_age_time=emt).validate()
     k = draw(st.integers(1, n), "offenders")
@@ -174,13 +204,13 @@ def run(sc, incl, order_seed=0):
 
 def check_spec(tc, m, sc, addrs, genesis_holdings):
     p = sc["p"]; total = 0
-    recs = {v: m.seen[v] for v in addrs}
+    spec, groups = spec_burns(m, p, addrs, genesis_holdings)
     for v in addrs:
-        h, w, T = recs[v]
-        S = sum(w2 for (h2, w2, _t) in recs.values() if abs(h2 - h) <= p.corr_window)
-        want = spec_target(w, T, S, p)
+        w = genesis_holdings[v]; h, x = m.inc[v]
+        tc.assertEqual(m.seen[v][adm.R_W], w, "peak weight: weights only fall in these scenarios")
+        want = spec[v]
         got = genesis_holdings[v] - (m.st.stake(v) + sum(a for _r, a in adm.unbonding_of(m.st, v)))
-        tc.assertEqual(got, want, (v, h, w, T, S))
+        tc.assertEqual(got, want, (v, h, x, w, groups[v]))
         tc.assertLessEqual(got, w)
         tc.assertIsNone(adm.slash_pending(m.st, v))
         tc.assertEqual(adm.jail_info(m.st, v)[1], 1)
@@ -197,30 +227,38 @@ class TestProperties(unittest.TestCase):
     @settings(max_examples=int(os.environ.get("CAIRN_REVIEW_EXAMPLES", "150")), deadline=None,
               suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
     def test_order_independent_and_matches_spec(self, sc, data):
-        """Inclusions after the last infraction: any two schedules (blocks and order within a block)
-        give the same burns, equal to the specification, and the supply falls by exactly them."""
+        """Inclusions after the last infraction, while all are fresh: every offender counts with every
+        other (RC8, S-1), the burns equal the specification, and the supply falls by exactly them. The
+        order within a block never matters. Changed for RC8: burns now depend on the inclusion blocks
+        only through T, the total at the inclusion; while no weight changes (no offender unbonds), any
+        two schedules give the same burns (the correlated offenders already removed count in T: S-3)."""
         hold0 = dict(zip(ADDRS, sc["stakes"]))
         m1, addrs = run(sc, sc["incl"], 0)
+        m1b, _ = run(sc, sc["incl"], 777)                  # the same blocks, other orders within them
         incl2 = [data.draw(st.integers(sc["hi"] + 1, min(sc["hs"]) + sc["p"].evidence_max_age), "incl2")
                  for _ in sc["hs"]]
         m2, _ = run(sc, incl2, 12345)
-        for v in addrs:
-            self.assertEqual(m1.st.stake(v), m2.st.stake(v), v)
-            self.assertEqual(adm.unbonding_of(m1.st, v), adm.unbonding_of(m2.st, v), v)
-        self.assertEqual(adm.burned(m1.st), adm.burned(m2.st))
-        check_spec(self, m1, sc, addrs, hold0)
-        check_spec(self, m2, sc, addrs, hold0)
-        for v in addrs:     # nothing changed the set before the last infraction: T and w are genesis values
-            self.assertEqual(m1.seen[v][1:], (hold0[v], sum(sc["stakes"])))
+        same = [(m1b, True), (m2, not any(sc["unb"]))]
+        for m, eq in same:
+            if not eq: continue
+            for v in addrs:
+                self.assertEqual(m1.st.stake(v), m.st.stake(v), v)
+                self.assertEqual(adm.unbonding_of(m1.st, v), adm.unbonding_of(m.st, v), v)
+            self.assertEqual(adm.burned(m1.st), adm.burned(m.st))
+        for m in (m1, m2):
+            check_spec(self, m, sc, addrs, hold0)
+            _spec, groups = spec_burns(m, sc["p"], addrs, hold0)
+            for v in addrs: self.assertEqual(sorted(groups[v]), sorted(addrs), "one window for all")
+            for v in addrs:
+                self.assertEqual(m.seen[v][adm.R_TOTH], sum(sc["stakes"]), "the set at the infraction")
         self.assertEqual(adm.correlation_records(m1.st), [], "settled records are pruned at the end")
 
     @given(sc=scenario(interleave=True))
     @settings(max_examples=int(os.environ.get("CAIRN_REVIEW_EXAMPLES", "150")), deadline=None,
               suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
     def test_any_schedule_matches_spec_with_recorded_T(self, sc):
-        """Inclusions interleaved with infractions: the burns still follow the specification with T
-        as recorded (the set in force at the infraction), never exceed the weight, and the supply
-        identity holds at every block (checked inside Model.block)."""
+        """Inclusions interleaved with infractions: the burns still follow the specification, never
+        exceed the weight, and the supply identity holds at every block (checked inside Model.block)."""
         hold0 = dict(zip(ADDRS, sc["stakes"]))
         m, addrs = run(sc, sc["incl"])
         check_spec(self, m, sc, addrs, hold0)
@@ -228,48 +266,57 @@ class TestProperties(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------------- window
 PM = AdmissionParams(epoch=10, delay=2, min_bond=100, max_validators=10, unbond_delay=40, evidence_max_age=20,
-                     commit_every=10**6, corr_mult=3, corr_window=5, double_sign_bps=500)
+                     commit_every=10**6, corr_mult=3, double_sign_bps=500)
+XM = adm.correlation_window(PM)[0]          # RC8: 20 + 10 + 2 = 32 blocks, by inclusion height
 
 
 class TestWindowAndSettlement(unittest.TestCase):
+    """Rewritten for RC8: the window is by inclusion height (it was by infraction height)."""
     def test_window_is_inclusive(self):
         m = Model(PM, [1000] * 10); a, b, c = m.addrs[:3]
-        m.to(12); m.block(ev=[fev(a, 3), fev(b, 8), fev(c, 9)])          # |8-3| = 5 = W; |9-3| = 6 > W
+        m.to(3); m.block(ev=[fev(a, 3)])                                   # x = 4
+        m.to(4 + XM - 1); m.block(ev=[fev(b, 4 + XM - 1)])                # x = 4 + X: with a
+        m.block(ev=[fev(c, 4 + XM)])                                        # x = 5 + X: not with a
         m.settle_all()
         self.assertEqual(1000 - m.st.stake(a), 1000 * 3 * 2000 // 10_000, "a with b only: S = 2")
+        # b: S = 3; a left the set at 6 but counts in T (S-3): T = 9000 + 1000
         self.assertEqual(1000 - m.st.stake(b), 1000 * 3 * 3000 // 10_000, "b with a and c: S = 3")
-        self.assertEqual(1000 - m.st.stake(c), 1000 * 3 * 2000 // 10_000, "c with b only")
+        # c: with b only; a is not correlated with c, so T is the set without a: 9000
+        self.assertEqual(1000 - m.st.stake(c), 1000 * 3 * 2000 // 9_000, "c with b only")
 
     def test_settles_exactly_when_the_window_can_no_longer_grow(self):
         m = Model(PM, [1000] * 10); a = m.addrs[0]; h = 3
-        m.to(4); m.block(ev=[fev(a, h)])
-        last = h + PM.corr_window + PM.evidence_max_age           # the last block that may carry h + W
-        m.to(last - 1)
-        self.assertIsNone(m.error((m.addrs[1], h + PM.corr_window)), "h + W includable in block `last`")
+        m.to(3); m.block(ev=[fev(a, h)]); x = m.h
+        m.to(x + XM - 1)
+        self.assertIsNone(m.error((m.addrs[1], x + XM - 1)), "evidence includable in block x + X")
         m.block()
-        self.assertTrue(adm.slash_pending(m.st, a), "still open after block `last`")
-        self.assertIn("age", m.error((m.addrs[1], h + PM.corr_window)))
+        self.assertTrue(adm.slash_pending(m.st, a), "still open after block x + X")
         m.block()
-        self.assertIsNone(adm.slash_pending(m.st, a), "settled in block h + W + evidence_max_age + 1")
+        self.assertIsNone(adm.slash_pending(m.st, a), "settled in block x + X + 1")
 
     def test_time_keeps_it_open_when_blocks_are_fast(self):
         p = AdmissionParams(**{**PM.to_dict(), "evidence_max_age_time": 400, "unbond_time": 500})
         m = Model(p, [1000] * 10, times=True); a = m.addrs[0]
-        m.to(4, dt=1); m.block(ev=[fev(a, 3)], dt=1)
-        m.to(3 + p.corr_window + p.evidence_max_age + 30, dt=1)      # the block count has passed
-        self.assertTrue(adm.slash_pending(m.st, a), "the time half still accepts evidence: not settled")
+        m.to(4, dt=1); m.block(ev=[fev(a, 3)], dt=1); x = m.h
+        m.to(x + XM + 30, dt=1)                                     # the block count has passed
+        r = adm.slash_pending(m.st, a)
+        self.assertTrue(r, "the time half still correlates: not settled")
+        tau = r[adm.R_TAU][0]                                       # the mark after x + delay - 1
+        self.assertLessEqual(m.mtp() - tau, 400)
         m.settle_all(dt=1)
-        self.assertGreaterEqual(m.mtp() - T0, 400)
+        self.assertGreater(m.mtp() - tau, 400)
+        self.assertEqual(adm.correlation_records(m.st), [], "settled and pruned")
 
     def test_record_pruning_keeps_what_a_neighbour_needs(self):
         m = Model(PM, [1000] * 10); a, b = m.addrs[:2]
-        m.to(4); m.block(ev=[fev(a, 3)])
-        m.to(8); m.block(ev=[fev(b, 8)])                          # 5 apart: they count together
-        m.to(3 + 5 + 20 + 1)                                      # a settles; b is still open
+        m.to(3); m.block(ev=[fev(a, 3)])                          # x = 4
+        m.to(8); m.block(ev=[fev(b, 8)])                          # x = 9: they count together
+        m.to(4 + XM + 1)                                          # a settles; b is still open
         self.assertEqual([r[0] for r in adm.correlation_records(m.st)], [a, b], "a kept for b's S")
         m.settle_all()
-        # S = 2 for b although a settled first; T = 9 (a left the set at 7, before b's infraction: S-3)
-        self.assertEqual(1000 - m.st.stake(b), 1000 * 3 * 2000 // 9000)
+        # S = 2 for b although a settled first. Changed for RC8 (S-3): a left the set at 6, before b's
+        # infraction, but still counts in T: 3 x 2000 / 10000 (it was / 9000)
+        self.assertEqual(1000 - m.st.stake(b), 1000 * 3 * 2000 // 10_000)
         self.assertEqual(adm.correlation_records(m.st), [])
 
 
@@ -380,7 +427,7 @@ class TestMassSlashing(unittest.TestCase):
 # ---------------------------------------------------------------------------------------- real signatures
 PS = AdmissionParams(epoch=10, delay=2, min_bond=100, max_validators=20, max_candidates=30, unbond_delay=80,
                      evidence_max_age=60, double_sign_bps=500, commit_every=2, commit_lag=2, live_window=400,
-                     min_signed_bps=1000, jail_blocks=12, corr_mult=3, corr_window=5)
+                     min_signed_bps=1000, jail_blocks=12, corr_mult=3)
 K12 = _keys(12)
 
 
@@ -400,20 +447,20 @@ class TestDecoyEvidence(unittest.TestCase):
             for e in real: self.assertIn("already tombstoned", net.error(ev=[e]))
         else:
             net.step(ev=real)
-        net.to(self.H + PS.corr_window + PS.evidence_max_age + 2)
+        net.to(self.H + 3 + adm.correlation_window(PS)[0] + 1)          # included at H + 3
         self.assertEqual(adm.correlation_records(net.n.state), [])
         self.assertEqual(net.held(), net.n.state.supply())
         return sum(W - net.n.state.stake(k[0]) for k in bad)
 
     def test_S1_measured(self):
+        """RC7 measured 25 % each with decoys. RC8: the same as with the real evidence."""
         with tempfile.TemporaryDirectory() as d:
             honest = self._run(d, False)
         with tempfile.TemporaryDirectory() as d:
             dec = self._run(d, True)
         self.assertEqual(honest, 4 * W, "real evidence: 3 x 4/12 = 100 % each")
-        self.assertEqual(dec, 4 * (W * 3 // 12), "decoys: 3 x 1/12 = 25 % each")
+        self.assertEqual(dec, 4 * W, "decoys: included together, so 3 x 4/12 = 100 % each too")
 
-    @unittest.expectedFailure        # S-1: the coalition escapes 75 % of the documented penalty
     def test_S1_coalition_cannot_escape_by_decoys(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self._run(d, True), 4 * W)
@@ -424,7 +471,6 @@ class TestEvidencePoolDecoy(unittest.TestCase):
     be included occupies the slot while the real double-sign is observed; the real evidence is
     dropped, never relayed, and lost when the decoy is pruned."""
 
-    @unittest.expectedFailure        # S-2
     def test_S2_real_evidence_survives_an_expiring_decoy(self):
         from .test_slashing import _node, Chain, K, _vote as v2, _ev as ev2, P
         from .bft_net import ConsensusValidator
@@ -448,7 +494,8 @@ class TestEvidencePoolDecoy(unittest.TestCase):
         asyncio.run(go())
 
     def test_S2_measured(self):
-        """The same sequence, asserting what happens today: the pool ends empty."""
+        """The same sequence. RC7: only the decoy was pooled, and the pool ended empty. RC8: the real
+        evidence replaces the decoy, survives the block, and the next block punishes the offender."""
         from .test_slashing import _node, Chain, K, _vote as v2, _ev as ev2, P
         from .bft_net import ConsensusValidator
 
@@ -462,10 +509,13 @@ class TestEvidencePoolDecoy(unittest.TestCase):
                 await send({"t": "evid", "e": ev2(bad, 11 - P.evidence_max_age, cv.chain, "cc", "dd")})
                 await send(v2(bad, 10, 0, PRECOMMIT, "aa", cv.chain))
                 await send(v2(bad, 10, 0, PRECOMMIT, "bb", cv.chain))
-                self.assertEqual(cv.stats.get("ev_pooled"), 1, "only the decoy was pooled")
+                self.assertEqual(cv.stats.get("ev_pooled"), 2, "the decoy, then the real evidence")
+                self.assertEqual(cv.stats.get("ev_replaced"), 1)
                 c.step(); cv._start_height()
-                self.assertEqual(cv._evpool, {}, "decoy pruned; the real evidence is gone")
-                self.assertEqual(adm.jail_info(cv.node.state, bad[0]), (0, 0), "nothing punished")
+                self.assertEqual(cv._evpool[bad[0]]["a"]["h"], 10, "the real evidence is kept")
+                c.step(ev=cv._select_evidence(12)); cv._start_height()
+                self.assertEqual(adm.jail_info(cv.node.state, bad[0])[1], 1, "punished")
+                self.assertEqual(cv._evpool, {})
         asyncio.run(go())
 
 
@@ -481,16 +531,17 @@ class TestInclusionTimingChangesT(unittest.TestCase):
         net.to(10)
         evs = [_ev(b, 10, net.n.chain_id)] + ([] if early else [_ev(a, 3, net.n.chain_id)])
         net.step(ev=evs)                                                  # block 11
-        net.to(10 + PC.corr_window + PC.evidence_max_age + 1)
+        net.to(11 + adm.correlation_window(PC)[0] + 1)                    # both settled
+        self.assertEqual(adm.correlation_records(net.n.state), [])
         return W - net.n.state.stake(b[0]), W - net.n.state.stake(a[0])
 
     def test_S3_measured(self):
+        """RC7: b paid 6/7 or 6/8 depending on when a's evidence was included. RC8: 6/8 both ways."""
         with tempfile.TemporaryDirectory() as d: early = self._b_burn(d, True)
         with tempfile.TemporaryDirectory() as d: late = self._b_burn(d, False)
-        self.assertEqual(early, (W * 6 // 7, W * 6 // 8))
+        self.assertEqual(early, (W * 6 // 8, W * 6 // 8))
         self.assertEqual(late, (W * 6 // 8, W * 6 // 8))
 
-    @unittest.expectedFailure        # S-3
     def test_S3_burn_does_not_depend_on_inclusion_time(self):
         with tempfile.TemporaryDirectory() as d: early = self._b_burn(d, True)
         with tempfile.TemporaryDirectory() as d: late = self._b_burn(d, False)
@@ -498,15 +549,16 @@ class TestInclusionTimingChangesT(unittest.TestCase):
 
 
 class TestDecoyScale(unittest.TestCase):
-    """S-1 at scale (model): 30 equal validators, a coalition of 10 (a third). The evidence window
-    holds about G = evidence_max_age // (W + 1) disjoint correlation windows before the attack height; the
-    coalition spreads its decoys over them. Mainnet values (W = 17,280, evidence_max_age = 362,158)
-    give G = 20: a coalition of a third, in groups of 1/60, pays max(5 %, 3 x 1/60) = 5 %."""
+    """S-1 at scale (model): 30 equal validators, a coalition of 10 (a third). Under RC7 the evidence
+    window held about G = evidence_max_age // (W + 1) disjoint correlation windows (by infraction
+    height) before the attack height, and the coalition spread its decoys over them: with the RC7
+    mainnet values a third paid 5 %. RC8 correlates by inclusion: the decoys are included together, and
+    the coalition pays 100 % as with the real evidence."""
 
     def _coalition_loss(self, decoy: bool, W_=5, ema=63):
         p = AdmissionParams(epoch=10, delay=2, min_bond=100, max_validators=40, max_candidates=50,
                             unbond_delay=10 + 2 + ema, evidence_max_age=ema, commit_every=10**6,
-                            corr_mult=3, corr_window=W_, double_sign_bps=500)
+                            corr_mult=3, double_sign_bps=500)
         m = Model(p, [1000] * 30); bad = m.addrs[20:]; H = ema + 2
         m.to(H + 1)
         G = (ema - 3) // (W_ + 1)           # decoys must stay fresh until the second evidence block
@@ -524,8 +576,11 @@ class TestDecoyScale(unittest.TestCase):
         dec, G = self._coalition_loss(True)
         self.assertEqual(G, 10)
         self.assertEqual(honest, 10 * 1000, "a third together: 100 % each")
-        self.assertEqual(dec, 10 * 100, "one per window: 3 x 1/30 = 10 % each")
-        self.assertEqual(362_158 // (17_280 + 1), 20, "mainnet: 20 windows in the evidence window")
+        self.assertEqual(dec, 10 * 1000, "decoys at ten heights, included together: still 100 % each")
+        mn = adm.network_params({"epoch": 720, "delay": 2, "unbond_delay": 362_880,
+                                 "evidence_max_age": 362_158, "jail_blocks": 720}, 5.0)
+        self.assertEqual(adm.correlation_window(mn), (362_880, 1_810_790),
+                         "mainnet: the window spans the whole evidence window (about 21 days)")
 
 
 class TestDuplicates(unittest.TestCase):

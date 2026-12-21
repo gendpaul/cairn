@@ -166,29 +166,58 @@ proposes blocks the other validators refuse until their clocks catch up, and los
 **Double signing** (signing two different blocks at the same height and round) is punished in
 two parts, after Ethereum's design:
 
-- At once: 5 % (`double_sign_bps`) of its voting weight at the time is burned from its stake
-  (destroyed, not given to anyone), and the key is **tombstoned**: it can never validate again.
-- Later, the **correlated** part. Once no more evidence of double signs near it can be included
-  (`corr_window` blocks around it, plus the evidence window), the chain adds up the voting weight
-  of every validator punished for a double sign within `corr_window` blocks of yours, and takes
-  that share of the set's total weight at your infraction. Your total penalty becomes 3
-  (`corr_mult`) times that share, at least the 5 % and at most all of your weight.
+- At once, when a block includes the evidence: 5 % (`double_sign_bps`) of your **peak voting
+  weight** is burned from your stake (destroyed, not given to anyone). The peak is the largest
+  voting weight you had at any height the evidence could be from, that is in the evidence window
+  (about 21 days). The key is **tombstoned**: it can never validate again.
+- Later, the **correlated** part. Offences are counted by the block that included their evidence.
+  Two offences count together if their evidence was included at most
+  `evidence_max_age + epoch + delay` blocks apart (21 days at the planned values), or, when blocks
+  come faster, at most `evidence_max_age_time` seconds apart (counted from the time mark after the
+  earlier inclusion). This window is not a parameter: it follows from the evidence window.
+- About 21 days after your evidence was included, when no more evidence can join yours, the chain
+  adds up the peak weights of everyone who counts with you, you included (S). It divides that by
+  the set's total weight (T): the smaller of the totals at your infraction and at the inclusion,
+  with the validators counted in S that had already left the set added back. Your total penalty
+  becomes 3 (`corr_mult`) times S / T of your peak weight, at least the 5 % and at most all of it.
 - Until then your stake is **held**: anything you were unbonding returns to your stake, and you
   cannot unbond. After that, the rest can be unbonded as usual.
 
-What this means:
+What this means, in shares of the voting weight:
 
 | Situation | Total burned |
 |---|---|
-| a validator with 1 % of the stake double-signs alone | 5 % of its weight |
-| a validator with 10 % of the stake double-signs alone | 30 % |
+| a validator with 1 % double-signs alone | 5 % of its weight |
+| a validator with 10 % double-signs alone | 30 % |
 | validators holding 20 % double-sign together | 60 % each |
 | validators holding a third or more double-sign together | 100 % each |
 
 An accident by one small validator stays cheap. An attack on the chain's safety needs more than
-a third of the stake to double-sign, and then costs all of it. A large validator pays more for
-the same mistake, because its mistake alone matters more. The burn applies to voting weight;
-stake waiting to join the set (above) did not vote and is not counted.
+a third of the voting weight to double-sign, and then costs all of it. A large validator pays more
+for the same mistake, because its mistake alone matters more. The burn applies to voting weight;
+stake waiting to join the set (above) did not vote and is not counted. Unrelated double signs
+whose evidence is included within 21 days of each other also count together, as in Ethereum
+(which uses 36 days).
+
+What exactly is guaranteed, and what is not:
+
+- Double signs at one height always count together, whichever evidence of them is included: the
+  real evidence, or evidence the offenders signed themselves for other heights (a "decoy"). A
+  validator still in the set at that height cannot have been punished more than `delay` blocks
+  earlier, and evidence of that height is included while it is still accepted, so every inclusion
+  falls inside one window. Choosing the height of the included evidence changes neither the weight
+  charged (the peak) nor, normally, T.
+- It needs the evidence to be included before it expires (about 21 days). Nodes keep, for each
+  offender, the evidence that stays acceptable longest, pass it on, and announce it again to new
+  and existing connections; any honest proposer includes it in its next block.
+- T can be larger than the total at the double sign in one case: weight joined the set at a set
+  change between the double sign and the inclusion, and the evidence that was included first is
+  one the offender signed for a height after that change (a coalition proposer can include such
+  evidence if its turn comes before an honest one). The entry cap limits new weight to less than
+  a third of the new total, so validators that held a third at the double sign then lose at least
+  3 × 2/9, two thirds, each.
+- Burns are taken from what the offender holds (stake and unbonding entries). Stake that voted at
+  a height stays held at least as long as evidence of that height is accepted.
 
 The common cause of double signing is running the same validator twice, for example a backup
 started while the original still runs. Nodes that see both votes share them as evidence, and a
@@ -261,6 +290,6 @@ its network file; `stake` shows the ones in force.
 | `jail_blocks` | 600 |
 | `downtime_bps` | 0 (no burn) |
 | `double_sign_bps` | 500 (5 %) |
-| `corr_mult` / `corr_window` | 3 / 100 blocks |
+| `corr_mult` | 3 (the correlation window follows the evidence window: `evidence_max_age + epoch + delay` blocks) |
 | `unbond_delay` | 300 blocks |
 | `unbond_time`, `evidence_max_age_time`, `jail_time` | 0 in the code (no time limit, for tests). A network file always has them: left out, they are the block counts times `block_interval` ([Network files](NETWORK_FILE.md)) |

@@ -697,7 +697,8 @@ when no more evidence of infractions near it can be included, the total penalty 
 blocks of it, at least the base and at most 100 %. A small validator's single mistake still
 costs about 5 %. A third of the stake double-signing together loses all of its weight. Until
 then the offender's stake is held: anything it was unbonding returns to its stake, and it cannot
-unbond. New network-file parameters: `corr_mult` and `corr_window`.
+unbond. New network-file parameters: `corr_mult` and `corr_window`. (RC8 changed this rule and
+removed `corr_window`: see "Upgrading: correlated penalty by inclusion".)
 
 What to do:
 
@@ -708,6 +709,48 @@ What to do:
   made by older software, with a message that names this section.
 - Old and new nodes cannot follow the same chain: the rules for releasing stake, accepting
   evidence, choosing the set and burning differ, so their states would split.
+- No transaction, vote or block format changed.
+
+## Upgrading: correlated penalty by inclusion
+
+RC8 changes how the correlated double-sign penalty (V-107) counts offences together. A review
+found that RC7, which counted offences by the height of the offence within `corr_window`
+blocks, let a coalition have its members punished for "decoy" evidence they signed for past
+heights of their own choice, each in a window of its own: a third of the weight paid about 5 %
+instead of 100 %.
+
+- Offences now count together by the block that **included** their evidence, as Ethereum counts
+  slashings by the epoch that processed them. Two count together if their evidence was included
+  at most `evidence_max_age + epoch + delay` blocks apart, or at most `evidence_max_age_time`
+  seconds apart (from the time mark after the earlier inclusion). This covers every block that
+  can include evidence of one height, so double signs at one height always count together.
+- The penalty is charged on the offender's **peak** voting weight: the largest it had at any
+  height still inside the evidence window. Before, it was the weight at the height of the
+  evidence that happened to be included.
+- The divisor is the smaller of the set's totals at the offence and at the inclusion, and
+  offenders counted together that had already left the set are added back to it (before, an
+  earlier inclusion lowered later offenders' divisor).
+- A record settles about one evidence window (21 days at the planned values) after its
+  inclusion, not after the offence. The stake stays held until then.
+- The network-file parameter `corr_window` is removed. A network file that has it is refused.
+  Correlation records in the state have a new layout.
+
+The node's evidence pool also changed (node policy, not a chain rule): for each offender it keeps
+the evidence that stays acceptable longest, and newer evidence of the same offender replaces an
+older item (it used to keep the first one it saw, so an expiring decoy could crowd out the real
+evidence). It rebuilds evidence from the votes it still holds, sends pooled evidence to new
+connections and to every peer every 10 blocks, and no longer empties the whole pool when one of
+its own proposals fails. Evidence messages may carry an extra `at` field, which older nodes
+ignore.
+
+What to do:
+
+- Remove `corr_window` from the network file, compute the chain ID again with `network-id`, and
+  publish the file and ID.
+- Start every node from a fresh directory. The new software refuses to open a chain database
+  made by RC7 software, with a message that names this section.
+- Old and new nodes cannot follow the same chain: they burn different amounts at different
+  heights, so their states would split.
 - No transaction, vote or block format changed.
 
 ## What a node does not do yet

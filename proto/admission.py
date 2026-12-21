@@ -44,17 +44,18 @@ Total supply is unchanged (checked by test_admission: supply == sum(bal + stake 
 
 Accountability (V-030, all inside block execution, so every node applies it at the same height):
   - DOUBLE-SIGN: a block may carry evidence (two conflicting signed votes). The penalty is a fraction
-    of the offender's VOTING WEIGHT AT THE INFRACTION, burned from its stake and then from its
-    unbonding queue, so unbonding first does not escape it. The key is tombstoned: it never
-    validates again and can be punished only once.
-    CORRELATED PENALTY (V-107, after Ethereum's proportional slashing): the base fraction
-    (double_sign_bps) burns when the evidence is included. Later, once no more evidence for
-    infractions near this one can be included, the total becomes min(100 %, max(base,
-    corr_mult * S / T)) of that weight, where S is the weight of every validator punished for an
-    infraction within corr_window blocks of this one (itself included) and T the set's total weight
-    at this infraction. One small validator's accident stays cheap; a third of the stake
-    double-signing together loses all of its weight. Until then the offender's stake is held: its
-    unbonding entries return to its stake and it cannot unbond.
+    of the offender's PEAK VOTING WEIGHT over the heights its evidence could be from (RC8; it was
+    the weight at the infraction), burned from its stake and then from its unbonding queue, so
+    unbonding first does not escape it. The key is tombstoned: it never validates again and can be
+    punished only once.
+    CORRELATED PENALTY (V-107, RC8: after Ethereum's proportional slashing, by inclusion): the base
+    fraction (double_sign_bps) burns when the evidence is included. About one evidence window later,
+    when no more evidence included near it can arrive, the total becomes min(100 %, max(base,
+    corr_mult * S / T)) of that weight, where S is the weight of every validator whose evidence was
+    included within the correlation window of this one (itself included) and T the set's total weight
+    (see "correlated double-sign penalty" below for the exact rule). Offences at one height always
+    fall in one window, whichever evidence of them is included. Until then the offender's stake is
+    held: its unbonding entries return to its stake and it cannot unbond.
   - DOWNTIME: every `commit_every`-th block must carry the precommit certificate of the block
     `commit_lag` heights earlier. A validator absent from too many of these in its window is jailed:
     out of the set until it sends an UNJAIL tx after `jail_blocks` AND `jail_time`. No stake is
@@ -104,7 +105,7 @@ K_BIDS = b"sys:adm:bids"        # [[height, block id], ...] for the last commit_
 K_LIVE = b"sys:adm:live"        # {addr: [samples seen, samples missed]} for the current set
 K_JAIL = b"sys:adm:jail:"       # + addr -> [jailed until height, tombstoned 0/1, until median time (V-104, 0 = none)]
 K_TMARK = b"sys:adm:tmark"      # newest time mark k (V-104); + b"@" + str(k % ring) -> [k, median time past]
-K_CORR = b"sys:adm:corr"        # V-107: [[addr, infraction h, weight, set total, burned, settled 0/1], ...] by h
+K_CORR = b"sys:adm:corr"        # V-107 (RC8 layout): correlation records by inclusion height (see below)
 K_BURN = b"sys:adm:burned"      # total burned by slashing
 K_LOCK = b"sys:adm:lock:"       # + addr -> [amount, cliff, end] (Unix seconds): genesis stake lock (written at genesis only)
 K_EXIT = b"sys:adm:exit"        # [epoch window, voting weight unbonded from the scheduled set in it] (V-085)
@@ -142,9 +143,10 @@ class AdmissionParams:
     unbond_time: int = 0            # s from the time mark after the stake stopped voting to its release
     evidence_max_age_time: int = 0  # s after the infraction during which evidence stays acceptable
     jail_time: int = 0              # s after a downtime jailing before unjail
-    # V-107: correlated double-sign penalty (Ethereum: PROPORTIONAL_SLASHING_MULTIPLIER = 3)
+    # V-107: correlated double-sign penalty (Ethereum: PROPORTIONAL_SLASHING_MULTIPLIER = 3). RC8 (S-1):
+    # offences correlate by when their evidence is INCLUDED, over a window derived from the evidence
+    # window (correlation_window); there is no separate window parameter any more.
     corr_mult: int = 3              # total = min(1, max(base, corr_mult * S / T)) of the weight; 0 = base only
-    corr_window: int = 100          # blocks: infractions at most this far apart count together in S
 
     def validate(self):
         if self.epoch < 2: raise ValueError("epoch must be >= 2")
@@ -164,7 +166,7 @@ class AdmissionParams:
             if not 0 <= getattr(self, k) <= 10_000: raise ValueError(f"{k} must be in 0..10000")
         if self.commit_every < 1 or self.commit_lag < 1: raise ValueError("commit_every/commit_lag must be >= 1")
         if self.live_window < 1 or self.jail_blocks < 1: raise ValueError("live_window/jail_blocks must be >= 1")
-        for k in ("unbond_time", "evidence_max_age_time", "jail_time", "corr_mult", "corr_window"):
+        for k in ("unbond_time", "evidence_max_age_time", "jail_time", "corr_mult"):
             if type(getattr(self, k)) is not int or getattr(self, k) < 0:
                 raise ValueError(f"{k} must be a whole number >= 0")
         if self.evidence_max_age_time and self.unbond_time <= self.evidence_max_age_time:
@@ -177,12 +179,23 @@ class AdmissionParams:
 
     def to_dict(self): return asdict(self)
     @staticmethod
-    def from_dict(d): return AdmissionParams(**d).validate()
+    def from_dict(d):
+        if isinstance(d, dict) and any(k in d for k in RC7_ONLY_FIELDS):
+            raise ValueError(RC7_CHAIN_REFUSED)
+        return AdmissionParams(**d).validate()
 
 
 # Parameters added in RC7 (V-104, V-107). A chain whose stored parameters lack them was made by older
 # software, with another unbonding-queue layout and other rules: proto.node refuses to open it.
-RC7_FIELDS = ("unbond_time", "evidence_max_age_time", "jail_time", "corr_mult", "corr_window")
+RC7_FIELDS = ("unbond_time", "evidence_max_age_time", "jail_time", "corr_mult")
+# RC8 (S-1) removed `corr_window`: the correlated penalty correlates by inclusion over a window derived
+# from the evidence window. Parameters that still carry it were written by RC7 software, whose
+# correlation records and burns differ: that chain cannot be run by this software.
+RC7_ONLY_FIELDS = ("corr_window",)
+RC7_CHAIN_REFUSED = ("this chain database was written by RC7 software (its parameters still have "
+                     "corr_window); the correlated double-sign penalty changed in RC8 and this software "
+                     "cannot run that chain. Relaunch the network (docs/NODE.md, \"Upgrading: correlated "
+                     "penalty by inclusion\")")
 
 # V-104: a network file's time periods. Each may be stated (whole seconds, > 0); one left out (or 0) is derived
 # from its block count and the file's block_interval, rounded so that the derived values always meet
@@ -194,6 +207,12 @@ TIME_FIELDS = (("unbond_time", "unbond_delay", "up"), ("evidence_max_age_time", 
 def network_params(admission: dict, block_interval) -> AdmissionParams:
     from fractions import Fraction
     if not isinstance(admission, dict): raise ValueError("admission must be an object of parameters")
+    if "corr_window" in admission:
+        raise ValueError("admission.corr_window was removed in RC8: the correlated double-sign penalty now "
+                         "counts offences by when their evidence is included, over a window that follows "
+                         "from the evidence window (evidence_max_age + epoch + delay blocks, and "
+                         "evidence_max_age_time seconds). Remove the field (docs/NODE.md, \"Upgrading: "
+                         "correlated penalty by inclusion\")")
     d = dict(admission)
     base = AdmissionParams(**{k: v for k, v in d.items() if k not in {f for f, _b, _r in TIME_FIELDS}})
     for f, blocks, rnd in TIME_FIELDS:
@@ -697,8 +716,9 @@ def apply_unbond(state, frm, amount, nonce, fee, fee_to, height, p: AdmissionPar
         raise AdmissionError(f"unbond below min_bond ({p.min_bond}); unbond at least that, or everything")
     held = slash_pending(state, frm)
     if held is not None:                                 # V-107: held until the penalty is settled
-        raise AdmissionError(f"stake is held until the correlated double-sign penalty for height {held[1]} "
-                             "is settled (when evidence of infractions near it can no longer be included)")
+        raise AdmissionError(f"stake is held until the correlated double-sign penalty for height {held[R_H]} "
+                             f"is settled (blocks after {held[R_X] + correlation_window(p)[0]}: when no more "
+                             "evidence included near its own can arrive)")
     rel = height + p.unbond_delay
     mine = _unb_entries(state, frm)
     head, nxt = _get(state, K_UNBQ, [0, 0])
@@ -798,20 +818,54 @@ def _check_evidence(reg, state, ev, height, p):
     evd.check_evidence(reg, ev, chain_id(state), keys_at(state, h))
     return v, vset[v], h, sum(vset.values())
 
-# ---- correlated double-sign penalty (V-107) ----
-# Ethereum's proportional slashing, kept integer-only and deterministic. Each offender gets a record
-# [addr, infraction height, weight at it, set total at it, burned so far, settled] in K_CORR (sorted by
-# infraction height). A record SETTLES at the first block where evidence of an infraction at its height
-# + corr_window can no longer be included (evidence_fresh: blocks and time), so no other offender
-# within the window can still join S. Then the offender's total penalty becomes
-#     min(weight, max(weight * double_sign_bps / 10000, weight * corr_mult * S / T))
-# (S: the weights of every record within corr_window of its height, its own included; T: the set's
-# total at its infraction), and the part not yet burned is burned from what is left of its stake.
-# Records stay while an unsettled record within corr_window may still count them. Tombstoned offenders
-# are rare and each is recorded once, so the list stays small.
+# ---- correlated double-sign penalty (V-107; RC8: correlated by inclusion, S-1/S-3) ----
+# Ethereum's proportional slashing, kept integer-only and deterministic. Ethereum adds a slashed
+# validator's balance to a vector indexed by the epoch the slashing is PROCESSED in, and about 18 days
+# later charges 3 x (sum of the vector, about 36 days of slashings) / (total balance). Cairn does the
+# same by inclusion height. RC7 correlated by INFRACTION height, which let a coalition pick, through
+# decoy evidence at past heights of its own choice, which height each member was punished for, and so
+# split itself into windows of its own (review S-1).
+#
+# Each offender gets one record in K_CORR (sorted by inclusion height, then address):
+#     [addr, h, x, t, tau, w, c, tot_h, tot_x, burned, settled]
+#   h      the infraction height of the evidence that was included
+#   x      the inclusion height (the block that carried the evidence)
+#   t      the median time past the block at x was judged by (0 on a chain without block times)
+#   tau    [the time mark at or after x + delay - 1], or [] until it is written (used only with
+#          evidence_max_age_time)
+#   w      the offender's PEAK voting weight: the largest it had in any set in force from the evidence
+#          horizon of x to x - 1 (every height its evidence could have been from). The weight at the
+#          height of the evidence that happened to be included would let a decoy pick a smaller one
+#   c      its weight in the set in force at x (0 if none)
+#   tot_h  the total weight of the set in force at h; tot_x: at x
+# Two records e and l, e included no later than l, are CORRELATED if
+#     x_l - x_e <= X     or     t_l - tau_e <= evidence_max_age_time   (the second only if that is > 0)
+# with X = evidence_max_age + epoch + delay (correlation_window). This covers every pair of offences at
+# one height H, whatever evidence of them was included: a member of the set at H was included no
+# earlier than H - delay + 1 (else it had left the set by H), and evidence of H is included while it is
+# fresh: within evidence_max_age blocks of H (then x_l - x_e <= evidence_max_age + delay - 1), before
+# the time mark of H is written (x_l - x_e <= epoch + delay - 2), or within evidence_max_age_time of
+# that mark, which is at most tau_e. A decoy is included no later than the real evidence would have
+# been, so decoys change nothing.
+# A record SETTLES at the first block y with y > x + X and, with evidence_max_age_time, tau known and
+# the median time past at y more than evidence_max_age_time after tau: no later record can correlate
+# with it. Then, with S = the sum of w over the records correlated with it (itself included) and
+#     T = min(tot_h + R(h), tot_x + R(x)),  R(g) = sum of c_j over correlated records j with x_j + delay <= g
+# (correlated offenders that had already left the set at g count as if still in it: review S-3), the
+# offender's total penalty becomes
+#     min(w, max(w * double_sign_bps / 10000, w * corr_mult * S / T))
+# and the part not yet burned is burned from what is left of its holdings (held since x). Records stay
+# while an unsettled record correlated with them may still count them.
+def correlation_window(p) -> tuple:
+    """(blocks, seconds) of the correlation window: offences whose evidence is included this close
+    count together. Derived from the evidence window, so it covers every offence of one height."""
+    return p.evidence_max_age + p.epoch + p.delay, p.evidence_max_age_time
+
+R_ADDR, R_H, R_X, R_T, R_TAU, R_W, R_C, R_TOTH, R_TOTX, R_BURNED, R_SETTLED = range(11)
+
 def slash_pending(state, addr):
     """addr's unsettled correlation record, or None."""
-    return next((r for r in _get(state, K_CORR, []) if r[0] == addr and not r[5]), None)
+    return next((r for r in _get(state, K_CORR, []) if r[R_ADDR] == addr and not r[R_SETTLED]), None)
 
 def correlation_records(state) -> list: return _get(state, K_CORR, [])
 
@@ -823,28 +877,64 @@ def _hold_for_penalty(state, addr, p):
     if back:
         a = state._get_acct(addr); a["stake"] += back; state._put_acct(addr, a)
 
+def correlated(a, b, p) -> bool:
+    """Whether records a and b count together (symmetric)."""
+    e, l = (a, b) if (a[R_X], a[R_ADDR]) <= (b[R_X], b[R_ADDR]) else (b, a)
+    if l[R_X] - e[R_X] <= correlation_window(p)[0]: return True
+    return bool(p.evidence_max_age_time) and bool(e[R_TAU]) and l[R_T] - e[R_TAU][0] <= p.evidence_max_age_time
+
 def correlated_target(rec, recs, p) -> int:
     """The total penalty of record `rec` given the records `recs` (integer pebbles)."""
-    v, h, w, total, _b, _s = rec
-    s = sum(x[2] for x in recs if abs(x[1] - h) <= p.corr_window)
+    w = rec[R_W]
+    group = [x for x in recs if correlated(x, rec, p)]
+    s = sum(x[R_W] for x in group)
+    back = lambda g: sum(x[R_C] for x in group if x[R_X] + p.delay <= g)
+    total = min(rec[R_TOTH] + back(rec[R_H]), rec[R_TOTX] + back(rec[R_X]))
     base = w * p.double_sign_bps // 10_000
-    corr = w * p.corr_mult * s // total if total else w
+    corr = w * p.corr_mult * s // total if total > 0 else w
     return min(w, max(base, corr))
+
+def _corr_closed(r, height, p, now) -> bool:
+    """No record included in a block after `height` can correlate with r."""
+    if height <= r[R_X] + correlation_window(p)[0]: return False
+    if not p.evidence_max_age_time or now is None: return True
+    return bool(r[R_TAU]) and now - r[R_TAU][0] > p.evidence_max_age_time
 
 def _settle_correlated(state, height, p):
     recs = _get(state, K_CORR, None)
     if not recs: return
     changed = False
-    for r in recs:                                        # by infraction height: settles in order
-        if r[5]: continue
-        if evidence_fresh(state, r[1] + p.corr_window, height, p): break
-        extra = correlated_target(r, recs, p) - r[4]
-        if extra > 0: r[4] += burn_bonded(state, r[0], extra, p)
-        r[5] = 1; changed = True
+    now = bt.median_time_past(state)
+    if p.evidence_max_age_time:                           # tau: the mark at or after x + delay - 1
+        last = marks_last(state)
+        for r in recs:
+            if not r[R_TAU] and not r[R_SETTLED]:
+                k = mark_index(r[R_X] + p.delay - 1, p)
+                if k <= last:
+                    r[R_TAU] = [mark_upper(state, k, p, now if now is not None else 0)]; changed = True
+    for r in recs:                                        # by inclusion height: settles in order
+        if r[R_SETTLED]: continue
+        if not _corr_closed(r, height, p, now): break
+        extra = correlated_target(r, recs, p) - r[R_BURNED]
+        if extra > 0: r[R_BURNED] += burn_bonded(state, r[R_ADDR], extra, p)
+        r[R_SETTLED] = 1; changed = True
     if changed:
-        live = [x for x in recs if not x[5]]
-        state._w(K_CORR, codec.encode([x for x in recs if not x[5] or
-                                       any(abs(y[1] - x[1]) <= p.corr_window for y in live)]))
+        live = [x for x in recs if not x[R_SETTLED]]
+        state._w(K_CORR, codec.encode([x for x in recs if not x[R_SETTLED] or
+                                       any(correlated(x, y, p) for y in live)]))
+
+def _sets_between(state, lo: int, hi: int) -> list:
+    """Every live set in force at some height in [lo, hi], oldest first."""
+    head = _hist_head(state, H_VSET)
+    if head is None: return []
+    nxt, first, R = head
+    s = _hist_search(state, H_VSET, head, lo)
+    out = []
+    for i in range(first if s is None else s, nxt):
+        eff, m = _hist_entry(state, H_VSET, i, R)
+        if eff > hi: break
+        out.append(m)
+    return out
 
 def commit_target(height: int, p: AdmissionParams) -> int:
     """The height whose precommits the block at `height` must record, or 0 if it must carry none."""
@@ -856,14 +946,24 @@ def process_accountability(reg, state, blk, bid: str, p: AdmissionParams) -> set
     or present when not. Returns the validators that must now leave the set."""
     out = set(); h = blk.height
     if len(blk.evidence) > evd.MAX_EVIDENCE_PER_BLOCK: raise AdmissionError("too much evidence")
+    window = here = None                                 # sets in force since the evidence horizon
     for ev in blk.evidence:
-        v, weight, at, total = _check_evidence(reg, state, ev, h, p)
+        v, at_w, at, tot_h = _check_evidence(reg, state, ev, h, p)
+        if window is None:
+            window = _sets_between(state, max(1, evidence_horizon(state, h, p)), h - 1)
+            here = set_at(state, h)
+        # RC8 (S-1): the peak weight over every height its evidence could be from, not the weight at
+        # the height of the evidence that happened to be included (a decoy could pick a smaller one)
+        weight = max([at_w] + [m.get(v, 0) for m in window])
         done = burn_bonded(state, v, weight * p.double_sign_bps // 10_000, p)
         _set_jail(state, v, h, 1); out.add(v)            # a repeat in this block now fails the check
         if p.corr_mult:                                  # V-107: the rest once the window is closed
             _hold_for_penalty(state, v, p)
-            recs = _get(state, K_CORR, []) + [[v, at, weight, total, done, 0]]
-            state._w(K_CORR, codec.encode(sorted(recs, key=lambda x: (x[1], x[0]))))
+            now = bt.median_time_past(state)
+            rec = [v, at, h, now if now is not None else 0, [], weight, here.get(v, 0), tot_h,
+                   sum(here.values()), done, 0]
+            recs = _get(state, K_CORR, []) + [rec]
+            state._w(K_CORR, codec.encode(sorted(recs, key=lambda x: (x[R_X], x[R_ADDR]))))
     target = commit_target(h, p)
     if not target:
         if blk.commit: raise AdmissionError("unexpected commit record")

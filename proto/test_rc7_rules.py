@@ -224,7 +224,7 @@ class TestTimePeriods(unittest.TestCase):
     def test_parameters(self):
         ok = PT.validate()
         for bad in (dict(unbond_time=900), dict(unbond_time=899), dict(unbond_time=0), dict(jail_time=-1),
-                    dict(evidence_max_age_time=-5), dict(unbond_time=1.5), dict(corr_mult=-1), dict(corr_window=-1)):
+                    dict(evidence_max_age_time=-5), dict(unbond_time=1.5), dict(corr_mult=-1)):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 AdmissionParams(**{**ok.to_dict(), **bad}).validate()
         AdmissionParams(**{**ok.to_dict(), "evidence_max_age_time": 0}).validate()     # time evidence off
@@ -391,24 +391,31 @@ class TestTimePeriods(unittest.TestCase):
 
 
 # ------------------------------------------------------------------------------------------ V-107
+# RC8 (review S-1, S-3): offences correlate by the height their evidence is INCLUDED at, over a window of
+# evidence_max_age + epoch + delay blocks (here 8 + 10 + 2 = 20), and T counts correlated offenders that
+# had already left the set. These tests were rewritten for that rule (RC7 correlated by infraction height
+# over corr_window blocks, a parameter that no longer exists).
 PC = AdmissionParams(epoch=10, delay=2, min_bond=100, max_validators=10, unbond_delay=20, evidence_max_age=8,
                      double_sign_bps=500, commit_every=2, commit_lag=2, live_window=50, min_signed_bps=1000,
-                     jail_blocks=12, corr_mult=3, corr_window=20)
+                     jail_blocks=12, corr_mult=3)
+XC = adm.correlation_window(PC)[0]
 
 
 class TestCorrelatedPenalty(unittest.TestCase):
-    def _settle_height(self, h): return h + PC.corr_window + PC.evidence_max_age + 1
+    def _settle_height(self, x): return x + XC + 1        # x: the block that included the evidence
 
     def test_single_small_offender_pays_the_base(self):
         with tempfile.TemporaryDirectory() as d:
             stakes = [W] * 7 + [W // 10]                                    # the offender: 1/71 of the stake
             net = Net(d, K8, stakes, PC); bad = K8[7]
-            net.to(3); net.step(ev=[_ev(bad, 3, net.n.chain_id)])
+            net.to(3); net.step(ev=[_ev(bad, 3, net.n.chain_id)])           # x = 4
             base = (W // 10) * 5 // 100
             self.assertEqual(adm.burned(net.n.state), base)
             self.assertIn("held", net.error([net.tx(bad, "unbond", 100, 1)]))
             self.assertTrue(adm.slash_pending(net.n.state, bad[0]))
-            net.to(self._settle_height(3))
+            net.to(self._settle_height(4) - 1)
+            self.assertTrue(adm.slash_pending(net.n.state, bad[0]), "open until x + X + 1")
+            net.to(self._settle_height(4))
             self.assertEqual(adm.burned(net.n.state), base, "3 x 1/71 is below the base: nothing more")
             self.assertIsNone(adm.slash_pending(net.n.state, bad[0]))
             self.assertIsNone(net.error([net.tx(bad, "unbond", W // 10 - base, 1)]))
@@ -418,13 +425,13 @@ class TestCorrelatedPenalty(unittest.TestCase):
             net = Net(d, K8[:4], [2 * W, W, W, 2 * W], PC); b1, b2 = K8[1], K8[2]   # 2 W of 6 W: a third
             net.to(5)
             sup0 = net.n.state.supply()
-            net.step(ev=[_ev(b1, 3, net.n.chain_id)])
-            net.step(ev=[_ev(b2, 5, net.n.chain_id)])
+            net.step(ev=[_ev(b1, 3, net.n.chain_id)])                      # x = 6
+            net.step(ev=[_ev(b2, 5, net.n.chain_id)])                      # x = 7
             self.assertEqual(adm.burned(net.n.state), 2 * (W * 5 // 100))
-            net.to(self._settle_height(3))
+            net.to(self._settle_height(6))
             self.assertEqual(net.n.state.stake(b1[0]), 0, "3 x 1/3 = 100 %")
-            self.assertGreater(net.n.state.stake(b2[0]), 0, "b2's window closes later")
-            net.to(self._settle_height(5))
+            self.assertGreater(net.n.state.stake(b2[0]), 0, "b2's record settles a block later")
+            net.to(self._settle_height(7))
             self.assertEqual(net.n.state.stake(b2[0]), 0)
             self.assertEqual(adm.burned(net.n.state), 2 * W)
             # supply falls by exactly what was burned (and rises by the block rewards)
@@ -436,10 +443,10 @@ class TestCorrelatedPenalty(unittest.TestCase):
     def test_different_windows_do_not_correlate(self):
         with tempfile.TemporaryDirectory() as d:
             net = Net(d, K8, [W] * 8, PC); a, b = K8[6], K8[7]
-            net.to(3); net.step(ev=[_ev(a, 3, net.n.chain_id)])
-            h_b = 3 + PC.corr_window + 1
+            net.to(3); net.step(ev=[_ev(a, 3, net.n.chain_id)])             # x = 4
+            h_b = 4 + XC                                                    # included at 4 + X + 1
             net.to(h_b); net.step(ev=[_ev(b, h_b, net.n.chain_id)])
-            net.to(self._settle_height(h_b))
+            net.to(self._settle_height(h_b + 1))
             self.assertEqual(W - net.n.state.stake(a[0]), W * 3 * W // (8 * W), "alone: 3/8")
             self.assertEqual(W - net.n.state.stake(b[0]), W * 3 * W // (7 * W), "alone in a set of 7: 3/7")
             self.assertEqual(adm.correlation_records(net.n.state), [], "settled records are dropped")
@@ -447,28 +454,29 @@ class TestCorrelatedPenalty(unittest.TestCase):
     def test_same_window_correlates_and_late_evidence_counts(self):
         with tempfile.TemporaryDirectory() as d:
             net = Net(d, K8, [W] * 8, PC); a, b = K8[6], K8[7]
-            net.to(3); net.step(ev=[_ev(a, 3, net.n.chain_id)])             # included at once
+            net.to(3); net.step(ev=[_ev(a, 3, net.n.chain_id)])             # included at once: x = 4
             net.to(10)
             e = _ev(b, 10, net.n.chain_id)
             net.to(10 + PC.evidence_max_age - 1)                            # b's evidence, at the last moment
-            net.step(ev=[e])
-            net.to(self._settle_height(10))
-            # S = 2 W for both; T is the set at each infraction: 8 W for a, 7 W for b (a left at 6)
+            net.step(ev=[e])                                                # x = 18
+            net.to(self._settle_height(18))
+            # S = 2 W for both. T: a left the set at 6, before b's infraction, but is correlated with b
+            # and so counts in b's T as well (S-3): 8 W for both (RC7: 7 W for b)
             self.assertEqual(W - net.n.state.stake(a[0]), W * 3 * 2 * W // (8 * W), "together: 3 x 2/8")
-            self.assertEqual(W - net.n.state.stake(b[0]), W * 3 * 2 * W // (7 * W), "together: 3 x 2/7")
+            self.assertEqual(W - net.n.state.stake(b[0]), W * 3 * 2 * W // (8 * W), "together: 3 x 2/8")
 
     def test_unbonding_first_cannot_escape_the_delayed_part(self):
         with tempfile.TemporaryDirectory() as d:
             net = Net(d, K8[:4], [W] * 4, PC); bad = K8[3]
             net.to(3); net.step([net.tx(bad, "unbond", W // 2, 1)])        # h=4, release at 24
-            net.step(ev=[_ev(bad, 3, net.n.chain_id)])
+            net.step(ev=[_ev(bad, 3, net.n.chain_id)])                     # x = 5
             self.assertEqual(adm.unbonding_of(net.n.state, bad[0]), [], "the queue returns to the held stake")
-            self.assertEqual(net.n.state.stake(bad[0]), W - W * 5 // 100)
+            self.assertEqual(net.n.state.stake(bad[0]), W - W * 5 // 100, "5 % of its peak weight W")
             bal = net.n.state.balance(bad[0])
-            net.to(30)
-            self.assertEqual(net.n.state.balance(bad[0]), bal)
+            net.to(25)
+            self.assertEqual(net.n.state.balance(bad[0]), bal, "nothing released at 24")
             self.assertIn("held", net.error([net.tx(bad, "unbond", W // 2, 2)]))
-            net.to(self._settle_height(3))
+            net.to(self._settle_height(5))
             self.assertEqual(net.n.state.stake(bad[0]), W - W * 3 // 4, "3 x 1/4")
             self.assertEqual(net.held(), net.n.state.supply())
 
@@ -476,7 +484,7 @@ class TestCorrelatedPenalty(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             net = Net(d, K8, [W] * 8, PC)
             net.to(3); net.step(ev=[_ev(K8[5], 3, net.n.chain_id), _ev(K8[6], 2, net.n.chain_id)])
-            net.to(self._settle_height(3) + 2)
+            net.to(self._settle_height(4) + 2)
             m, roots = net.replay(d)
             self.assertEqual(roots[-1], net.n.state.root())
             self.assertEqual(adm.burned(m.state), adm.burned(net.n.state))
@@ -491,15 +499,32 @@ class TestCorrelatedPenalty(unittest.TestCase):
             self.assertEqual(adm.correlation_records(net.n.state), [])
 
     def test_target(self):
-        p = PC
-        rec = lambda v, h, w, t: [v, h, w, t, 0, 0]
-        a = rec("a", 10, 100, 10_000)
+        p = PC                                       # X = 20 blocks, no time half
+        # [addr, h, x, t, tau, w, c, tot_h, tot_x, burned, settled]
+        rec = lambda v, x, w, c=0: [v, x - 1, x, 0, [], w, c, 10_000, 10_000, 0, 0]   # c = 0: not counted back
+        a = rec("a", 10, 100)
         self.assertEqual(adm.correlated_target(a, [a], p), 5, "base 5 % beats 3 %")
-        b = rec("b", 30, 3_300, 10_000); c = rec("c", 31, 100, 10_000)
+        b = rec("b", 30, 3_300); c = rec("c", 31, 100)
         self.assertEqual(adm.correlated_target(a, [a, b, c], p), 100, "3 x 34 % caps at 100 %")
         self.assertEqual(adm.correlated_target(c, [a, b, c], p), 100)
-        d_ = rec("d", 51, 100, 10_000)
+        d_ = rec("d", 51, 100)
         self.assertEqual(adm.correlated_target(d_, [a, b, c, d_], p), 6, "b is 21 away: S = 200, 3 x 2 %")
+        # T: the smaller of the totals at the infraction and at the inclusion, with correlated
+        # offenders that had already left the set added back (S-3)
+        e = [*rec("e", 40, 1_000)[:7], 5_000, 9_000, 0, 0]
+        self.assertEqual(adm.correlated_target(e, [e], p), 1_000 * 3 * 1_000 // 5_000)
+        f = [*rec("f", 37, 1_000, 1_000)[:7], 20_000, 9_000, 0, 0]        # f left the set at 39 < 40
+        g = [*rec("g", 40, 1_000)[:7], 20_000, 9_000, 0, 0]
+        self.assertEqual(adm.correlated_target(g, [f, g], p), 1_000 * 3 * 2_000 // 10_000)
+        # the time half: more than X blocks apart, but the later one within evidence_max_age_time of the
+        # earlier one's mark
+        pt = AdmissionParams(**{**PC.to_dict(), "evidence_max_age_time": 100, "unbond_time": 200})
+        h1 = [*rec("h1", 10, 1_000)[:3], 1_000, [1_050], *rec("h1", 10, 1_000)[5:]]
+        h2 = [*rec("h2", 60, 1_000)[:3], 1_150, [], *rec("h2", 60, 1_000)[5:]]
+        self.assertTrue(adm.correlated(h1, h2, pt), "1150 - 1050 <= 100")
+        self.assertFalse(adm.correlated(h1, h2, PC), "blocks only: 50 > 20")
+        h2[adm.R_T] = 1_151
+        self.assertFalse(adm.correlated(h1, h2, pt))
 
 
 if __name__ == "__main__":

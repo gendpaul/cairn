@@ -377,16 +377,21 @@ it is punished:
   that signed is still held while its evidence can arrive.
 - **Tombstone.** The key can never validate again, and it is punished only once.
 - **Burn at once.** When the evidence is included, 5 % (`double_sign_bps`) of the offender's
-  voting weight at the time of the offence is **burned**: taken from its stake first, then from
-  its unbonding queue, so unbonding first does not escape it. Burned CRN is destroyed, not given to
-  anyone.
+  **peak voting weight** (the largest it had at any height still inside the evidence window) is
+  **burned**: taken from its stake first, then from its unbonding queue, so unbonding first does
+  not escape it. Burned CRN is destroyed, not given to anyone.
 
-**Correlated burn later.** Once no more evidence of offences near this one can be included, the
-chain adds up the voting weight of every validator punished for a double sign within
-`corr_window` blocks of it (its own included) and divides it by the set's total weight at the
-offence. The offender's total penalty, as a share of its weight, becomes
+**Correlated burn later.** Offences are counted by the block that included their evidence, as
+Ethereum counts slashings by the epoch that processed them. Two offences count together if their
+evidence was included at most `evidence_max_age + epoch + delay` blocks apart (21 days in the
+main-network proposal), or at most `evidence_max_age_time` seconds apart in median time past. About
+21 days after the inclusion, when no more evidence can join, the chain adds up the peak weights of
+the offenders counted together (its own included) and divides the sum by the set's total weight:
+the smaller of the totals at the offence and at the inclusion, with counted offenders that had
+already left the set added back. The offender's total penalty, as a share of its peak weight,
+becomes
 
-    total = min(100 %, max(5 %, 3 × share of the weight punished in that window))
+    total = min(100 %, max(5 %, 3 × that share))
 
 where 3 is `corr_mult`. Until this is settled, the offender's stake is **held**: anything it was
 unbonding returns to its stake, and it cannot unbond. Afterwards the rest can be unbonded as
@@ -394,23 +399,38 @@ usual. Stake that was waiting to join the set (Section 7.1) did not vote and is 
 
 | Situation | Total burned |
 |---|---|
-| A validator with 1 % of the stake double-signs alone | 5 % of its weight |
-| A validator with 10 % of the stake double-signs alone | 30 % |
+| A validator with 1 % of the voting weight double-signs alone | 5 % of its weight |
+| A validator with 10 % double-signs alone | 30 % |
 | Validators holding 20 % double-sign together | 60 % each |
 | Validators holding a third or more double-sign together | 100 % each |
 
 The point of the second part is the difference between an accident and an attack. The common
 accident, one validator running twice, stays cheap for a small validator. Finalizing two
-conflicting blocks needs more than a third of the stake to double-sign, and then costs all of
-it. A large validator pays more for the same mistake, because its mistake alone matters more.
+conflicting blocks needs more than a third of the voting weight to double-sign, and then costs all
+of it. A large validator pays more for the same mistake, because its mistake alone matters more.
+
+**Why by inclusion.** The window covers every block that can include evidence of one height, so
+double signs at one height always count together, whichever evidence of them is included. In the
+first design (release candidate 7) offences were counted by the height of the offence, within one
+day; a coalition could then sign harmless "decoy" evidence for past heights of its own choice, be
+punished for those, and so split itself into windows that each held a small share. A review
+showed a third of the weight paying 5 % instead of 100 %. Counting by inclusion removes that
+choice, and charging the peak weight removes the choice of a height with less weight.
+
+**Limits.** The 100 % needs the evidence to be included while it is accepted (about 21 days);
+nodes keep the evidence that stays acceptable longest and announce it again until a block
+includes it. The total can be larger than at the offence only if weight joined the set between
+the offence and the inclusion and the evidence included is one the offender signed for a later
+height; the entry cap (Section 7.1) then still leaves a loss of at least two thirds. Unrelated
+double signs within 21 days of each other also count together, as in Ethereum.
 
 **Comparison.** The Cosmos Hub burns a flat 5 % and tombstones the key, whatever the scale of the
 fault; Cairn's base is the same. Ethereum burns a small amount at once and ejects the validator,
 then, about 18 days later, applies a correlation penalty of 3 times the share of stake slashed in
-the surrounding period, up to everything; Cairn's second part follows that design with the same
-multiplier, over a one-day window in the main-network proposal. In that proposal the correlated
-part is settled about 22 days after the offence, once evidence for the window can no longer
-arrive. Bitcoin has no equivalent: a miner who mines on two branches only risks wasting work.
+the surrounding 36 days, up to everything. Cairn's second part follows that design with the same
+multiplier and the same counting by inclusion, over 21 days on either side, settled about 21 days
+after the inclusion. Bitcoin has no equivalent: a miner who mines on two branches only risks
+wasting work.
 
 The penalty values are provisional.
 
@@ -652,7 +672,7 @@ Cairn is safe while less than one third of the bonded stake is controlled by val
 the rules, and live while more than two thirds is online and communicating. Validators holding
 one third or more can halt the chain. To finalize two conflicting blocks, validators holding more
 than one third would have to sign both. Once the evidence is included, the correlated penalty
-(Section 7.5) burns all of the voting weight that signed. These bounds are inherent to BFT
+(Section 7.5) burns all of the voting weight that signed (with the limits stated there). These bounds are inherent to BFT
 finality.
 
 ### 11.2 Long-range attacks
@@ -907,9 +927,9 @@ chain ID commits to them. Where a period has a length in blocks and one in time,
 | Maximum candidates | 400 | |
 | Unbonding delay | 362,880 blocks and 1,814,400 s | 21 days |
 | Evidence age limit | 362,158 blocks and 1,810,800 s | 21 days less 722 blocks; 21 days less 1 hour |
-| Double-signing penalty, at once | 5 % of voting weight, tombstoned | |
+| Double-signing penalty, at once | 5 % of peak voting weight, tombstoned | |
 | Correlation multiplier | 3 | total = min(100 %, max(5 %, 3 × share slashed in the window)) |
-| Correlation window | 17,280 blocks | 1 day; settled about 22 days after the offence |
+| Correlation window | 362,880 blocks or 1,810,800 s, between inclusions | follows from the evidence window; settled about 21 days after the inclusion |
 | Commit record | every 10 blocks, for the block 2 earlier | |
 | Liveness window | 720 records, 50 % required | about 10 hours |
 | Downtime penalty | none (jailing only) | |

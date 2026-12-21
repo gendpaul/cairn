@@ -107,11 +107,15 @@ anything by lasting long.
 
 ### Double-sign penalty
 
-`double_sign_bps` (in 1/10,000) of the offender's voting weight at the infraction burns when the
-evidence is included. Later, once no more evidence of infractions within `corr_window` blocks of
-it can be included, the total penalty becomes `corr_mult` times the share of the stake punished
-for infractions within that window, at least `double_sign_bps` and at most all of the weight.
-`corr_mult` 0 keeps only the first part. See [Becoming a validator](VALIDATOR.md#penalties).
+`double_sign_bps` (in 1/10,000) of the offender's peak voting weight in the evidence window burns
+when the evidence is included. About one evidence window later, the total penalty becomes
+`corr_mult` times the share of the voting weight punished with evidence included within
+`evidence_max_age + epoch + delay` blocks (or `evidence_max_age_time` seconds) of its own, at
+least `double_sign_bps` and at most all of the weight. `corr_mult` 0 keeps only the first part.
+See [Becoming a validator](VALIDATOR.md#penalties).
+
+There is no `corr_window` any more (removed in RC8): the window follows from the evidence window.
+A file that still has it is refused, with a message that says so.
 
 ## The chain ID
 
