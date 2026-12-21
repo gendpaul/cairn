@@ -23,6 +23,14 @@ signed within it are still bonded, so a conflicting history signed by them is do
 can be punished. A node whose newest trusted point (its own height at start, or its newest
 checkpoint) is further than that behind the network's tip has no such protection
 (see ConsensusValidator._ws_tick in proto.bft_net).
+
+V-106: the tip is what peers report, and peers can lie (or be the only peers a node has). So the
+node also judges its newest trusted point by its OWN clock: if the trusted block's time (block.time,
+proto.blocktime) is more than the window in seconds (ws_window_seconds) plus MAX_FUTURE (two hours of
+allowed clock difference) in the past, the node is stale whatever its peers report. For a checkpoint
+above the node's stored height, the time is not known until the node has the checkpoint's block: it
+is judged when that block is applied (its id equals the checkpoint's, so its time is the one the
+checkpoint vouches for). Until then a "refuse" node syncs no further than the checkpoint.
 """
 from __future__ import annotations
 import re
@@ -110,3 +118,15 @@ def passed(height: int, cps: dict):
     """The newest checkpoint at or below `height`, as (h, id), or None."""
     hs = [h for h in cps if h <= height]
     return (max(hs), cps[max(hs)]) if hs else None
+
+
+def ws_window_seconds(params, block_interval) -> int | None:
+    """V-106: the weak-subjectivity window in seconds, for the clock check (ConsensusValidator
+    ws_window_s). `params`: the chain's AdmissionParams (None: no admission, no window).
+    Today: unbond_delay blocks at the network's block interval (the block-pace target, not a chain
+    rule). When the unbonding period becomes a time (`unbond_time`, seconds), this returns it."""
+    if params is None: return None
+    bi = float(block_interval or 0)
+    d = getattr(params, "unbond_delay", None)
+    if not d or bi <= 0: return None
+    return int(d * bi)

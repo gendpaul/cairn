@@ -12,6 +12,8 @@ operator trusts pins the real history:
   from the stored state: the node stops and refuses to start on that database;
 - a node whose stored chain disagrees with a configured checkpoint refuses to start;
 - the weak-subjectivity guard holds sync at the window's edge (refuse) or flags it (warn);
+- V-106: the guard also judges the newest trusted block by the node's own clock, so peers that report a
+  low tip cannot hide that the node is stale; clock differences within two hours do not flip it;
 - network file, config and --checkpoint parsing; adding checkpoints does not change the chain id.
 No network: everything here runs in one process without opening a port.
 """
@@ -289,6 +291,116 @@ class TestWeakSubjectivity(unittest.TestCase):
 
 
 BID = "ab" * 32
+
+
+class TestWeakSubjectivityClock(unittest.TestCase):
+    """V-106: window 20 blocks, and W seconds by the clock check (test_slashing.P.unbond_delay)."""
+    W = 20 * 600                                         # as if 20 blocks of ten minutes
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.honest, cls.hid, _f, _fi = _histories(cls.tmp.name)
+        cls.times = {x["height"]: block_from_dict(x["blk"]).time for x in cls.honest}
+
+    @classmethod
+    def tearDownClass(cls): cls.tmp.cleanup()
+
+    def _cv(self, name, mode, clock, cps=None, window_s=W):
+        n = _node(self.tmp.name, name); n.clock = lambda: clock
+        return ConsensusValidator(n, *K[0], n.validator_set_at(1), "127.0.0.1", 0, [], reg, checkpoints=cps,
+                                  ws_window=n.admission.unbond_delay, ws_mode=mode, ws_window_s=window_s)
+
+    def _close(self, cv): cv.node.close(); cv.certstore.close()
+
+    def test_stale_by_clock_although_peers_report_a_low_tip(self):
+        from .blocktime import MAX_FUTURE
+        n = _node(self.tmp.name, "probe"); g = n.block_time(); n.close()
+        cv = self._cv("old", "refuse", g + self.W + MAX_FUTURE + 1)
+        cv._max_peer_h = 3; cv._ws_tick(1000.0)          # every peer says the chain is only 3 blocks long
+        self.assertEqual((cv.ws, cv._ws_ceiling()), ("stale", 0), "judged at once, without waiting for peers")
+        st = cv.ws_status()["weak_subjectivity"]
+        self.assertEqual((st["stale_by"], st["clock"], st["anchor_time"], st["window_seconds"]),
+                         ("clock", "stale", g, self.W))
+        self.assertFalse(asyncio.run(cv._apply_items(self.honest, None, Peer("x"))))
+        self.assertEqual(cv.node.height(), 0, "refuse: nothing synced")
+        self._close(cv)
+        cv = self._cv("oldwarn", "warn", g + self.W + MAX_FUTURE + 1)
+        cv._ws_tick(1000.0)
+        self.assertEqual((cv.ws, cv._ws_ceiling(), cv.stats.get("ws_stale_clock")), ("stale", None, 1))
+        self._close(cv)
+
+    def test_fresh_node_is_not_stale(self):
+        n = _node(self.tmp.name, "probe2"); g = n.block_time(); n.close()
+        cv = self._cv("fresh", "refuse", g + 60)
+        cv._max_peer_h = 15; cv._ws_tick(1000.0)
+        self.assertIsNone(cv.ws, "the clock is fine; the tip is still being collected")
+        self.assertEqual(cv._ws_clock, "ok")
+        cv._ws_tick(1000.0 + cv.WS_SETTLE)
+        self.assertEqual((cv.ws, cv._ws_ceiling()), ("ok", None))
+        self._close(cv)
+
+    def test_peer_tip_check_still_applies(self):
+        n = _node(self.tmp.name, "probe3"); g = n.block_time(); n.close()
+        cv = self._cv("tip", "refuse", g + 60)
+        cv._max_peer_h = 100; cv._ws_tick(1000.0); cv._ws_tick(1000.0 + cv.WS_SETTLE)
+        self.assertEqual((cv.ws, cv.ws_status()["weak_subjectivity"]["stale_by"]), ("stale", "tip"))
+        self._close(cv)
+
+    def test_clock_differences_within_two_hours(self):
+        from .blocktime import MAX_FUTURE
+        n = _node(self.tmp.name, "probe4"); g = n.block_time(); n.close()
+        for i, clock in enumerate((g + self.W + MAX_FUTURE - 1,      # our clock up to two hours fast
+                                   g + self.W + 1,                    # just past the window: within the margin
+                                   g - MAX_FUTURE)):                  # the block two hours ahead of our clock
+            cv = self._cv(f"skew{i}", "refuse", clock)
+            cv._max_peer_h = 5; cv._ws_tick(1000.0); cv._ws_tick(1000.0 + cv.WS_SETTLE)
+            self.assertEqual(cv.ws, "ok", clock - g)
+            self._close(cv)
+
+    def test_checkpoint_judged_when_its_block_arrives(self):
+        from .blocktime import MAX_FUTURE
+        t25 = self.times[25]
+        # stale: the checkpoint's block is older than the window by our clock
+        cv = self._cv("cpold", "refuse", t25 + self.W + MAX_FUTURE + 1, {25: self.hid[25]})
+        cv._ws_tick(1000.0)
+        self.assertEqual((cv._ws_clock, cv._ws_ceiling()), ("pending", 25), "no further than the checkpoint")
+        self.assertFalse(asyncio.run(cv._apply_items(self.honest, None, Peer("x"))))
+        self.assertEqual(cv.node.height(), 25)
+        self.assertEqual(cv._ws_anchor_time, t25, "the time of the block whose id is the checkpoint's")
+        cv._ws_tick(1001.0)
+        self.assertEqual((cv.ws, cv._ws_ceiling(), cv._ws_why), ("stale", 25, "clock"))
+        self._close(cv)
+        # recent: judged ok, and with the peers' tip ok too, sync continues
+        cv = self._cv("cpnew", "refuse", t25 + 60, {25: self.hid[25]})
+        cv._max_peer_h = 40; cv._ws_tick(1000.0)
+        self.assertTrue(asyncio.run(cv._apply_items(self.honest[:25], None, Peer("x"))))
+        self.assertEqual(cv.node.height(), 25)
+        cv._ws_tick(1000.0 + cv.WS_SETTLE)
+        self.assertEqual((cv._ws_clock, cv.ws, cv._ws_ceiling()), ("ok", "ok", None))
+        self.assertTrue(asyncio.run(cv._apply_items(self.honest[25:], None, Peer("x"))))
+        self.assertEqual(cv.node.height(), N)
+        self._close(cv)
+        # warn mode passes the checkpoint within one batch: its time is still taken from that block
+        cv = self._cv("cpwarn", "warn", t25 + self.W + MAX_FUTURE + 1, {25: self.hid[25]})
+        self.assertTrue(asyncio.run(cv._apply_items(self.honest, None, Peer("x"))))
+        cv._ws_tick(1000.0)
+        self.assertEqual((cv._ws_anchor_time, cv.ws, cv._ws_why), (t25, "stale", "clock"))
+        self._close(cv)
+
+    def test_off_without_seconds(self):
+        n = _node(self.tmp.name, "nosec")
+        cv = ConsensusValidator(n, *K[0], n.validator_set_at(1), "127.0.0.1", 0, [], reg,
+                                ws_window=n.admission.unbond_delay, ws_mode="refuse")
+        self.assertIsNone(cv._ws_clock); self.assertEqual(cv._ws_ceiling(), 20)
+        self._close(cv)
+
+    def test_window_seconds_helper(self):
+        p = types.SimpleNamespace(unbond_delay=300)
+        self.assertEqual(CP.ws_window_seconds(p, 1.0), 300)
+        self.assertEqual(CP.ws_window_seconds(p, 600), 180_000)
+        self.assertIsNone(CP.ws_window_seconds(p, 0))
+        self.assertIsNone(CP.ws_window_seconds(None, 1.0))
 
 
 class TestParsing(unittest.TestCase):

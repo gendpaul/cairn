@@ -286,7 +286,7 @@ class TestLive(unittest.TestCase):
                 with WC.ChainView(s.chain_db) as v: vnonce = v.account(vk["addr"])["nonce"]; cid = v.chain_id
                 tin = sign_tx(reg, Tx(vk["addr"], me, 3 * PEB, vnonce + 1, FEE, SUITE, bytes.fromhex(vk["pk"])),
                               bytes.fromhex(vk["sk"]), cid)
-                asyncio.run(wallet.submit_open(tin, "127.0.0.1", ports[0], net["network"], vk["addr"]))
+                asyncio.run(wallet.submit_open(tin, "127.0.0.1", ports[0], net["network"], vk["addr"], chain_id=cid))
                 wait(lambda: any(x["dir"] == "in" and x["amount"] == 3 * PEB for x in s.overview()["history"]),
                      90, "the incoming payment appears")
                 self.assertEqual(next(x for x in s.overview()["history"] if x["dir"] == "in")["counterparty"], vk["addr"])
@@ -295,7 +295,7 @@ class TestLive(unittest.TestCase):
                 # V-090: a tiny payment is flagged; an address resembling one in the history is a danger
                 bait = sign_tx(reg, Tx(vk["addr"], me, 1000, vnonce + 2, FEE, SUITE, bytes.fromhex(vk["pk"])),
                                bytes.fromhex(vk["sk"]), cid)
-                asyncio.run(wallet.submit_open(bait, "127.0.0.1", ports[0], net["network"], vk["addr"]))
+                asyncio.run(wallet.submit_open(bait, "127.0.0.1", ports[0], net["network"], vk["addr"], chain_id=cid))
                 wait(lambda: any(x["dir"] == "in" and x["amount"] == 1000 for x in s.overview()["history"]),
                      90, "the tiny payment appears")
                 tiny = next(x for x in s.overview()["history"] if x["dir"] == "in" and x["amount"] == 1000)
@@ -331,10 +331,10 @@ class TestLive(unittest.TestCase):
                 ks = WC.load_keystore(kp); sk = WC.unlock(ks, GOOD_PW)
                 low = sign_tx(reg, Tx(me, friend, 4 * PEB // 10, r6["nonce"], 0, SUITE, bytes.fromhex(ks["pubkey"])), sk, cid)
                 with self.assertRaises(wallet.SubmitError) as e:  # the node's greeting names its minimum
-                    asyncio.run(wallet.submit_open(low, "127.0.0.1", ports[1], net["network"], vs[1][1]))
+                    asyncio.run(wallet.submit_open(low, "127.0.0.1", ports[1], net["network"], vs[1][1], chain_id=cid))
                 self.assertIn("relays only transactions paying at least 96,500 peb", str(e.exception))
                 other = sign_tx(reg, Tx(me, friend, 4 * PEB // 10, r6["nonce"], FEE, SUITE, bytes.fromhex(ks["pubkey"])), sk, cid)
-                asyncio.run(wallet.submit_open(other, "127.0.0.1", ports[1], net["network"], vs[1][1]))
+                asyncio.run(wallet.submit_open(other, "127.0.0.1", ports[1], net["network"], vs[1][1], chain_id=cid))
                 wait(lambda: not s.overview()["pending"], 90, "the other transaction is finalized")
                 self.assertTrue(any(x["id"] == r6["id"] and x["status"].startswith("replaced") for x in s.overview()["history"]))
 
@@ -347,7 +347,7 @@ class TestLive(unittest.TestCase):
                 wait(lambda: (entry(r7["id"]) or {}).get("status", "").startswith("expired"), 90, "it expires")
                 self.assertEqual(s.overview()["pending"], [])
                 asyncio.run(wallet.submit_open(tx_from_dict(r7["tx"]), "127.0.0.1", ports[0], net["network"],
-                                               vs[0][1]))
+                                               vs[0][1], chain_id=cid))
                 h7 = s.overview()["chain"]["finalized"]
                 wait(lambda: s.overview()["chain"]["finalized"] >= h7 + 4, 60, "blocks after the late copy")
                 self.assertEqual(s.overview()["chain"]["nonce"], 5, "the late copy was not included")

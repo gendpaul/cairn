@@ -34,9 +34,10 @@ from .evidence import (SUITE, vote_bytes, proposal_bytes, qc_digest, block_id, v
 STEP_RANK = {PREVOTE: 1, PRECOMMIT: 2}
 
 # Software version announced in the connection greeting (RC3.1). Informational only: it is self-reported
-# and not signed, so nothing may ever be decided by it. It lets an operator see how far a rolling upgrade
-# has got. Older nodes send no "sw" field and ignore this one (the greeting is a dict; unknown keys are
-# not checked), so mixed versions interoperate.
+# (since V-105 the peer signs it, as part of its whole greeting, so nobody between the peers can alter
+# it, but the peer can still claim anything), so nothing may ever be decided by it. It lets an operator
+# see how far a rolling upgrade has got. Greeting version 3 checks every field (proto.transport
+# check_hello): "sw" must be printable ASCII of at most SW_MAX characters or absent.
 SOFTWARE_VERSION = "cairn-rc6"
 SW_MAX = 32
 
@@ -210,7 +211,7 @@ class ConsensusValidator:
                  disk_guard=None, cert_retain: int | None = None,
                  history_depth: int | None = None, sync_budget_bps: int | None = None,
                  min_fee_per_byte: int = 0, checkpoints: dict | None = None,
-                 ws_window: int | None = None, ws_mode: str | None = None):
+                 ws_window: int | None = None, ws_mode: str | None = None, ws_window_s: int | None = None):
         self.node = node; self.me = me; self.pk = pk; self.sk = sk
         # V-094: `me` is the validator ACCOUNT this node acts for; `ident` is the address of the key it
         # holds (its network identity). They differ when the account registered a separate consensus
@@ -219,13 +220,20 @@ class ConsensusValidator:
         # V-080 trusted checkpoints {height: block id} (node policy, enforced by Node.check_block and
         # finality.incremental_sync) and the weak-subjectivity guard: `ws_window` blocks (the unbonding
         # delay), `ws_mode` "refuse" (sync stops at the window's edge) or "warn" (sync on, flagged);
-        # None = no guard (every existing caller and test).
+        # None = no guard (every existing caller and test). V-106: `ws_window_s`, the same window in
+        # seconds (proto.checkpoints.ws_window_seconds), adds a check by this node's own clock of the
+        # newest trusted block's time, which peers cannot falsify (None: tip check only).
         if checkpoints is not None: node.set_checkpoints(checkpoints)
         if ws_mode not in (None, "refuse", "warn"): raise ValueError("ws_mode must be 'refuse' or 'warn'")
         self.ws_window = ws_window if ws_mode else None; self.ws_mode = ws_mode if ws_window else None
         self.ws = None                                   # None (not decided) / "ok" / "stale"
         self._ws_anchor = max([node.height()] + [h for h in getattr(node, "checkpoints", {})])
         self._ws_t0 = None; self._ws_tip = 0; self._ws_said = 0.0; self._ws_hold = None
+        self._ws_tip_ok = False; self._ws_why = None                  # V-106: "tip" or "clock" when stale
+        self.ws_window_s = ws_window_s if (self.ws_window is not None and ws_window_s) else None
+        # V-106 clock check: None (off, or a chain without block times) / "pending" / "ok" / "stale"
+        self._ws_clock = "pending" if self.ws_window_s is not None and node.block_time() is not None else None
+        self._ws_anchor_time = None                                   # time of the anchor block, once known
         # V-044 storage protection: optional DiskGuard (proto.diskguard). On a CRITICAL level or any
         # storage write failure the validator stops signing and shuts down gracefully, leaving a
         # durable halt marker; diskguard.preflight decides when it may restart.
@@ -725,6 +733,7 @@ class ConsensusValidator:
             self.stats["vset_changes"] = self.stats.get("vset_changes", 0) + 1
 
     def _start_height(self):
+        if getattr(self, "_ws_clock", None) == "pending": self._ws_capture()     # V-106 (live commits)
         h = self.node.height() + 1
         self._adopt_scheduled_set(h)
         self._t_height_start = time.monotonic()
@@ -1161,6 +1170,14 @@ class ConsensusValidator:
         if n <= 0 or n > limit: raise ValueError("frame size")
         return json.loads(await reader.readexactly(n))
 
+    @staticmethod
+    async def _read_finished(reader, sess) -> bool:
+        """V-105: read one sealed frame and check it is the peer's finished frame (proto.pqkex.Session)."""
+        hdr = await reader.readexactly(4)
+        n = int.from_bytes(hdr, "big")
+        if n != len(PQ.FIN_PREFIX) + PQ.FIN_SIZE + PQ.TAG: return False
+        return sess.check_finished(hdr, await reader.readexactly(n))
+
     async def _handshake(self, reader, writer, inbound):
         """Mutual identity proof bound to this TLS channel (see proto.transport OPEN admission).
         Returns the peer's identity (address of its ML-DSA key) or None."""
@@ -1180,61 +1197,80 @@ class ConsensusValidator:
             self._hs_out += 1
         net = self.tls["network"]
         try:
-            # V-027 (AUTH_VERSION 2), message by message, all inside TLS 1.3:
-            #   1. both sides: hello {v, net, pk, n, kex}; the dialer's also carries "ek", a fresh
-            #      ML-KEM-768 encapsulation key;
+            # V-027 / V-105 (AUTH_VERSION 3), message by message, all inside TLS 1.3:
+            #   1. both sides: hello {v, net, cid, pk, n, kex[, sw, mf]}; the dialer's also carries "ek",
+            #      a fresh ML-KEM-768 encapsulation key. Each hello is checked strictly (T.check_hello)
+            #      and hashed whole (T.hello_hash); both hashes are in every signed transcript below;
             #   2. dialer -> listener: auth {sig over transcript "c" (no ciphertext yet)};
             #   3. listener checks it, encapsulates to ek, and replies auth {sig over transcript "s",
-            #      which also covers the ciphertext, ct};
-            #   4. the dialer checks that and decapsulates. Both derive per-direction keys (proto.pqkex)
-            #      from the shared secret and the hash of the whole greeting; every later frame is sealed.
+            #      which also covers the ciphertext, ct}, followed by its sealed finished frame;
+            #   4. the dialer checks that and decapsulates. Both derive per-direction traffic keys and
+            #      confirmation keys (proto.pqkex.Session) from the shared secret and the hash of the
+            #      whole greeting. The dialer sends its finished frame; each side checks the other's.
+            #      Only then is the peer returned (and admitted); every later frame is sealed.
+            cid = T.chain_tag(getattr(self.node, "chain_id", None))
             nonce = os.urandom(16).hex()
-            hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "pk": self.pk.hex(), "n": nonce, "kex": T.KEX}
+            hello = {"t": "hello", "v": T.AUTH_VERSION, "net": net, "cid": cid, "pk": self.pk.hex(), "n": nonce,
+                     "kex": T.KEX}
             dk = None
             if not inbound:
                 ek, dk = PQ.kem_keygen(); hello["ek"] = ek.hex()
-            if self.software: hello["sw"] = self.software
+            if clean_sw(self.software): hello["sw"] = self.software
             if self.mempool.min_fee_per_byte:                     # so a wallet can refuse to send too little
                 hello["mf"] = self.mempool.min_fee_per_byte
+            T.check_hello(hello, dialer=not inbound)             # never send what a peer must refuse
             self._write_frame(writer, hello)
             await writer.drain()
-            ph = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
+            ph = await asyncio.wait_for(self._read_frame(reader, T.HELLO_MAX), T.HANDSHAKE_TIMEOUT)
             if isinstance(ph, dict) and ph.get("t") == "hello" and ph.get("v") != T.AUTH_VERSION:
                 self.stats["hs_wrong_version"] = self.stats.get("hs_wrong_version", 0) + 1   # e.g. not upgraded
-            if (ph.get("t") != "hello" or ph.get("v") != T.AUTH_VERSION or ph.get("net") != net
-                    or ph.get("kex") != T.KEX or not isinstance(ph.get("n"), str) or len(ph["n"]) != 32):
-                raise ValueError("bad hello")
+            T.check_hello(ph, dialer=inbound)
+            if ph["net"] != net: raise ValueError("other network")
+            if ph["cid"] != cid:
+                # V-105: the same network name on another chain (a relaunch, or another genesis)
+                self.stats["hs_wrong_chain"] = self.stats.get("hs_wrong_chain", 0) + 1
+                raise ValueError("other chain")
             ppk = bytes.fromhex(ph["pk"])
             if inbound:
-                ek = bytes.fromhex(ph["ek"]) if isinstance(ph.get("ek"), str) else b""
+                ek = bytes.fromhex(ph["ek"])
                 if not PQ.ek_valid(ek): raise ValueError("missing or malformed ML-KEM key")
                 fp = self._my_fp; nc, ns = ph["n"], nonce; pkc, pks = ppk, self.pk
+                hc, hs = T.hello_hash(ph), T.hello_hash(hello)
             else:
                 fp = T.peer_fingerprint(writer.get_extra_info("ssl_object")); nc, ns = nonce, ph["n"]
                 pkc, pks = self.pk, ppk
+                hc, hs = T.hello_hash(hello), T.hello_hash(ph)
             if not fp: raise ValueError("no server certificate")
+            kw = dict(chain_id=cid, pk_client=pkc, pk_server=pks, kem_ek=ek, hello_c=hc, hello_s=hs)
             def tr(role, ct=b""):
-                return T.auth_transcript(net, fp, nc, ns, role, pk_client=pkc, pk_server=pks, kem_ek=ek, kem_ct=ct)
-            def _sig_ok(pa, role, ct=b""):
-                return (isinstance(pa, dict) and pa.get("t") == "auth" and isinstance(pa.get("sig"), str)
-                        and self.reg.verify(SUITE, "p2p", ppk, tr(role, ct), bytes.fromhex(pa["sig"])))
+                return T.auth_transcript(net, fp, nc, ns, role, kem_ct=ct, **kw)
             if inbound:
                 # V-067: the dialer proves its key first (it sends its auth without waiting for ours), so
                 # an unauthenticated connection can no longer make us sign (~7 ms) or encapsulate for free.
-                pa = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
-                if not _sig_ok(pa, "c"): raise ValueError("bad auth signature")
+                pa = await asyncio.wait_for(self._read_frame(reader, T.HELLO_MAX), T.HANDSHAKE_TIMEOUT)
+                psig, _ = T.check_auth(pa, listener=False)
+                if not self.reg.verify(SUITE, "p2p", ppk, tr("c"), psig): raise ValueError("bad auth signature")
                 ct, ss = PQ.kem_encaps(ek)
                 sig = self.reg.sign(SUITE, "p2p", self.sk, tr("s", ct))
-                self._write_frame(writer, {"t": "auth", "sig": sig.hex(), "ct": ct.hex()}); await writer.drain()
+                th = T.session_transcript_hash(net, fp, nc, ns, kem_ct=ct, **kw)
+                sess = PQ.Session(ss, th, dialer=False, **self.pq_limits)
+                self._write_frame(writer, {"t": "auth", "sig": sig.hex(), "ct": ct.hex()})
+                writer.write(sess.finished_frame()); await writer.drain()
             else:
                 sig = self.reg.sign(SUITE, "p2p", self.sk, tr("c"))
                 self._write_frame(writer, {"t": "auth", "sig": sig.hex()}); await writer.drain()
-                pa = await asyncio.wait_for(self._read_frame(reader, 16384), T.HANDSHAKE_TIMEOUT)
-                ct = bytes.fromhex(pa["ct"]) if isinstance(pa, dict) and isinstance(pa.get("ct"), str) else b""
-                if len(ct) != PQ.CT_SIZE or not _sig_ok(pa, "s", ct): raise ValueError("bad auth signature")
-                ss = PQ.kem_decaps(dk, ct)
-            th = T.session_transcript_hash(net, fp, nc, ns, pk_client=pkc, pk_server=pks, kem_ek=ek, kem_ct=ct)
-            writer._cairn_pq = PQ.channel_for(ss, th, dialer=not inbound, **self.pq_limits)
+                pa = await asyncio.wait_for(self._read_frame(reader, T.HELLO_MAX), T.HANDSHAKE_TIMEOUT)
+                psig, ct = T.check_auth(pa, listener=True)
+                if not self.reg.verify(SUITE, "p2p", ppk, tr("s", ct), psig): raise ValueError("bad auth signature")
+                th = T.session_transcript_hash(net, fp, nc, ns, kem_ct=ct, **kw)
+                sess = PQ.Session(PQ.kem_decaps(dk, ct), th, dialer=True, **self.pq_limits)
+                writer.write(sess.finished_frame()); await writer.drain()
+            # V-105: explicit key confirmation. The peer's first sealed frame must be its finished frame;
+            # nothing else is read, and the peer is not admitted, before it verifies.
+            if not await asyncio.wait_for(self._read_finished(reader, sess), T.HANDSHAKE_TIMEOUT):
+                self.stats["hs_bad_finished"] = self.stats.get("hs_bad_finished", 0) + 1
+                raise ValueError("bad finished frame")
+            writer._cairn_pq = sess.channel
             writer._cairn_sw = clean_sw(ph.get("sw"))           # informational; see SOFTWARE_VERSION
             return address(SUITE, ppk)
         except Exception:
@@ -1705,6 +1741,7 @@ class ConsensusValidator:
             return False
         if applied > 0:
             self.stats["synced_blocks"] += applied
+            if self._ws_clock == "pending": self._ws_capture(items[:applied], h0)   # V-106
             if self.certstore is not None:
                 # V-040: persist what we synced, so a recovered node can serve that history too
                 try:
@@ -1783,15 +1820,60 @@ class ConsensusValidator:
         cost; signatures alone cannot tell the two apart. "refuse" then stops sync where it is (during
         the settle period it may have gone up to anchor + window, so restarts inside the window are not
         delayed) until the operator restarts with a recent checkpoint, which confirms or refutes what
-        was synced when the node reaches it; "warn" syncs on and flags it."""
+        was synced when the node reaches it; "warn" syncs on and flags it.
+        V-106: peers can report a low tip (lying, or all of them an attacker's). The anchor is also
+        judged by this node's own clock (_ws_clock_judge), and is "ok" only when both checks pass."""
         if self.ws_window is None or self.ws is not None: return
-        if self._max_peer_h <= 0: return
-        if self._ws_t0 is None: self._ws_t0 = now
-        self._ws_tip = max(self._ws_tip, self._max_peer_h)
-        if now - self._ws_t0 < self.WS_SETTLE: return  # still collecting reports
-        if self._ws_tip - self._ws_anchor <= self.ws_window:
-            self.ws = "ok"; return
-        self.ws = "stale"; self.stats["ws_stale"] = 1
+        self._ws_clock_judge(now)
+        if self.ws is not None: return
+        if not self._ws_tip_ok and self._max_peer_h > 0:
+            if self._ws_t0 is None: self._ws_t0 = now
+            self._ws_tip = max(self._ws_tip, self._max_peer_h)
+            if now - self._ws_t0 < self.WS_SETTLE: return  # still collecting reports
+            if self._ws_tip - self._ws_anchor > self.ws_window:
+                self._ws_stale(now, "tip"); return
+            self._ws_tip_ok = True
+        if self._ws_tip_ok and self._ws_clock in (None, "ok"):
+            self.ws = "ok"
+
+    def _ws_capture(self, items=None, h0=None):
+        """V-106: note the anchor block's time once this node has the block. From a run of synced
+        blocks just applied (items, starting at h0 + 1), from the node's newest block when the node
+        stands at the anchor, or from the certificate store."""
+        a = self._ws_anchor
+        if self._ws_anchor_time is not None: return
+        try:
+            if items is not None and h0 is not None and h0 < a <= h0 + len(items):
+                self._ws_anchor_time = int(block_from_dict(items[a - h0 - 1]["blk"]).time)
+            elif self.node.height() == a:
+                self._ws_anchor_time = self.node.block_time()
+            elif self.node.height() > a and self.certstore is not None:
+                row = self.certstore.get(a)
+                if row is not None: self._ws_anchor_time = int(block_from_dict(row["blk"]).time)
+        except Exception:
+            pass
+
+    def _ws_clock_judge(self, now=None):
+        """V-106: the anchor judged by this node's own clock. Stale when the anchor block's time is more
+        than ws_window_s + MAX_FUTURE before the clock: MAX_FUTURE (two hours) is the clock difference
+        that block-time policy already tolerates (proto.blocktime), so a node whose clock is up to two
+        hours fast is not called stale wrongly, and a block time ahead of the clock counts as fresh.
+        A checkpoint above our height has no known time until its block is applied; until then the
+        judgement waits (and "refuse" syncs no further than the checkpoint, _ws_ceiling)."""
+        if self._ws_clock != "pending" or self.ws == "stale": return
+        if self._ws_anchor_time is None: self._ws_capture()
+        t = self._ws_anchor_time
+        if t is None: return
+        from .blocktime import MAX_FUTURE
+        if self.node.clock() - t > self.ws_window_s + MAX_FUTURE:
+            self._ws_clock = "stale"
+            self._ws_stale(time.monotonic() if now is None else now, "clock")
+        else:
+            self._ws_clock = "ok"
+
+    def _ws_stale(self, now, why):
+        self.ws = "stale"; self._ws_why = why; self.stats["ws_stale"] = 1
+        self.stats["ws_stale_" + why] = 1
         self._ws_hold = self.node.height()
         self._ws_say(now, force=True)
 
@@ -1799,19 +1881,31 @@ class ConsensusValidator:
         if not force and now - self._ws_said < 60.0: return
         self._ws_said = now
         import sys
+        from .blocktime import iso
         act = (f"sync is stopped at height {self._ws_hold}" if self.ws_mode == "refuse"
                else "syncing anyway (weak_subjectivity: warn)")
-        print(f"[{self.me[:8]}] WEAK SUBJECTIVITY: the network tip {self._ws_tip} is more than "
-              f"{self.ws_window} blocks (the unbonding delay) past this node's newest trusted point "
-              f"{self._ws_anchor}. A history signed by keys that have since unbonded cannot be told from "
-              f"the real one. {act}. Restart with a recent --checkpoint HEIGHT:BLOCKID from a source you "
-              f"trust (see docs/NODE.md, Checkpoints)", file=sys.stderr, flush=True)
+        if self._ws_why == "clock":
+            age = self.node.clock() - self._ws_anchor_time
+            what = (f"this node's newest trusted block {self._ws_anchor} has time {iso(self._ws_anchor_time)}, "
+                    f"{age / 86400:.1f} days before this computer's clock; the unbonding period is about "
+                    f"{self.ws_window_s / 86400:.1f} days ({self.ws_window_s} s)")
+        else:
+            what = (f"the network tip {self._ws_tip} is more than {self.ws_window} blocks (the unbonding "
+                    f"delay) past this node's newest trusted point {self._ws_anchor}")
+        print(f"[{self.me[:8]}] WEAK SUBJECTIVITY: {what}. A history signed by keys that have since unbonded "
+              f"cannot be told from the real one. {act}. Restart with a recent --checkpoint HEIGHT:BLOCKID "
+              f"from a source you trust (see docs/NODE.md, Checkpoints)", file=sys.stderr, flush=True)
 
     def _ws_ceiling(self):
         """Highest height sync may apply now, or None (no limit). "refuse" mode only: anchor + window
-        until the window is judged; where sync stood when it was judged stale."""
-        if self.ws_window is None or self.ws_mode != "refuse" or self.ws == "ok": return None
-        return self._ws_hold if self.ws == "stale" else self._ws_anchor + self.ws_window
+        until the window is judged; where sync stood when it was judged stale. V-106: while the clock
+        check waits for a checkpoint's block, no further than the checkpoint."""
+        if self.ws_window is None or self.ws_mode != "refuse": return None
+        if self.ws is None: self._ws_clock_judge()
+        if self.ws == "stale": return self._ws_hold
+        if self._ws_clock == "pending": return self._ws_anchor
+        if self.ws == "ok": return None
+        return self._ws_anchor + self.ws_window
 
     def ws_status(self) -> dict:
         """For status reports: checkpoints in force, the newest one passed, and the window's state."""
@@ -1823,7 +1917,10 @@ class ConsensusValidator:
                 "weak_subjectivity": (None if self.ws_window is None else
                                       {"window": self.ws_window, "mode": self.ws_mode, "anchor": self._ws_anchor,
                                        "state": self.ws or "judging", "tip_seen": self._ws_tip,
-                                       "held_at": self._ws_ceiling()})}
+                                       "held_at": self._ws_ceiling(),
+                                       # V-106: the clock check
+                                       "window_seconds": self.ws_window_s, "clock": self._ws_clock,
+                                       "anchor_time": self._ws_anchor_time, "stale_by": self._ws_why})}
 
     def _apply_sync_items(self, items, ids=None, certs=None) -> int:
         """Verify every finality certificate and apply the contiguous verified prefix (overridable

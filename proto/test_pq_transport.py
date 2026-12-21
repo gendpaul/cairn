@@ -15,8 +15,14 @@ Run: python -m proto.test_pq_transport
 6. The wallet refuses a version-1 node with a clear message.
 7. Live (ports 9500-9599): four validators and a joining full node finalize blocks with every link
    sealed, and the wallet delivers a transfer that is finalized.
+8. V-105 (greeting version 3): strict greeting checks; a peer on another chain id is refused; an altered
+   greeting field (software version, minimum fee, any other) is detected; a missing, wrong or replaced
+   finished frame closes the connection and no message is processed before it; a version-2 peer is
+   refused; the wallet refuses an unknown chain id, a transaction not signed for it, a node on another
+   chain and a version-2 node, and delivers to an honest node (ports 9140-9149).
 """
 import asyncio, hashlib, json, os, ssl, tempfile, unittest
+from unittest import mock
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from . import pqkex as PQ
@@ -27,6 +33,7 @@ from .consensus_min import Tx, sign_tx
 from .test_onboarding import reg, SUITE, _setup, _keys, _cv, _open_tls, NET
 
 PORT0 = 9500                                   # this suite's live and loopback ports: 9500-9599
+PORT_V3 = 9140                                 # V-105 wallet tests: 9140-9149
 
 
 def _impls():
@@ -92,7 +99,8 @@ class TestKem(unittest.TestCase):
 
 
 class TestKeySchedule(unittest.TestCase):
-    F = dict(pk_client=b"A" * 1312, pk_server=b"B" * 1312, kem_ek=b"E" * 1184, kem_ct=b"C" * 1088)
+    F = dict(pk_client=b"A" * 1312, pk_server=b"B" * 1312, kem_ek=b"E" * 1184, kem_ct=b"C" * 1088,
+             chain_id="ab" * 32, hello_c=b"h" * 32, hello_s=b"H" * 32)
 
     def _th(self, **ch):
         f = dict(self.F); args = {"net": NET, "fp": "ab" * 32, "nc": "11" * 16, "ns": "22" * 16}
@@ -109,13 +117,38 @@ class TestKeySchedule(unittest.TestCase):
         self.assertNotEqual(PQ.session_keys(b"t" * 32, th), (c2s, s2c))
         for ch in ({"net": "other"}, {"fp": "cd" * 32}, {"nc": "33" * 16}, {"ns": "44" * 16},
                    {"pk_client": b"X" * 1312}, {"pk_server": b"X" * 1312}, {"kem_ek": b"X" * 1184},
-                   {"kem_ct": b"X" * 1088}):
+                   {"kem_ct": b"X" * 1088},
+                   {"chain_id": "cd" * 32}, {"chain_id": ""},                        # V-105
+                   {"hello_c": b"x" * 32}, {"hello_s": b"x" * 32}):
             th2 = self._th(**ch)
             self.assertNotEqual(th2, th, ch)
             k2 = PQ.session_keys(ss, th2)
             self.assertNotIn(k2[0], (c2s, s2c)); self.assertNotIn(k2[1], (c2s, s2c))
         with self.assertRaises(ValueError): PQ.session_keys(b"s" * 31, th)
         with self.assertRaises(ValueError): T.session_transcript_hash(NET, "f", "n", "m", **dict(self.F, kem_ct=b""))
+        with self.assertRaises(ValueError): T.session_transcript_hash(NET, "f", "n", "m", **dict(self.F, hello_c=b"x"))
+
+    def test_confirmation_keys(self):                                              # V-105
+        ss = b"s" * 32; th = self._th()
+        kc, ks = PQ.confirm_keys(ss, th)
+        self.assertNotEqual(kc, ks)
+        self.assertFalse({kc, ks} & set(PQ.session_keys(ss, th)), "never a traffic key")
+        d, l = PQ.Session(ss, th, dialer=True), PQ.Session(ss, th, dialer=False)
+        fd, fl = d.finished_frame(), l.finished_frame()
+        self.assertNotEqual(fd[4:], fl[4:])
+        self.assertTrue(l.check_finished(fd[:4], fd[4:])); self.assertTrue(d.check_finished(fl[:4], fl[4:]))
+        # the confirmation value depends on the transcript: a session on another transcript refuses it
+        d2, l2 = PQ.Session(ss, self._th(chain_id="cd" * 32), dialer=True), PQ.Session(ss, th, dialer=False)
+        f2 = d2.finished_frame()
+        self.assertFalse(l2.check_finished(f2[:4], f2[4:])); self.assertTrue(l2.channel.dead)
+        # right keys, wrong content: an ordinary frame, a reflected finished frame, a wrong value
+        for make in (lambda s_: s_.channel.seal(b'{"t":"status","h":1}'),
+                     lambda s_: s_.channel.seal(PQ.FIN_PREFIX + bytes(32)),
+                     lambda s_: s_.channel.seal(PQ.FIN_PREFIX + s_._theirs),      # the listener's value, echoed
+                     lambda s_: s_.channel.seal(PQ.FIN_PREFIX + s_._mine + b"x")):
+            d, l = PQ.Session(ss, th, dialer=True), PQ.Session(ss, th, dialer=False)
+            f = make(d)
+            self.assertFalse(l.check_finished(f[:4], f[4:])); self.assertTrue(l.channel.dead)
 
     def test_transcript_roles(self):
         f = {k: v for k, v in self.F.items() if k != "kem_ct"}
@@ -125,6 +158,7 @@ class TestKeySchedule(unittest.TestCase):
         with self.assertRaises(TypeError): T.auth_transcript(NET, "f", "n", "m", "c")   # key-exchange fields required
         c = T.auth_transcript(NET, "f", "n", "m", "c", **f)
         self.assertIn(T.KEX.encode(), c); self.assertIn(b"E" * 1184, c)
+        self.assertIn(("ab" * 32).encode(), c); self.assertIn(b"h" * 32, c); self.assertIn(b"H" * 32, c)   # V-105
 
 
 def _pair():
@@ -274,10 +308,15 @@ class TestGreeting(_Greeting, unittest.TestCase):
         g = ca.seal(b"reply"); self.assertEqual(cb.open(g[:4], g[4:]), b"reply")
         self.assertNotIn(b"status", f, "the payload is not readable inside TLS either")
         hello = json.loads(link.d.wire[0][4:])
-        self.assertEqual((hello["v"], hello["kex"]), (2, "ML-KEM-768"))
+        self.assertEqual((hello["v"], hello["kex"], hello["cid"]), (3, "ML-KEM-768", ""))
         self.assertTrue(PQ.ek_valid(bytes.fromhex(hello["ek"])))
         self.assertNotIn("ek", json.loads(link.l.wire[0][4:]), "only the dialer sends a key")
-        auth = json.loads(link.l.wire[-1][4:]); self.assertEqual(len(bytes.fromhex(auth["ct"])), PQ.CT_SIZE)
+        auth = json.loads(link.l.wire[1][4:]); self.assertEqual(len(bytes.fromhex(auth["ct"])), PQ.CT_SIZE)
+        # V-105: each side's last greeting message is its sealed finished frame
+        fin = len(PQ.FIN_PREFIX) + PQ.FIN_SIZE + PQ.TAG
+        self.assertEqual([len(link.l.wire[-1]), len(link.d.wire[-1])], [4 + fin, 4 + fin])
+        self.assertNotIn(PQ.FIN_PREFIX, link.l.wire[-1] + link.d.wire[-1], "sealed")
+        self.assertEqual((ca.counters["sent"], ca.counters["received"]), (2, 2), "finished + one frame each way")
         # a second connection gets unrelated keys (fresh ML-KEM key pair and nonces)
         _ra, _rb, link2 = self.greet()
         f2 = link2.d._cairn_pq.seal(b'{"t":"status","h":7}')
@@ -306,10 +345,14 @@ class TestGreeting(_Greeting, unittest.TestCase):
                 seen["ss"] = ss
                 return _rewrite(data, lambda m: dict(m, ct=ct.hex()))
             return data
-        ra, rb, link = self.greet(hook)
-        self.assertEqual(ra, self.b.me)                    # the listener saw an honest dialer ...
-        self.assertIsNone(rb, "... but the dialer refuses a ciphertext the listener did not sign")
+        with mock.patch.object(T, "HANDSHAKE_TIMEOUT", 2.0):
+            ra, rb, link = self.greet(hook)
+        self.assertIsNone(rb, "the dialer refuses a ciphertext the listener did not sign ...")
         self.assertFalse(hasattr(link.d, "_cairn_pq"))
+        # V-105: ... and the listener, which saw an honest dialer, never gets the dialer's finished frame,
+        # so it does not admit the connection either (before key confirmation it returned the dialer).
+        self.assertIsNone(ra)
+        self.assertFalse(hasattr(link.l, "_cairn_pq"))
 
     def test_altered_ciphertext_detected(self):
         def hook(who, data):
@@ -342,6 +385,86 @@ class TestGreeting(_Greeting, unittest.TestCase):
             self.assertFalse(hasattr(link.d, "_cairn_pq") and hasattr(link.l, "_cairn_pq"), name)
         self.assertGreaterEqual(self.a.stats.get("hs_wrong_version", 0), 1)
         self.assertGreaterEqual(self.b.stats.get("hs_wrong_version", 0), 1)
+
+    # ---- V-105
+    def _both_refuse(self, hook=None):
+        ra, rb, link = self.greet(hook)
+        self.assertEqual((ra, rb), (None, None))
+        self.assertFalse(hasattr(link.l, "_cairn_pq") or hasattr(link.d, "_cairn_pq"))
+        return link
+
+    def test_other_chain_refused(self):
+        self.b.node.chain_id = "cd" * 32                   # same network name, another genesis
+        self._both_refuse()
+        self.assertEqual((self.a.stats.get("hs_wrong_chain"), self.b.stats.get("hs_wrong_chain")), (1, 1))
+        self.a.node.chain_id = "cd" * 32                   # now the same chain: accepted
+        ra, rb, _l = self.greet()
+        self.assertEqual((ra, rb), (self.b.me, self.a.me))
+
+    def test_altered_greeting_fields_detected(self):
+        """Every greeting field is signed (through the greeting hash). An attacker inside TLS who
+        changes the announced version or minimum fee, or adds one, makes both sides refuse."""
+        self.a.mempool.min_fee_per_byte = 25
+        cases = [("listener", lambda m: dict(m, sw="cairn-rc99")), ("listener", lambda m: dict(m, mf=0)),
+                 ("listener", lambda m: {k: v for k, v in m.items() if k != "mf"}),
+                 ("listener", lambda m: {k: v for k, v in m.items() if k != "sw"}),
+                 ("dialer", lambda m: dict(m, sw="cairn-wallet")), ("dialer", lambda m: dict(m, mf=1)),
+                 ("listener", lambda m: dict(m, n="ef" * 16)), ("dialer", lambda m: dict(m, n="ef" * 16))]
+        for side, fn in cases:
+            def hook(who, data, side=side, fn=fn):
+                return _rewrite(data, fn) if who == side and b'"hello"' in data else data
+            self._both_refuse(hook)
+        # the same greeting re-encoded (other spacing and key order) is the same greeting
+        def respace(who, data):
+            if b'"hello"' not in data: return data
+            m = json.loads(data[4:]); d = json.dumps(dict(reversed(list(m.items()))), indent=1).encode()
+            return len(d).to_bytes(4, "big") + d
+        ra, rb, _l = self.greet(respace)
+        self.assertEqual((ra, rb), (self.b.me, self.a.me))
+
+    def test_malformed_greetings_refused(self):
+        cases = [("dialer", lambda m: dict(m, x=1)), ("listener", lambda m: dict(m, extra="y")),
+                 ("listener", lambda m: dict(m, sw="x" * 33)), ("listener", lambda m: dict(m, sw="a\nb")),
+                 ("listener", lambda m: dict(m, mf=-1)), ("listener", lambda m: dict(m, mf=2.5)),
+                 ("listener", lambda m: dict(m, mf=True)), ("dialer", lambda m: dict(m, cid="AB" * 32)),
+                 ("listener", lambda m: dict(m, ek=m["pk"][:2368])), ("dialer", lambda m: dict(m, pk="abc")),
+                 ("dialer", lambda m: dict(m, v=True))]
+        for side, fn in cases:
+            def hook(who, data, side=side, fn=fn):
+                return _rewrite(data, fn) if who == side and b'"hello"' in data else data
+            ra, rb, _l = self.greet(hook)
+            self.assertIsNone(rb if side == "listener" else ra, side)
+
+    def test_version_2_peer_refused(self):
+        """A version-2 node (ML-KEM, but no chain id, greeting hashes or finished frames)."""
+        def v2(who, data):
+            if who == "dialer" and b'"hello"' in data:
+                return _rewrite(data, lambda m: dict({k: v for k, v in m.items() if k != "cid"}, v=2))
+            return data
+        ra, _rb, _l = self.greet(v2)
+        self.assertIsNone(ra)
+        self.assertEqual(self.a.stats.get("hs_wrong_version"), 1)
+
+    def test_missing_finished_closes(self):
+        def drop(who, data):                             # the dialer's sealed finished frame never arrives
+            return b"" if who == "dialer" and data[4:5] != b"{" else data
+        with mock.patch.object(T, "HANDSHAKE_TIMEOUT", 1.0):
+            ra, rb, link = self.greet(drop)
+        self.assertIsNone(ra, "the listener never admits a peer whose keys are unconfirmed")
+        self.assertFalse(hasattr(link.l, "_cairn_pq"))
+        self.assertGreaterEqual(self.a.stats.get("auth_fail", 0), 1)
+
+    def test_wrong_finished_closes(self):
+        for who_bad in ("dialer", "listener"):
+            def flip(who, data, who_bad=who_bad):
+                if who == who_bad and data[4:5] != b"{":
+                    b = bytearray(data); b[10] ^= 1; return bytes(b)
+                return data
+            with mock.patch.object(T, "HANDSHAKE_TIMEOUT", 2.0):
+                ra, rb, link = self.greet(flip)
+            self.assertIsNone(ra if who_bad == "dialer" else rb, who_bad)
+        self.assertEqual(self.a.stats.get("hs_bad_finished"), 1)
+        self.assertEqual(self.b.stats.get("hs_bad_finished"), 1)
 
     def test_old_version_peer_refused(self):
         """A version-1 node (no ML-KEM) talking to an upgraded one, without any attacker."""
@@ -396,9 +519,169 @@ class TestReadLoop(_Greeting, unittest.TestCase):
     def test_frame_limit_closes_connection(self):
         def frames(ch):
             return [ch.seal(b"x%d" % i) for i in range(3)]
-        link = self._run(frames, limits={"max_frames": 2})
+        link = self._run(frames, limits={"max_frames": 3})     # V-105: the finished frame is the first of the 3
         self.assertEqual(self.a.stats.get("penalty_bad_frame"), 2)
         self.assertEqual(self.a.stats.get("pq_limit_close"), 1); self.assertTrue(link.l.closed)
+
+
+class TestHelloCheck(unittest.TestCase):                           # V-105
+    def _h(self, **ch):
+        h = {"t": "hello", "v": T.AUTH_VERSION, "net": NET, "cid": "ab" * 32, "pk": "00" * 1312, "n": "11" * 16,
+             "kex": T.KEX, "sw": "cairn-rc7", "mf": 25}
+        h.update(ch); return {k: v for k, v in h.items() if v is not None}
+
+    def test_good(self):
+        T.check_hello(self._h(), dialer=False)
+        T.check_hello(self._h(ek="00" * 1184), dialer=True)
+        T.check_hello(self._h(cid="", sw=None, mf=None), dialer=False)
+        self.assertEqual(T.hello_hash(self._h()), T.hello_hash(dict(reversed(list(self._h().items())))))
+        self.assertNotEqual(T.hello_hash(self._h()), T.hello_hash(self._h(mf=26)))
+
+    def test_bad(self):
+        for d, ch in [(False, {"v": 2}), (False, {"v": True}), (False, {"v": "3"}), (False, {"x": 1}),
+                      (False, {"ek": "00" * 1184}), (True, {}), (True, {"ek": "00" * 1183}),
+                      (False, {"net": ""}), (False, {"net": "n" * 129}), (False, {"net": 5}),
+                      (False, {"cid": "AB" * 32}), (False, {"cid": "ab"}), (False, {"cid": None, "x": 0}),
+                      (False, {"pk": "0"}), (False, {"pk": "zz"}), (False, {"pk": "00" * 6000}),
+                      (False, {"n": "11" * 15}), (False, {"kex": "X25519"}), (False, {"sw": ""}),
+                      (False, {"sw": "s" * 33}), (False, {"sw": "a b"}), (False, {"sw": 7}),
+                      (False, {"mf": -1}), (False, {"mf": 1.0}), (False, {"mf": False}), (False, {"mf": 2 ** 60})]:
+            h = self._h(**ch)
+            if "cid" in ch and ch["cid"] is None: h.pop("cid", None)
+            with self.assertRaises(ValueError, msg=str(ch)): T.check_hello(h, dialer=d)
+        with self.assertRaises(ValueError): T.check_hello([], dialer=False)
+
+    def test_auth_and_chain_tag(self):
+        self.assertEqual(T.check_auth({"t": "auth", "sig": "ab"}, listener=False), (b"\xab", b""))
+        self.assertEqual(T.check_auth({"t": "auth", "sig": "ab", "ct": "00" * 1088}, listener=True)[1], bytes(1088))
+        for a, lst in [({"t": "auth", "sig": "ab", "x": 1}, False), ({"t": "auth", "sig": "ab", "ct": "00"}, True),
+                       ({"t": "auth", "sig": "ab"}, True), ({"t": "auth", "sig": "0" * 20000}, False),
+                       ({"t": "auth", "sig": 5}, False), ({"t": "hello", "sig": "ab"}, False)]:
+            with self.assertRaises(ValueError, msg=str(a)[:40]): T.check_auth(a, listener=lst)
+        self.assertEqual((T.chain_tag(None), T.chain_tag("ab" * 32), T.chain_tag(b"\xab" * 32)), ("", "ab" * 32, "ab" * 32))
+        with self.assertRaises(ValueError): T.chain_tag("not hex")
+
+
+class TestFinishedBeforeMessages(_Greeting, unittest.TestCase):
+    """V-105: a dialer that sends an ordinary (correctly sealed) message where its finished frame
+    belongs is refused, and the listener's read loop never processes that message."""
+    def test_message_instead_of_finished(self):
+        self.a.running = True
+        seen = []
+        async def on_msg(raw, m, q=None): seen.append(m)
+        self.a._on_msg = on_msg
+        real = PQ.Session.finished_frame
+        def fake(sess):
+            return sess.channel.seal(b'{"t":"getaddr"}') if sess is holder.get("dialer") else real(sess)
+        holder = {}
+        real_init = PQ.Session.__init__
+        def init(sess, ss, th, dialer, **kw):
+            real_init(sess, ss, th, dialer, **kw)
+            if dialer: holder["dialer"] = sess
+        async def both():
+            link = _Link(self.der)
+            with mock.patch.object(PQ.Session, "finished_frame", fake), mock.patch.object(PQ.Session, "__init__", init):
+                async def dial():
+                    r = await self.b._handshake(link.d.reader, link.d, False)
+                    if r is not None:                         # the dialer saw a good finished frame ...
+                        link.d.write(link.d._cairn_pq.seal(b'{"t":"getaddr"}'))
+                    return r
+                res = await asyncio.wait_for(asyncio.gather(self.a._handle(link.l.reader, link.l, inbound=True),
+                                                            dial()), 20)
+            return res, link
+        (_h, rb), link = asyncio.run(both())
+        self.assertEqual(rb, self.a.me, "... the listener's was genuine")
+        self.assertEqual(self.a.stats.get("hs_bad_finished"), 1)
+        self.assertEqual(seen, [], "no message processed")
+        self.assertEqual(self.a.peers, {}); self.assertTrue(link.l.closed)
+
+
+def _signed_tx(chain=None):
+    payer = _keys(1)[0]
+    return sign_tx(reg, Tx(payer[0], _keys(1)[0][0], 4321, 1, 0, SUITE, payer[1]), payer[2], chain), payer
+
+
+async def _fake_node(port, hello):
+    """A listener that sends `hello` (and then waits): for wallet tests that stop at the greeting."""
+    cert, key, _ = T.generate_self_signed("fake-node")
+    async def h(r, w):
+        d = json.dumps(hello).encode(); w.write(len(d).to_bytes(4, "big") + d); await w.drain()
+        try: await asyncio.wait_for(r.read(65536), 3)
+        except Exception: pass
+        w.close()
+    return await asyncio.start_server(h, "127.0.0.1", port, ssl=T.open_server_context(cert, key, NET))
+
+
+class TestWalletV3(unittest.TestCase):                             # V-105, ports 9140-9149
+    def test_refused_before_connecting(self):
+        tx, _p = _signed_tx(None)
+        async def go(tx, **kw):
+            with self.assertRaises(wallet.SubmitError) as cm:
+                await wallet.submit_open(tx, "127.0.0.1", PORT_V3 + 9, NET, **kw)   # nothing listens there
+            return str(cm.exception)
+        self.assertIn("does not know which chain", asyncio.run(go(tx)))
+        self.assertIn("not signed for chain", asyncio.run(go(tx, chain_id="ab" * 32)))
+        self.assertIn("malformed chain id", asyncio.run(go(tx, chain_id="xyz")))
+        tx2, _p = _signed_tx("ab" * 32)
+        self.assertIn("not signed for chain", asyncio.run(go(tx2, chain_id="")))
+        self.assertIn("could not open", asyncio.run(go(tx2, chain_id="ab" * 32)), "signed for it: it tries to connect")
+
+    def _refusal(self, port, hello, chain):
+        tx, _p = _signed_tx(chain or None)
+        async def go():
+            srv = await _fake_node(port, hello)
+            try:
+                with self.assertRaises(wallet.SubmitError) as cm:
+                    await wallet.submit_open(tx, "127.0.0.1", port, NET, chain_id=chain)
+                return str(cm.exception)
+            finally:
+                srv.close()
+        return asyncio.run(go())
+
+    def test_version_2_node(self):
+        pk, _sk = reg.get(SUITE).keygen()
+        msg = self._refusal(PORT_V3, {"t": "hello", "v": 2, "net": NET, "pk": pk.hex(), "n": "cd" * 16,
+                                      "kex": T.KEX}, "")
+        self.assertIn("older software (greeting version 2, this wallet needs 3)", msg)
+
+    def test_node_on_another_chain(self):
+        pk, _sk = reg.get(SUITE).keygen()
+        h = {"t": "hello", "v": 3, "net": NET, "cid": "cd" * 32, "pk": pk.hex(), "n": "cd" * 16, "kex": T.KEX}
+        msg = self._refusal(PORT_V3 + 1, h, "ab" * 32)
+        self.assertIn("the node is on chain cdcdcdcdcdcdcdcd…, but the transaction is for chain abababababababab…", msg)
+        msg = self._refusal(PORT_V3 + 2, dict(h, cid=""), "ab" * 32)
+        self.assertIn("the node is on chain (none", msg)
+        msg = self._refusal(PORT_V3 + 3, dict(h, sw="x" * 40), "cd" * 32)
+        self.assertIn("not one this wallet understands", msg)
+
+    def test_delivers_to_honest_node_and_refuses_after_relaunch(self):
+        vals, stakes, genesis = _setup()
+        tx, payer = _signed_tx(None)
+        from .monetary import PEB
+        genesis = genesis + [(payer[0], 1000 * PEB, 0)]
+        port = PORT_V3 + 4
+        out = {}
+        async def go(d):
+            cv = _cv(d, "n", vals[0], stakes, genesis, port, [], _open_tls("n"))
+            async def client():
+                await asyncio.sleep(0.5)
+                out["ok"] = await wallet.submit_open(tx, "127.0.0.1", port, NET, vals[0][0], chain_id="")
+                await asyncio.sleep(0.3)
+                out["pool"] = len(cv.mempool); out["fails"] = cv.stats.get("auth_fail", 0)
+                cv.node.chain_id = "cd" * 32              # as if relaunched with another genesis
+                try:
+                    await wallet.submit_open(tx, "127.0.0.1", port, NET, vals[0][0], chain_id="")
+                except wallet.SubmitError as e:
+                    out["refused"] = str(e)
+            await asyncio.gather(cv.serve(5.0), client())
+            return cv
+        with tempfile.TemporaryDirectory() as d:
+            cv = asyncio.run(go(d))
+            cv.node.db.close()
+        self.assertEqual((out["ok"]["node"], out["ok"]["chain"]), (vals[0][0], ""))
+        self.assertEqual(out["pool"], 1, "the node received the transaction")
+        self.assertIn("the node is on chain cdcdcdcdcdcdcdcd…", out["refused"])
+        self.assertEqual(out["fails"], 0, "the honest delivery's greeting succeeded on both sides")
 
 
 class TestWalletOldNode(unittest.TestCase):
@@ -416,7 +699,7 @@ class TestWalletOldNode(unittest.TestCase):
             srv = await asyncio.start_server(old_node, "127.0.0.1", port, ssl=T.open_server_context(cert, key, NET))
             try:
                 with self.assertRaises(wallet.SubmitError) as cm:
-                    await wallet.submit_open(None, "127.0.0.1", port, NET)
+                    await wallet.submit_open(_signed_tx(None)[0], "127.0.0.1", port, NET, chain_id="")
                 return str(cm.exception)
             finally:
                 srv.close()
@@ -446,7 +729,8 @@ class TestLive(unittest.TestCase):
                 v0 = cvs[0]
                 while v0.node.height() < 3: await asyncio.sleep(0.2)
                 tx = sign_tx(reg, Tx(payer[0], dest, 4321, 1, 0, SUITE, payer[1]), payer[2], v0.node.chain_id)
-                log["submit"] = await wallet.submit_open(tx, "127.0.0.1", ports[1], NET, vals[1][0])
+                log["submit"] = await wallet.submit_open(tx, "127.0.0.1", ports[1], NET, vals[1][0],
+                                                         chain_id=T.chain_tag(v0.node.chain_id))
                 h = v0.node.height()
                 while v0.node.finalized_height() < h + 4: await asyncio.sleep(0.2)
                 log["bal"] = v0.node.state.balance(dest)
