@@ -214,7 +214,8 @@ class TestNetworkLimits(unittest.TestCase):
                 n = _node(d); cv, _p = _cv(n)
                 cv.tls = {"mode": "open", "network": "net"}; cv._my_fp = "fp"
                 w, _s = self._fake_io(cv, lambda sent: (_ for _ in ()).throw(ValueError("x")))
-                cv._hs_ip["203.0.113.9"] = cv.HS_PER_IP
+                from .bft_net import _hs_keys                             # X-2 (RC8): counted per host and subnet
+                cv._hs_ip[_hs_keys("203.0.113.9")[0]] = cv.HS_PER_IP
                 self.assertIsNone(await cv._handshake(None, w, True))
                 self.assertEqual(cv.stats.get("hs_overload"), 1)
                 cv._hs_pending = cv.MAX_PENDING_HANDSHAKES               # inbound full ...
@@ -440,7 +441,9 @@ class TestSmallFixes(unittest.TestCase):
         from .cairn_node import seed_pins
         net = {"seeds": [{"host": "a", "port": 1, "id": "X"}, {"host": "b", "port": "2", "id": "ME"},
                          {"host": "c", "port": 3}]}
-        self.assertEqual(seed_pins(net, "ME"), {("a", 1): "X"})
+        # X-5 (RC8): identities are compared in small letters, the spelling the handshake proves
+        self.assertEqual(seed_pins(net, "ME"), {("a", 1): "x"})
+        self.assertEqual(seed_pins(net, "me"), {("a", 1): "x"})
 
     def test_genesis_entries(self):                                # V-082
         with tempfile.TemporaryDirectory() as d:

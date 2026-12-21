@@ -4,13 +4,14 @@ Run: python -m proto.test_block_time
 
 - the median-time-past rule: accept/reject, the boundary (time == MTP refused, MTP + 1 accepted), the
   11-block window (median as Bitcoin computes it, an outlier does not move it, times need not increase);
-- the future limit (node policy): a block more than 7200 s ahead of the node's clock is deferred
+- the future limit (node policy): a block more than MAX_FUTURE (600 s since RC8; 7200 s before) ahead
+  of the node's clock is deferred
   (BlockFromFuture, not invalid) and applies once the clock advances; proposals from the future are
   prevoted nil without caching the verdict; a proposer's time is max(clock, MTP + 1);
 - genesis_time: required in the network file, Unix seconds or a UTC date, enters the chain id; block 1
   must be after it; a database from before block times is refused;
 - stake locks release by the median time past, not by height: hundreds of fast blocks release
-  nothing, a proposer cannot push the MTP more than two hours past honest clocks, and blocks whose
+  nothing, a proposer cannot push the MTP more than MAX_FUTURE past honest clocks, and blocks whose
   times pass the cliff release it;
 - catch-up: QC-verified sync (finality.sync_from_dicts) and the node's sync path (_apply_items) defer
   a certified future block without blaming the sender, keep what applied before it, hold further
@@ -94,7 +95,7 @@ class TestMedianTimePast(unittest.TestCase):
             n = clocked(_node(d), C0); c = Chain(n)
             self.assertEqual(n.next_block_time(), C0, "the clock, when it is after the MTP")
             self.assertEqual(n.build_block().time, C0)
-            apply_at(c, C0 + 3000)
+            apply_at(c, C0 + MAX_FUTURE // 2)              # RC8: was C0 + 3000, beyond the 600 s limit now
             clocked(n, C0 - 50)                            # a clock behind the chain
             self.assertEqual(n.next_block_time(), n.median_time_past() + 1)
             self.assertIsNone(n.block_error(blk_at(c, n.next_block_time())))
@@ -108,13 +109,13 @@ class TestFuture(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             n = clocked(_node(d), C0); c = Chain(n); c.to(3)
             ok, late = blk_at(c, C0 + MAX_FUTURE), blk_at(c, C0 + MAX_FUTURE + 1)
-            self.assertIsNone(n.block_error(ok), "exactly two hours ahead is fine")
+            self.assertIsNone(n.block_error(ok), "exactly MAX_FUTURE ahead is fine")
             err = n.block_error(late)
             self.assertTrue(err.startswith("BlockFromFuture"), err)
             with self.assertRaises(BlockFromFuture) as cm: n.apply_block(late, final=True)
             self.assertEqual((cm.exception.height, cm.exception.wait), (4, 1))
             self.assertEqual(n.height(), 3, "deferred: nothing applied")
-            clocked(n, C0 + 1)                             # the clock reaches time - 7200
+            clocked(n, C0 + 1)                             # the clock reaches time - MAX_FUTURE
             n.apply_block(late, final=True)
             self.assertEqual((n.height(), n.block_time()), (4, C0 + MAX_FUTURE + 1))
 
@@ -187,14 +188,14 @@ class TestLocksByTime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             cliff, end = TL.GT + 10_000, TL.GT + 20_000
             n = TL.node(d, locks=[(TL.F[0], 10_000, cliff, end)])
-            now = cliff - MAX_FUTURE - 100                          # an honest clock 2 h 100 s before the cliff
+            now = cliff - MAX_FUTURE - 100                          # an honest clock MAX_FUTURE + 100 s before the cliff
             clocked(n, now)
             for _ in range(600):                                    # 600 blocks as fast as the rules allow
                 n.apply_block(TL.block(n))
             self.assertEqual(n.height(), 600)
             self.assertLess(n.median_time_past() - TL.GT, 130, "600 blocks moved the MTP by ~1 s per 5 blocks")
             self.assertIn("at most 0 can be unbonded now", TL.try_tx(n, TL.tx(n, TL.F, "unbond", 100)))
-            # proposers that stamp every block as late as honest nodes accept still stop two hours out
+            # proposers that stamp every block as late as honest nodes accept still stop MAX_FUTURE out
             k = 0
             while n.median_time_past() < now + MAX_FUTURE:
                 n.apply_block(TL.block(n, t=now + MAX_FUTURE)); k += 1
@@ -292,7 +293,7 @@ class TestCatchUp(unittest.TestCase):
         n.close(); cv.certstore.close()
 
     def test_finalized_future_decision_does_not_wedge(self):
-        """The validator set finalized a block more than two hours ahead of this node's clock (its clock
+        """The validator set finalized a block more than MAX_FUTURE ahead of this node's clock (its clock
         is wrong): the commit is retried, not dropped, and applies when the clock gets there."""
         n = clocked(_node(self.tmp.name, "c.db"), C0 + 100)
         sync_from_dicts(n, self.items[:5], reg)
@@ -312,7 +313,7 @@ class TestCatchUp(unittest.TestCase):
         self.assertIsNotNone(timer, "a retry was scheduled")
         self.assertLessEqual(cv._future_hold[1] - time.monotonic(), cv.FUTURE_RETRY_MAX)
         asyncio.run(go(self.times[5] - MAX_FUTURE))
-        self.assertEqual(n.height(), 6, "applied once the clock reached time - 7200")
+        self.assertEqual(n.height(), 6, "applied once the clock reached time - MAX_FUTURE")
         n.close()
 
     def test_retry_timer_fires(self):

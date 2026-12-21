@@ -37,10 +37,10 @@ def _eworker(cfg_path, idx, port, bootstrap_s, dur, out):
     adv = cfg.get("adversary", {}).get(idx)
     if adv:
         cv = AdversaryValidator(nd, me, bytes.fromhex(pk_hex), bytes.fromhex(sk_hex),
-                                stakes, "127.0.0.1", int(port), boot, reg, mode=adv)
+                                stakes, "127.0.0.1", int(port), boot, reg, mode=adv, test_transport=True)   # X-6
     else:
         cv = ConsensusValidator(nd, me, bytes.fromhex(pk_hex), bytes.fromhex(sk_hex),
-                                stakes, "127.0.0.1", int(port), boot, reg)
+                                stakes, "127.0.0.1", int(port), boot, reg, test_transport=True)   # X-6
     # optional application-level fault injection (loss/latency) on this node's outbound gossip
     f = cfg.get("faults")
     if f:

@@ -2,6 +2,8 @@
 proto.test_review_time: RC7 pre-publication review, workstream 2 (time-based security guarantees).
 Finding ids T-n (see the review report). Run: python -m proto.test_review_time
 (unit classes need no network; TestLiveClockSkew binds 127.0.0.1 ports 9220-9227 only).
+Written against RC7, whose future limit (MAX_FUTURE) was two hours; RC8 lowered it to 600 s. The tests
+use MAX_FUTURE, so where a comment below says "two hours" or "2 h", read MAX_FUTURE.
 
 What is checked, and how:
 - MTP arithmetic (property-based, on a bare State with the real proto.blocktime functions): the
@@ -23,7 +25,8 @@ What is checked, and how:
 - Worst-case early release of a genesis stake lock by adversary class (< 1/3, 1/3 .. 2/3, > 2/3).
 - V-106 weak-subjectivity clock check margins (T-1), a network whose genesis_time lies more than
   the window before launch (T-2), and a block time beyond MAX_TIME judged early instead of invalid
-  (T-6): kept as expected failures, so the suite stays green and the findings stay visible.
+  (T-6): kept as expected failures in the RC7 review. RC8 fixes T-1 and T-6 (ordinary tests now);
+  T-2 stays an expected failure by design (see its docstring).
 - T-3 (a minority plus honest round failures reaches the two-hour push) and T-4 (a third of the
   stake with slow clocks drags chain time and throughput) are shown by TestAdversarialMtp and
   TestLiveClockSkew.
@@ -399,13 +402,15 @@ def _judge(anchor_time, window_s, clock):
 
 
 class TestWeakSubjectivityMargins(unittest.TestCase):
-    @unittest.expectedFailure
     def test_T1_anchor_stake_released_while_clock_check_says_fresh(self):
-        """T-1. The clock check calls an anchor fresh until clock - (anchor BLOCK time) > unbond_time +
-        2 h. The anchor block's time is one proposer's choice (up to 2 h ahead), the release is judged by
-        the MTP (up to 2 h ahead of honest clocks at release), and the 2 h tolerance itself is on the
-        unsafe side: stake that voted at the anchor can be released about 6 h before the check fires.
-        Expected (safe) behaviour: stale before any stake of the anchor's set can be free."""
+        """T-1. In RC7 the clock check called an anchor fresh until clock - (anchor BLOCK time) >
+        unbond_time + 2 h. The anchor block's time is one proposer's choice (up to MAX_FUTURE ahead), the
+        release is judged by the MTP (up to MAX_FUTURE ahead of honest clocks at release), and the
+        tolerance itself was on the unsafe side: stake that voted at the anchor could be released about
+        6 h before the check fired. Expected (safe) behaviour: stale before any stake of the anchor's
+        set can be free. RC8 fix: the window is the unbonding period LESS a margin (ws_window_seconds)
+        and the judge compares the clock with the anchor's median time past (here, the stub is given
+        the anchor block's own time, the less favourable value): it says stale before the release."""
         with tempfile.TemporaryDirectory() as d:
             ch = Chain(d, PW); v = K8[1]
             for _ in range(9): ch.step(dreal=600)
@@ -422,18 +427,27 @@ class TestWeakSubjectivityMargins(unittest.TestCase):
             self.assertEqual(ch.n.state.balance(v[0]) - bal, W // 10, "released")
             R = ch.real
             ws = CP.ws_window_seconds(PW, 600)
-            gap = t_A + ws + MAX_FUTURE - R
+            gap = t_A + ws - R                    # RC8 judge: fresh until clock - anchor time > ws
             print(f"    T-1: stake of anchor {A} free at real {R - C0:.0f}; clock check says fresh for "
                   f"another {gap:.0f} s ({gap / 3600:.1f} h)")
-            self.assertGreater(gap, 3 * MAX_FUTURE - 3600)
+            # (the RC7 review asserted here that the gap was hours long, showing the finding; RC8 asserts
+            # the opposite: the check already says stale when the stake is released)
+            self.assertLess(gap, 0, "stale before the release")
             self.assertEqual(_judge(t_A, ws, R), "stale")
+            self.assertEqual(_judge(t_A, ws, t_A + ws), "ok", "and not before the trusting period ends")
 
     @unittest.expectedFailure
     def test_T2_new_network_with_old_genesis_time_is_stale_at_birth(self):
         """T-2. A fresh node's trusted point is height 0, whose time is the network file's genesis_time.
         If that date lies more than unbond_time + 2 h before the clock (a file prepared weeks before
         launch), every new node is judged stale on day one and, in "refuse" mode (the default for a
-        21-day window), syncs nothing without a checkpoint, although the network is one day old."""
+        21-day window), syncs nothing without a checkpoint, although the network is one day old.
+        RC8: still an expected failure, by design. A node at height 0 cannot tell an old genesis_time
+        from an old chain without trusting data from peers (the long-range attack the check exists
+        for). RC8 prevents the situation instead: `network-id` and `init` warn when genesis_time lies
+        more than a day before the clock, `run` warns a fresh node that it will be judged stale and
+        needs a checkpoint, and docs/NETWORK_FILE.md requires genesis_time to be the launch time
+        (proto.test_rc8_net.TestGenesisAge)."""
         with tempfile.TemporaryDirectory() as d:
             net = R7.Net(d, K8[:4], [W] * 4, PW); n = net.n
             g = n.block_time()
@@ -471,12 +485,12 @@ class TestGenesisTimeEdges(unittest.TestCase):
             self.assertIn("whole Unix seconds", n.block_error(TL.block(n, t=bt.MAX_TIME + 1)))
             n.close()
 
-    @unittest.expectedFailure
     def test_T6_time_past_max_time_is_early_not_invalid(self):
         """T-6. Node.check_block runs the two-hour policy before the consensus rule, so a block whose time
         is beyond MAX_TIME (allowed on the wire up to 2^64 - 1) is reported as BlockFromFuture (retry
         later) instead of invalid. A certified one (only > 2/3 of the stake can make it) would make
-        honest nodes wait and retry forever rather than report an invalid chain."""
+        honest nodes wait and retry forever rather than report an invalid chain. Fixed in RC8:
+        blocktime.check_future refuses such a time as invalid before the future comparison."""
         with tempfile.TemporaryDirectory() as d:
             n = TL.node(d, "x.db", locks=())
             n.clock = lambda: TL.GT + 100

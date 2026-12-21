@@ -108,37 +108,66 @@ also shows the account (`validator_account`), the key the chain has registered f
 (`registered_key`), the key that signs at the next height (`key_in_force`), and whether the
 registered key is this node's (`key_matches`). It also shows `latest_block` (the newest
 finalized block it holds, as `HEIGHT:BLOCKID`), the checkpoints in force, the newest one the
-node has passed, and the weak-subjectivity check (below). The node updates `status.json` in its
-folder every 5 seconds.
+node has passed, the weak-subjectivity check (below), and signs that its clock is off (`clock`,
+[below](#block-times)). The node updates `status.json` in its folder every 5 seconds.
 
 ## Block times
 
 Every block carries a time: whole seconds since 1970 (Unix time, UTC), set by its proposer
-from its clock. Two rules apply, the same as Bitcoin's:
+from its clock. Two rules apply, the same kind as Bitcoin's:
 
 - **Chain rule:** a block's time must be later than the **median time past**, the median of the
   times of the 11 blocks before it (fewer near the start, counting the network file's
   `genesis_time`). Every node checks this the same way. Times need not increase from one block
   to the next, but the median only moves forward.
-- **Node rule:** a node does not accept a block whose time is more than 2 hours (7,200 seconds)
-  ahead of its own clock. Such a block is not invalid, only early: a validator votes against it
-  as a proposal, and a node that receives it already finalized waits and tries again (at least
-  every 30 seconds) until its clock is within 2 hours of it. It does not blame the peer that
-  sent it. `status.json` counts these waits in `future_deferred`, and the log says `WAITING`.
+- **Node rule:** a node does not accept a block whose time is more than 10 minutes (600 seconds,
+  `MAX_FUTURE`) ahead of its own clock. Such a block is not invalid, only early: a validator votes
+  against it as a proposal, and a node that receives it already finalized waits and tries again
+  (at least every 30 seconds) until its clock is within 10 minutes of it. It does not blame the
+  peer that sent it. `status.json` counts these waits in `future_deferred`, and the log says
+  `WAITING`. A time that no clock can reach (not whole seconds, or after the year 9999) makes the
+  block invalid, not early.
+
+Why 10 minutes, not Bitcoin's 2 hours: Bitcoin's limit is twelve of its 10-minute blocks. Cairn's
+blocks come every 5 seconds and its validators run NTP, so 10 minutes is still generous for honest
+clocks, and every bound below shrinks with it.
 
 Stake locks are judged by the median time past ([Network files](NETWORK_FILE.md#stake-locks)).
 Fast blocks do not move it faster than the clock: with times that only creep forward, the
-median gains about one second per six blocks, and a proposer cannot go more than 2 hours past
-the other validators' clocks. Validators holding more than two thirds of the stake could
-finalize blocks with later times anyway; honest nodes then stop at the first such block and
-wait for their clocks to reach it, so those blocks do not take effect early for anyone who runs
-an honest node.
+median gains about one second per six blocks, and a proposer cannot go more than 10 minutes
+past the clocks of the validators whose votes it needs. Validators holding more than two thirds
+of the stake could finalize blocks with later times anyway; honest nodes then stop at the first
+such block and wait for their clocks to reach it, so those blocks do not take effect early for
+anyone who runs an honest node.
+
+What this means in numbers:
+
+- **A lock, unbonding or jail period can end up to about 10 minutes early** by honest clocks. With
+  honest validators' votes this needs most of the eleven blocks before it to be stamped near the
+  limit, which proposers below a third of the stake reach only when honest proposers' rounds fail
+  often (the review measured about 9 minutes with a fifth of the stake and one honest round in ten
+  failing). Validators holding between a third and two thirds can reach it by withholding votes
+  on honest proposals.
+- **Bursts are bounded.** The median rises at least one second per six blocks, so a run of blocks
+  as fast as the rules allow stops at the limit after at most 6 × 600 = 3,600 blocks, and after
+  that goes no faster than six blocks per second of real time.
+- **Counts of blocks are not times.** The epoch, `delay`, the liveness window, the exit limit's
+  window and a transaction's `exp` count blocks, so a burst shortens them in real time (see the
+  list below). The security periods count time as well.
 
 **Keep your clock right.** Run NTP (on Linux, `systemd-timesyncd` or `chrony`; check with
-`timedatectl`). A clock that runs behind by more than 2 hours makes your node wait at the first
-block it sees as early, and a validator whose clock is behind votes against honest proposals.
-A clock that runs ahead makes a validator propose blocks that others refuse until their clocks
-catch up.
+`timedatectl`). A clock that runs behind by more than 10 minutes makes your node wait at the
+first block it sees as early, and a validator whose clock is behind votes against honest
+proposals. A clock that runs ahead makes a validator propose blocks that others refuse until
+their clocks catch up.
+
+`status` shows the signs under `clock`: `prop_future` (proposals refused as too far ahead),
+`future_deferred` (finalized blocks waited for), `proposal_offset_s` (the median, over recent
+proposals by other validators, of the proposal's time minus this node's clock: about the
+other validators' clock offset from yours, like Bitcoin Core's peer time offset) and
+`clock_minus_block_time_s`. When the median offset is more than a minute (from at least five
+proposals), or blocks keep arriving ahead of a slow clock, `status` shows a warning and the log
+says `CLOCK:` (at most every 10 minutes).
 
 **Security periods count blocks and time.** Nothing makes blocks come every 5 seconds. If the
 periods that protect the chain counted only blocks, faster blocks would shorten them: at one
@@ -198,16 +227,23 @@ network's tip. A new network is inside the period: everyone starts from the star
 When it starts, the node makes two checks of the newest point it trusts (its own height, or
 its newest checkpoint):
 
-- **By its own clock.** If that block's time is older than the unbonding period plus two
-  hours, the node is out of date, whatever its peers say. The period in seconds is the
-  network's `unbond_time` (21 days in the main-network proposal). The two hours are the clock
-  difference that [block times](#block-times) already allow, so a clock up to two hours fast
-  does not trip this check. For a checkpoint above the node's height, the time is known only
-  when the node has the checkpoint's block (its ID is the checkpoint's, so its time is the one
-  the checkpoint vouches for). In `"refuse"` mode the node syncs up to the checkpoint, checks
-  its time, and only then goes further.
+- **By its own clock.** If that block's median time past is older than the **trusting
+  period**, the node is out of date, whatever its peers say. The trusting period is the
+  network's `unbond_time` (21 days in the main-network proposal) less a margin of
+  3 × `MAX_FUTURE` (30 minutes) and 11 block intervals: block times may run up to 10 minutes
+  ahead of honest clocks, and so may this node's clock error. The margin makes the check err on
+  the safe side: it calls the node out of date before any stake that signed at that point can
+  have been withdrawn, never after. (Before RC8 it allowed two hours more than the unbonding
+  period, on the unsafe side.) Cosmos light clients likewise trust for less than the unbonding
+  period. For a checkpoint above the node's height, the time is known only when the node has the
+  checkpoint's block (its ID is the checkpoint's, so its times are the ones the checkpoint
+  vouches for). In `"refuse"` mode the node syncs up to the checkpoint, checks its time, and only
+  then goes further. A network whose unbonding period is under about half an hour (test
+  networks) has no trusting period left, and only the next check applies.
 - **By its peers.** It compares that point with the highest tip its peers report in the first
-  30 seconds. If the gap is larger than `unbond_delay` blocks, it is out of date.
+  30 seconds. If the gap is larger than `unbond_delay` blocks less one epoch and `delay` (stake
+  that stops voting at a set change can have been unbonding since up to that many blocks
+  before), it is out of date.
 
 If either check finds it out of date, then, by `config.json`'s `"weak_subjectivity"`:
 
@@ -218,6 +254,14 @@ If either check finds it out of date, then, by `config.json`'s `"weak_subjectivi
 - `"warn"`: it syncs anyway, logs a warning every minute, and `status` shows it.
 - `"auto"` (the default): refuse when the period lasts at least a day at the network's
   `block_interval`, otherwise warn.
+
+**A new network's `genesis_time` must be its launch time.** A fresh node's trusted point is the
+starting state, whose time is the network file's `genesis_time`. If that date lies more than
+the trusting period before the clock, every new node is out of date on its first day and needs a
+`--checkpoint` to sync, although the network is young: a node cannot tell an old genesis time
+from an old chain. So `network-id` and `init` warn when `genesis_time` is more than a day in the
+past, and `run` warns a fresh node whose genesis time is older than the trusting period. Set
+`genesis_time` when you publish the network file, to the launch time.
 
 Why `auto` warns on short periods: the default `unbond_delay` is 300 blocks, about 5 minutes at
 one block per second. A checkpoint would be out of date minutes after it was taken, so refusing
@@ -709,6 +753,55 @@ What to do:
 - Old and new nodes cannot follow the same chain: the rules for releasing stake, accepting
   evidence, choosing the set and burning differ, so their states would split.
 - No transaction, vote or block format changed.
+
+## Upgrading: RC8 connections and clock policy
+
+These are node rules, not chain rules: no chain ID, block, vote, transaction or state format
+changes, and the greeting is still version 3 on the wire. The address records that nodes
+exchange change format, so nodes of RC8 and earlier versions do not share peer addresses
+(they still connect). Upgrade all nodes of a network together; until then, a proposer whose
+clock is more than 10 minutes ahead gets votes from old nodes and refusals from new ones.
+
+- **Future limit 10 minutes** instead of 2 hours ([Block times](#block-times)). A block time no
+  clock can reach is invalid, not early.
+- **Trusting period** inside the unbonding period, judged by median time past
+  ([Checkpoints](#checkpoints-and-the-weak-subjectivity-period)). A node may now call itself out
+  of date up to about half an hour sooner than before.
+- **Genesis time warnings** for a `genesis_time` far before launch (above).
+- **Clock signs in `status`** (`clock`, above).
+- **Peer records name the chain ID.** Address records (version 2) sign the chain ID as well as
+  the network name; a record from another chain with the same name (an earlier launch) is
+  refused, and so is the old format, without blaming the peer that relayed it. A saved address
+  table (the `.peers` file next to the chain database) from another chain or an older version is
+  not loaded; the node finds addresses again from its seeds.
+- **Seed and node identities are compared in small letters.** A network file's seed `id` and
+  the wallet's `--node-id` may be written in capitals; they are lowered. A malformed one is
+  refused when the file or the option is read, not later as a failed connection. A seed that
+  proves another identity is reported once on the error output (`PEER IDENTITY MISMATCH`).
+- **Handshakes.** Each handshake has one deadline (10 seconds) for all its steps, not one per
+  message. Unfinished inbound handshakes are limited to 4 per host (an IPv6 /64 counts as one
+  host) and 8 per subnet (IPv4 /24, IPv6 /48), except from this machine. When all 32 slots are
+  taken, a newcomer takes the slot of the least advanced handshake (one that has sent nothing,
+  then one whose signature is not checked yet), from the most crowded subnet, after it has
+  had a quarter of a second; a handshake whose peer has proven a validator key is never
+  displaced. A banned address is refused before the node does any signing or key exchange for
+  it, unless it claims a validator's key (validators are never banned by address).
+- **Dialing.** The node does not open a second connection to an address it is still dialing.
+  A peer that accepts TLS but refuses or drops the greeting, or closes the connection within
+  10 seconds, is dialed again after 2 seconds, then 4, 8, up to 60 seconds (with jitter), the
+  way Bitcoin Core backs off from addresses that fail; only a connection that lasted 10 seconds
+  resets this. An inbound connection from the same host as an outbound one no longer replaces
+  it (they are kept apart).
+- **Pinned and plaintext transport** (test tools only; `cairn_node` never uses them) are refused
+  on a chain with a chain ID unless the node and all its peers are on this machine, or the tool
+  says it is a test harness. The wallet's `--plain` is refused for a node on another machine
+  when the chain has a chain ID, and always prints a warning.
+- **Transport version changes.** A node accepts a set of greeting versions (`ACCEPTED_VERSIONS`
+  in `proto/transport.py`; RC8 accepts only 3). A later transport change can ship in steps:
+  a release that accepts both the old and the new version and still sends the old one, then one
+  that sends the new one, then one that accepts only the new one. Two nodes use the lower of the
+  versions they send, and the version is signed, so nobody between them can lower it. See
+  [Upgrades](UPGRADES.md).
 
 ## What a node does not do yet
 

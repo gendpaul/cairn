@@ -155,11 +155,13 @@ and you become a candidate again.
 
 ### Keep your clock right
 
-Your node stamps each block it proposes with its clock, and refuses blocks more than 2 hours
+Your node stamps each block it proposes with its clock, and refuses blocks more than 10 minutes
 ahead of it ([Block times](NODE.md#block-times)). Run NTP (`timedatectl` on Linux shows
-whether the clock is synchronized). A validator whose clock is behind by more than 2 hours
+whether the clock is synchronized). A validator whose clock is behind by more than 10 minutes
 votes against honest proposals and stalls while it waits for them; one whose clock is ahead
 proposes blocks the other validators refuse until their clocks catch up, and loses those slots.
+`status` shows how far other validators' proposals are from your clock (`clock`), and warns
+when it is more than a minute.
 
 ### Penalties
 
@@ -211,7 +213,7 @@ The chain then refuses any unbond that would take that account's stake below the
 The chain judges these dates by its median time past, the median time of the last 11 blocks
 ([Block times](NODE.md#block-times)), as Bitcoin judges time locks. At one block per second
 it trails the clock by about six seconds. Producing blocks faster does not move it faster
-than the clock, so a lock cannot be shortened that way; at most it ends about two hours early.
+than the clock, so a lock cannot be shortened that way; at most it ends about 10 minutes early.
 
 Everything else works as usual. Locked stake counts for validating, the validator proposes and
 is paid, and its rewards go to its ordinary balance, which is not locked. Stake bonded on top

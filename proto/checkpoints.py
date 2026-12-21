@@ -18,19 +18,24 @@ id, block validity for others, or any message format. Sources, all merged:
   - the command line:  --checkpoint HEIGHT:BLOCKID
 Two sources that name different ids for the same height are an error: the node refuses to start.
 
-The WEAK-SUBJECTIVITY WINDOW is the unbonding delay (admission `unbond_delay`, in blocks): keys that
-signed within it are still bonded, so a conflicting history signed by them is double-signing that
-can be punished. A node whose newest trusted point (its own height at start, or its newest
-checkpoint) is further than that behind the network's tip has no such protection
+The WEAK-SUBJECTIVITY WINDOW lies inside the unbonding delay (admission `unbond_delay`, in blocks,
+less epoch + delay: ws_window_blocks): keys that signed within it are still bonded, so a conflicting
+history signed by them is double-signing that can be punished. A node whose newest trusted point
+(its own height at start, or its newest checkpoint) is further than that behind the network's tip
+has no such protection
 (see ConsensusValidator._ws_tick in proto.bft_net).
 
 V-106: the tip is what peers report, and peers can lie (or be the only peers a node has). So the
-node also judges its newest trusted point by its OWN clock: if the trusted block's time (block.time,
-proto.blocktime) is more than the window in seconds (ws_window_seconds) plus MAX_FUTURE (two hours of
-allowed clock difference) in the past, the node is stale whatever its peers report. For a checkpoint
-above the node's stored height, the time is not known until the node has the checkpoint's block: it
-is judged when that block is applied (its id equals the checkpoint's, so its time is the one the
-checkpoint vouches for). Until then a "refuse" node syncs no further than the checkpoint.
+node also judges its newest trusted point by its OWN clock: if the median time past of the trusted
+block (proto.blocktime; the median of its time and the ten before it) is more than the trusting
+period (ws_window_seconds: the unbonding period less a margin, T-1) before the clock, the node is
+stale whatever its peers report. The margin puts every uncertainty (block times ahead of clocks,
+this node's clock error) on the safe side: the node is called stale before any stake that voted at
+the anchor can have been released, not after. For a checkpoint above the node's stored height, the
+time is not known until the node has the checkpoint's block: it is judged when that block is applied
+(its id equals the checkpoint's, so the times are the ones the checkpoint vouches for). Until then a
+"refuse" node syncs no further than the checkpoint. The tip check uses ws_window_blocks, likewise
+inside the unbonding period.
 """
 from __future__ import annotations
 import re
@@ -120,16 +125,38 @@ def passed(height: int, cps: dict):
     return (max(hs), cps[max(hs)]) if hs else None
 
 
-def ws_window_seconds(params, block_interval) -> int | None:
-    """V-106: the weak-subjectivity window in seconds, for the clock check (ConsensusValidator
-    ws_window_s). `params`: the chain's AdmissionParams (None: no admission, no window).
-    It is the unbonding period in time (`unbond_time`, seconds, V-104), which a network file always
-    has. A chain without it (library default 0) falls back to unbond_delay blocks at the network's
-    block interval (the block-pace target, not a chain rule)."""
+def ws_window_blocks(params) -> int | None:
+    """V-080 / T-1: the weak-subjectivity window in blocks, for the tip check (ConsensusValidator
+    ws_window). Stake that still voted at the anchor A may have been unbonded up to epoch + delay
+    blocks before A (it leaves the set only at the next set change) and is released unbond_delay
+    blocks after its unbond, so the window is unbond_delay - epoch - delay: inside the unbonding
+    period, never past it. At least 1. None without admission."""
     if params is None: return None
-    t = getattr(params, "unbond_time", 0)
-    if t: return int(t)
-    bi = float(block_interval or 0)
     d = getattr(params, "unbond_delay", None)
-    if not d or bi <= 0: return None
-    return int(d * bi)
+    if not d: return None
+    return max(1, int(d) - int(getattr(params, "epoch", 0) or 0) - int(getattr(params, "delay", 0) or 0))
+
+
+def ws_window_seconds(params, block_interval) -> int | None:
+    """V-106 / T-1: the trusting period in seconds for the clock check (ConsensusValidator
+    ws_window_s). `params`: the chain's AdmissionParams (None: no admission, no window).
+    The unbonding period in time (`unbond_time`, V-104; a chain without it falls back to unbond_delay
+    blocks at the network's block interval) LESS a margin, so the check errs on the safe side (calls
+    the anchor stale early, never late):
+      - 2 x MAX_FUTURE: the release is judged by a median time past that may run up to MAX_FUTURE
+        ahead of the honest clocks, and this node's own clock may be up to MAX_FUTURE slow;
+      - MAX_FUTURE + MTP_WINDOW block intervals: the anchor is judged by its median time past, which
+        no time mark after it can precede; when only the anchor block's own time is known, that time
+        may be up to MAX_FUTURE ahead and the median trails it by about six block intervals.
+    Cosmos light clients likewise use a trusting period shorter than the unbonding period. None when
+    no positive window is left (an unbonding period of under half an hour: test networks only)."""
+    if params is None: return None
+    from .blocktime import MAX_FUTURE, MTP_WINDOW
+    bi = float(block_interval or 0)
+    t = getattr(params, "unbond_time", 0)
+    if not t:
+        d = getattr(params, "unbond_delay", None)
+        if not d or bi <= 0: return None
+        t = d * bi
+    w = int(t - 3 * MAX_FUTURE - MTP_WINDOW * max(bi, 0.0))
+    return w if w > 0 else None

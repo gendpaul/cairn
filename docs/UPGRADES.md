@@ -26,10 +26,25 @@ check what the founder does against what was promised.
 | Kind | Examples | Who must upgrade |
 |---|---|---|
 | **Node policy** | minimum fee, waiting-transaction limits, peer limits, checkpoints, logging | Each node on its own, whenever it likes. Nodes with different policies work together. Like Bitcoin's relay policy. |
-| **Network protocol** | the peer greeting and transport version | All nodes and wallets, together. A node on an old version cannot connect to new ones. Blocks and balances are unaffected. |
+| **Network protocol** | the peer greeting and transport version | All nodes and wallets, in steps (below). A node that accepts only an old version cannot connect to one that sends only a new one. Blocks and balances are unaffected. |
 | **Chain rules** | what makes a block or transaction valid, rewards, penalties, validator selection | All validators, together, at an agreed activation point. |
 
 The `Upgrading: ...` sections of [the node guide](NODE.md) say which kind each past change was.
+
+### How a transport version changes
+
+Each release has a greeting version it sends and a set of versions it accepts
+(`AUTH_VERSION` and `ACCEPTED_VERSIONS` in `proto/transport.py`; RC8 sends and accepts only 3).
+Two nodes use the lower of the versions they send; the version is signed with the rest of the
+greeting, so nobody between them can lower it, and both refuse a greeting whose version they do not
+accept. A new version N + 1 is rolled out in three releases, like Bitcoin's BIP 324, which nodes
+use only with peers that also offer it:
+
+1. accept N and N + 1, send N (works with every node of the previous release);
+2. once nodes have upgraded: accept N and N + 1, send N + 1;
+3. once release 2 is everywhere: accept only N + 1.
+
+Wallets and faucets follow the same steps. A release says which step it is.
 
 ### Why a chain-rule upgrade cannot split Cairn
 
@@ -55,7 +70,9 @@ value; from then on:
 3. **Release.** The release contains both the old and the new rule. The new rule applies from an
    **activation time**: the first block whose parent's median time past (MTP, see
    [Block times](NODE.md#block-times)) is at or after that time. MTP is part of the chain state,
-   so every node switches at exactly the same block. This is Bitcoin's "flag day" method. The
+   so every node switches at exactly the same block. Because block times may run up to 10 minutes
+   ahead of honest clocks, activation can come up to about 10 minutes before the stated time by
+   those clocks; never later than the MTP says. This is Bitcoin's "flag day" method. The
    release is published at least **two weeks** before activation.
 4. **Readiness.** Validators install the release before the activation time and say so. Each node
    announces its software version when it connects, but `status` does not show peers' versions

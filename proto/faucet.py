@@ -29,6 +29,12 @@ per address and per IP address per period, a cap per hour, and a stop when the f
 
 "fee": "min" (the default) pays the default minimum fee that nodes relay (proto.mempool); a number sets
 the fee in pebbles. If the faucet's node requires more, grants fail with a message saying so.
+
+"node_id": the identity the faucet's node must prove in the handshake (its address, as `cairn_node
+status` shows it under "node"). Without it (null) any node answering at "node" is accepted: it receives
+the signed grants and could drop them (it cannot change them). The faucet says so when it starts; set
+it whenever the node is not on the same machine. Written in small letters (capitals are lowered; an
+invalid address is refused at start).
 """
 from __future__ import annotations
 import asyncio, getpass, hashlib, hmac, ipaddress, json, os, re, sqlite3, sys, threading, time
@@ -123,6 +129,9 @@ class Faucet:
             self.cfg["fee"] = suite_min_fee(wallet.reg, wallet.SUITE, DEFAULT_MIN_FEE_PER_BYTE)
         if type(self.cfg["fee"]) is not int or self.cfg["fee"] < 0:
             raise ValueError('faucet config: "fee" must be "min" or a whole number of pebbles')
+        if self.cfg["node_id"] is not None:              # X-5: the spelling the handshake proves
+            try: self.cfg["node_id"] = wallet.canonical_node_id(self.cfg["node_id"])
+            except ValueError as e: raise ValueError(f'faucet config: "node_id": {e}')
         self.addr = keystore["address"]; self.pk = bytes.fromhex(keystore["pubkey"])
         self.secret = os.urandom(32)                     # challenges die with a restart, by design
         self.lock = threading.Lock()
@@ -350,6 +359,10 @@ def main(argv):
     srv = serve(f)
     print("*** CAIRN TESTNET FAUCET: test CRN has NO value ***")
     print(f"faucet account {f.addr}; grant {f.cfg['grant']:,} peb; listening on {f.cfg['listen'][0]}:{f.cfg['listen'][1]}")
+    if f.cfg["node_id"] is None:                     # X-7
+        print(f"WARNING: \"node_id\" is not set: the identity of the node at {f.cfg['node'][0]}:{f.cfg['node'][1]} is "
+              "NOT checked, so whatever answers there receives the grants (it cannot change them, but it could "
+              "drop them). Set \"node_id\" to that node's identity (see docs/FAUCET.md)")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

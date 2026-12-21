@@ -36,7 +36,7 @@ connect. Whoever launches a network publishes it; node operators pass it to
 |---|---|
 | `network` | the network's name: 1 to 64 characters of `a-z`, `0-9`, `.`, `_` or `-`, starting with a letter or digit. Nodes on different names cannot connect (it is part of the TLS setup and of every connection greeting). It enters the chain ID |
 | `genesis_message` | required: one line of printable ASCII text, at most 256 characters, unique to this launch. It enters the chain ID and is recorded in the starting state, like the newspaper headline in Bitcoin's first block. Use the launch date and a headline from that day |
-| `genesis_time` | required: when the chain starts, as Unix seconds or a UTC date written `YYYY-MM-DDTHH:MM:SSZ`. Block 1's time must be after it, and stake locks cannot start before it. It enters the chain ID, like the timestamp in Bitcoin's first block. Set it to the planned launch moment; blocks follow the validators' clocks from then on ([Block times](NODE.md#block-times)) |
+| `genesis_time` | required: when the chain starts, as Unix seconds or a UTC date written `YYYY-MM-DDTHH:MM:SSZ`. Block 1's time must be after it, and stake locks cannot start before it. It enters the chain ID, like the timestamp in Bitcoin's first block. Set it to the launch moment, within a day: a fresh node judges its starting point by this time, and a date older than the trusting period (about the unbonding period) makes every new node out of date on day one ([Checkpoints](NODE.md#checkpoints-and-the-weak-subjectivity-period)). `network-id` and `init` warn when it is more than a day in the past. Blocks follow the validators' clocks from then on ([Block times](NODE.md#block-times)) |
 | `chain_id` | the ID the file produces ([below](#the-chain-id)). Required: `init` refuses a file without it, or one whose contents produce a different ID |
 | `block_interval` | target seconds between blocks (a pace honest validators keep, not a chain rule). Also used to fill in the admission time periods a file leaves out (below) |
 | `alloc` | starting accounts: `[address, balance, stake]` in pebbles, optionally with a stake lock as a fourth element (below). Accounts with stake form the first validator set |
@@ -59,8 +59,8 @@ The chain judges a lock by its **median time past**: the median of the times of 
 blocks ([Block times](NODE.md#block-times)), taken at the block before the one holding the
 unbond. This is how Bitcoin judges time locks (BIP113). Producing blocks faster does not move
 this time faster than the clock, so validators holding most of the stake cannot shorten a lock
-that way. A proposer can set a block's time up to two hours ahead of the other nodes' clocks,
-and not further, so a lock can end at most about two hours early. In the example, a 1-year
+that way. A proposer can set a block's time up to 10 minutes ahead of the other nodes' clocks,
+and not further, so a lock can end at most about 10 minutes early. In the example, a 1-year
 cliff and a 4-year end: 1 year locked, then released over 3 years.
 
 Rules checked when the file is loaded:

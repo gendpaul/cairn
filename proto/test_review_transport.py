@@ -18,8 +18,9 @@ _handshake / _handle, proto.wallet.submit_open). They add to proto.test_pq_trans
 6. Property tests (hypothesis): every transcript field changes the signed bytes and the session hash;
    the greeting hash survives JSON re-encoding and is injective; hex fields have one spelling.
 7. Concurrent handshakes (simultaneous open, duplicate dials).
-8. Findings X-1 .. X-6 of the review (expectedFailure where the test states the property we want and
-   the RC7 code does not have it). See the review report.
+8. Findings X-1 .. X-6 of the review. In the RC7 review these were expectedFailure (the test states the
+   property we want and the RC7 code did not have it); RC8 fixes them and they are ordinary tests now.
+   See the review report.
 """
 import asyncio, json, os, tempfile, time, unittest
 from unittest import mock
@@ -525,7 +526,7 @@ class TestFindingDialBackoff(_LiveBase):
     """X-1: _dial_loop resets its backoff as soon as TLS connects and re-dials every ~1 s, whatever
     happens after: a seed that refuses us after the handshake (other identity, full, banned) gets a
     full post-quantum handshake from every such node every second, forever."""
-    @unittest.expectedFailure                                  # X-1
+    # X-1: fixed in RC8 (was an expected failure in the RC7 review)
     def test_refused_seed_is_backed_off(self):
         self.a.tls["expect"] = {("127.0.0.1", P0 + 8): self.c.me}          # the seed "changed identity"
         times = []
@@ -545,7 +546,7 @@ class TestFindingDialBackoff(_LiveBase):
         self.assertGreaterEqual(self.a.stats.get("admit_wrong_identity", 0), 2)
         self.assertGreaterEqual(max(gaps), 2.0, "backoff should grow after repeated refusals")
 
-    @unittest.expectedFailure                                  # X-1 (second form)
+    # X-1 (second form): fixed in RC8 (was an expected failure in the RC7 review)
     def test_slow_handshake_is_not_dialed_again(self):
         """A seed that completes TLS but answers the greeting slowly: the loop opens a new connection
         every second while the first is still pending, each holding an outbound handshake slot."""
@@ -572,7 +573,7 @@ class TestFindingDialBackoff(_LiveBase):
 class TestFindingHandshakeDeadline(_Greeting, unittest.TestCase):
     """X-2: HANDSHAKE_TIMEOUT bounds each read, not the handshake: an unauthenticated dialer that
     trickles its messages holds a pending-handshake slot about three timeouts (hello, auth, finished)."""
-    @unittest.expectedFailure                                  # X-2
+    # X-2: fixed in RC8 (was an expected failure in the RC7 review)
     def test_slot_held_at_most_one_timeout(self):
         pk, _sk = reg.get(SUITE).keygen()
         ek, _dk = PQ.kem_keygen()
@@ -596,7 +597,7 @@ class TestFindingHandshakeDeadline(_Greeting, unittest.TestCase):
 class TestFindingPendingSlots(_LiveBase):
     """X-2 consequence: idle TLS connections fill MAX_PENDING_HANDSHAKES; an honest peer (a validator
     too: its identity is unknown before the handshake) is refused while they are held."""
-    @unittest.expectedFailure                                  # X-2
+    # X-2: fixed in RC8 (was an expected failure in the RC7 review)
     def test_honest_peer_admitted_while_idle_connections_held(self):
         self.b.MAX_PENDING_HANDSHAKES = 8                       # the default is 32; smaller for the test
         async def go():
@@ -624,7 +625,7 @@ class TestFindingPendingSlots(_LiveBase):
 class TestFindingBannedPaysHandshake(_Greeting, unittest.TestCase):
     """X-3: a banned address is refused only after the full handshake (verify, ML-KEM encapsulation
     and an ML-DSA signature by the node); it could be refused at accept time."""
-    @unittest.expectedFailure                                  # X-3
+    # X-3: fixed in RC8 (was an expected failure in the RC7 review)
     def test_banned_ip_refused_before_signing(self):
         self.a._banned_ip["127.0.0.1"] = time.monotonic() + 3600
         n = [0]; real = self.a.reg.sign
@@ -643,7 +644,7 @@ class TestFindingPeerKeyCollision(_Greeting, unittest.TestCase):
     equals an outbound peer's address (same host or NAT, source port = that peer's listening port)
     replaces the outbound entry; the outbound link keeps running unlisted, and when the inbound one
     closes it removes the entry, so the dial loop and broadcasts lose the outbound peer."""
-    @unittest.expectedFailure                                  # X-4
+    # X-4: fixed in RC8 (was an expected failure in the RC7 review)
     def test_inbound_cannot_displace_outbound(self):
         _vals, stakes, genesis = _setup()
         (kc,) = _keys(1)
@@ -682,7 +683,7 @@ class TestFindingSeedIdCase(unittest.TestCase):
     """X-5: the network file's seed "id" (and the wallet's --node-id) is validated with parse_address,
     which accepts the all-capitals spelling, but compared as text with the lower-case identity the
     handshake proves: a seed written in capitals is never connected to (fail-closed, silent)."""
-    @unittest.expectedFailure                                  # X-5
+    # X-5: fixed in RC8 (was an expected failure in the RC7 review)
     def test_capitalised_seed_id_matches(self):
         (k,) = _keys(1)
         up = k[0].upper()

@@ -68,16 +68,21 @@ refuses (below) with them.
 
 ### Block time rules
 
-These are fixed in the code (`proto/blocktime.py`), not in the network file, and equal Bitcoin's:
+These are fixed in the code (`proto/blocktime.py`), not in the network file. The median rule is
+Bitcoin's; the future limit is shorter than Bitcoin's (RC8):
 
 | Rule | Value | Why |
 |---|---|---|
 | Median time past | median of the last 11 block times | A block's time must be later than it (chain rule). Stake locks are judged by it. Bitcoin uses 11 blocks. |
-| Future limit | 7,200 s (2 hours) | A node waits for a block more than this far ahead of its clock (node rule, not a chain rule). Bitcoin uses 2 hours. |
+| Future limit | 600 s (10 minutes) | A node waits for a block more than this far ahead of its clock (node rule, not a chain rule). Bitcoin uses 2 hours, twelve of its blocks; with 5 s blocks and NTP-synchronized validators 10 minutes is ample, and every bound below shrinks with it. |
 
 At 5 s blocks the median time past trails the clock by about 30 seconds. A proposer can push it
-at most 2 hours ahead of the honest validators' clocks, which bounds how early a dated lock can
-end, and how much a time period can be shortened. The unbonding, evidence and jail periods have
+at most 10 minutes ahead of the honest validators' clocks, which bounds how early a dated lock can
+end, and how much a time period can be shortened (about 10 minutes; [Block times](NODE.md#block-times)
+says who can reach that bound). A burst of blocks as fast as the rules allow reaches the limit
+after at most 3,600 blocks and then goes no faster than six blocks a second. A node's trusting
+period for checkpoints is `unbond_time` less 30 minutes and 11 block intervals: 21 days less
+about 31 minutes. The unbonding, evidence and jail periods have
 a length in blocks and one in time, and both must pass, as Bitcoin's relative lock times
 (BIP68) are in blocks or in median time past. Nothing makes blocks come every 5 s; without the
 time half, validators producing blocks at 1 s would shrink 21 days of unbonding to 4.2. The

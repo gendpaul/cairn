@@ -9,19 +9,25 @@ block id, so proposals, prevotes and precommits cover it.
      up to MTP_WINDOW (11) blocks, counting the genesis time while the chain is shorter. This is
      Bitcoin's rule (BIP113 median). The last MTP_WINDOW times live in the state trie (K_TIME), so
      the MTP is covered by the state root and every node computes the same value.
-  2. NODE POLICY (local, not a chain rule): a block more than MAX_FUTURE (7200 s, Bitcoin's two hours)
-     ahead of this node's clock is NOT YET VALID. It raises BlockFromFuture, which is not "invalid":
-     a validator prevotes nil on such a proposal, and a node that receives such a finalized block
-     waits and tries again (it never bans the sender). Once the node's clock reaches time - 7200 the
-     block applies.
+  2. NODE POLICY (local, not a chain rule): a block more than MAX_FUTURE (600 s, ten minutes) ahead
+     of this node's clock is NOT YET VALID. It raises BlockFromFuture, which is not "invalid": a
+     validator prevotes nil on such a proposal, and a node that receives such a finalized block waits
+     and tries again (it never bans the sender). Once the node's clock reaches time - 600 the block
+     applies. Bitcoin allows two hours with ten-minute blocks; a BFT chain with five-second blocks
+     needs far less, and every bound below shrinks with it (RC8; review finding T-3).
+     A time that no clock can make valid (not whole seconds, or past MAX_TIME) is INVALID, not early
+     (T-6): check_future refuses it before the future comparison.
 
-Together the two rules bound the MTP: a proposer can push it no further than about two hours past
-the honest validators' clocks, and producing blocks fast does not move it faster than the clock
-(the median of 11 strictly increasing times advances by at least one second per six blocks, so a
-burst of fast blocks soon reaches the two-hour limit and stops there).
+Together the two rules bound the MTP: a proposer can push it no further than MAX_FUTURE past the
+clocks of the honest validators whose prevotes it needs, and producing blocks fast does not move it
+faster than the clock (the median of 11 strictly increasing times advances by at least one second
+per six blocks, so a burst of fast blocks reaches the limit after at most 6 x 600 = 3,600 blocks and
+then goes no faster than six blocks per second of real time).
 
 Stake locks (proto.admission) are evaluated at the MTP of the parent block, like Bitcoin's
-time-based lock times since BIP113: a value no single proposer can push forward.
+time-based lock times since BIP113: a value no single proposer can push forward. A lock, an
+unbonding period or a jail time can end at most about MAX_FUTURE (ten minutes) early by honest
+clocks (docs/NODE.md, "Block times", says who can reach that bound).
 """
 from __future__ import annotations
 import calendar, re, time
@@ -30,7 +36,7 @@ from . import codec
 K_TIME = b"sys:time:recent"     # times of the last MTP_WINDOW blocks, oldest first (genesis time at genesis)
 K_GTIME = b"sys:time:genesis"   # the genesis time (Unix seconds), written at genesis only
 MTP_WINDOW = 11                 # blocks in the median (Bitcoin: 11)
-MAX_FUTURE = 7200               # s a block may be ahead of the node's clock (Bitcoin: 2 hours)
+MAX_FUTURE = 600                # s a block may be ahead of the node's clock (RC8; Bitcoin: 2 hours)
 MAX_TIME = 253402300799         # 9999-12-31T23:59:59Z: the last second an ISO date can name
 
 _ISO = re.compile(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z")
@@ -131,7 +137,11 @@ def record_time(state, t: int):
 
 
 def check_future(height: int, t: int, now: float):
-    """Node policy: raise BlockFromFuture if `t` is more than MAX_FUTURE ahead of `now`."""
+    """Node policy: raise BlockFromFuture if `t` is more than MAX_FUTURE ahead of `now`.
+    T-6: a time no clock can make valid (not whole Unix seconds in 0 .. MAX_TIME) raises ValueError
+    first: such a block is invalid, never "early" (a certified one must not be retried forever)."""
+    if type(t) is not int or not 0 <= t <= MAX_TIME:
+        raise ValueError(f"block {height}: time must be whole Unix seconds")
     if t > now + MAX_FUTURE:
         raise BlockFromFuture(height, t, now)
 
