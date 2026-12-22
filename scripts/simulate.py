@@ -4,7 +4,7 @@ Honest stress test, not fake adoption: it creates many throwaway wallets, funds 
 the faucet, and drives real transaction load (and optionally real steward onboarding)
 against a target node so you can watch throughput, inclusion, and finality under pressure.
 
-  python scripts/simulate.py --node http://168.100.8.78:9000 --wallets 40 --duration 60
+  python scripts/simulate.py --node http://YOUR-NODE:9000 --wallets 40 --duration 60
   python scripts/simulate.py --node http://127.0.0.1:9000 --wallets 20 --duration 30 --workers 8
 
 What it does:

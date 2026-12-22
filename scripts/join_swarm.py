@@ -37,7 +37,9 @@ from cairn import PEBBLES_PER_CRN, crypto
 from cairn import transaction as txmod
 
 DEFAULT_GENESIS = "https://raw.githubusercontent.com/gendpaul/cairn/main/launch/genesis.json"
-DEFAULT_SEEDS = "http://168.100.8.78:9000,http://66.179.30.135:9000"
+# The 2026 prototype test network's seed servers are offline (their addresses may now belong to
+# someone else): pass --seeds with nodes you run.
+DEFAULT_SEEDS = "http://127.0.0.1:9000"
 
 
 def C(n): return int(round(n * PEBBLES_PER_CRN))
