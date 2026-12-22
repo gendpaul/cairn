@@ -350,7 +350,12 @@ class TestLiveRestart(unittest.TestCase):
             first = self._run(d, 6.0)
             h1 = [cv.node.height() for cv in first]
             for cv in first: cv.node.close()
-            second = self._run(d, 6.0)
+            # After an emergency stop of every validator, the chain resumes within a few round timeouts
+            # (2 s each): reconnection (~1.3 s), a round skipped by a restarted proposer (U-11 resumes
+            # after the highest round it signed), and a validator that stopped a block behind catching up.
+            # Measured over 17 forced runs (one validator stopped 0.05-0.5 s early): 2.0-7.6 s, always
+            # resumed. The first 6 s window failed 2 runs in ~55.
+            second = self._run(d, 12.0)
             h2 = [cv.node.height() for cv in second]
             self.assertGreater(min(h1), 3, h1)
             self.assertGreater(min(h2), max(h1), f"continued after the restart: {h1} -> {h2}")
